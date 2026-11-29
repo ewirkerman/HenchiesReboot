@@ -212,10 +212,12 @@ export function extractGlossary(baseAbilities, allAbilitiesRegistry, cardText = 
   if (baseAbilities) {
     baseAbilities.forEach(a => {
       // Automatically extract Evergreen Keywords into the Glossary, even if they aren't explicitly mentioned in text!
-      if (a.isKeyword || a.trigger === 'UNTRIGGERABLE') {
-        const id = a.abilityId || a.id;
-        if (id && !glossaryMap.has(id) && a.name) {
-          glossaryMap.set(id, a);
+      const id = a.abilityId || a.id;
+      const regMatch = findAbility(id) || {};
+      const merged = { ...regMatch, ...a };
+      if (merged.isKeyword || merged.trigger === 'UNTRIGGERABLE') {
+        if (id && !glossaryMap.has(id) && merged.name) {
+          glossaryMap.set(id, merged);
         }
       }
     });
@@ -420,10 +422,12 @@ export function openInspectionModal(cardOrUnit, allAbilitiesRegistry = [], isNes
     const displayStyle = localStorage.getItem('henchies_glossary_mode') === 'essentials' && isSystem ? 'none' : 'flex';
     const formattedDesc = formatAbilityDescription(a, allAbilitiesRegistry);
     const triggerText = formatGlossaryTrigger(a);
+    const costBadge = !isSystem ? formatAbilityCostBadge(a.cost, a.tribe || a.cost?.tribe || cardOrUnit.tribe) : '';
     return `
                   <div class="glossary-item bg-slate-900/90 backdrop-blur-md p-3 md:p-4 rounded-xl border border-slate-700 shadow-xl flex-col gap-1.5 transform transition-transform hover:scale-[1.02] w-full" data-is-system="${isSystem}" style="display: ${displayStyle};">
-                    <div class="flex items-center border-b border-slate-700/50 pb-1 md:pb-1.5">
+                    <div class="flex items-center gap-2 border-b border-slate-700/50 pb-1 md:pb-1.5">
                         <div class="font-black text-fuchsia-300 text-xs md:text-sm drop-shadow-md truncate">${a.name || a.abilityId || a.id}</div>
+                        ${costBadge ? `<div class="shrink-0 flex items-center text-xs md:text-sm">${costBadge}</div>` : ''}
                     </div>
                     <div class="text-slate-200 text-[11px] md:text-xs leading-snug break-words">${triggerText ? `<span class="font-black uppercase text-amber-300 mr-1">${triggerText}:</span>` : ''}${formattedDesc}</div>
                   </div>

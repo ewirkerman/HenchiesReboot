@@ -22,6 +22,12 @@ export function endTurn(state) {
     state.activePlayerId = state.activePlayerId === 'player1' ? 'player2' : 'player1';
     if (state.activePlayerId === 'player1') state.turnNumber++;
 
+    if (state.players[state.activePlayerId].isDummy) {
+        state.turnPhase = 'WAITING';
+        state.history_log.push({ text: `⏳ Waiting for an opponent to join...`, depth: 0 });
+        return;
+    }
+
     startTurn(state, engine);
 }
 
@@ -94,6 +100,8 @@ function resetPlayerReadiness(state, playerId) {
 export function startTurn(state, engine) {
     const pId = state.activePlayerId;
     const player = state.players[pId];
+    if (!player || player.isDummy) return;
+
     const isFirstTurn = !player.setupComplete;
     let hasUnplayedDeck = false;
 
@@ -151,8 +159,6 @@ export function startTurn(state, engine) {
 
             if (player.isAI) {
                 state.history_log.push({ text: `🤖 AI opponent deployed Avatar and summoned Target Dummy.`, depth: 0 });
-            } else if (player.isDummy) {
-                state.history_log.push({ text: `🤖 Dummy opponent deployed Avatar and summoned Target Dummy.`, depth: 0 });
             } else {
                 state.history_log.push({ text: `👤 ${player.name} deployed their Avatar and summoned a Target Dummy.`, depth: 0 });
             }

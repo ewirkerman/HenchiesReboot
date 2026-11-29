@@ -23,9 +23,9 @@ function normalizeNotificationTargetUrl(rawUrl, scope = self.registration?.scope
   return new URL(cleanedUrl, baseUrl).href;
 }
 
-messaging.onBackgroundMessage(function(payload) {
+messaging.onBackgroundMessage(function (payload) {
   console.log('[firebase-messaging-sw.js] Received background data message ', payload);
-  
+
   // Data-only payload processing allows full custom control
   const data = payload.data || {};
   const notificationTitle = data.title || 'Henchies 2 Alert';
@@ -35,7 +35,7 @@ messaging.onBackgroundMessage(function(payload) {
     // icon: '/assets/logo.png', // Add this later when you want a custom image!
   };
 
-  self.registration.showNotification(notificationTitle, notificationOptions);
+  return self.registration.showNotification(notificationTitle, notificationOptions);
 });
 
 self.addEventListener('notificationclick', (event) => {

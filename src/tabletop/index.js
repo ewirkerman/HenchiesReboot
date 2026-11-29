@@ -23,6 +23,9 @@ import '../../components/harvest_modal.js';
 import '../../components/unit_action_modal.js';
 import '../../components/zone_viewer_modal.js';
 
+// Track usernames whose FCM token has been synced from THIS browser session
+const syncedNotificationUsers = new Set();
+
 // Global Fallback Error Handlers
 window.onerror = function (msg, url, lineNo, columnNo, error) {
     console.error("[GLOBAL ERROR]", msg, url, lineNo, columnNo, error);
@@ -103,6 +106,13 @@ async function initializeApp() {
             if (anchor) anchor.innerHTML = '<div class="text-amber-400 font-bold text-center mt-20 text-xl animate-pulse">Entering Match...</div>';
 
             connectToMatch(urlRoom, savedName);
+
+            // Ensure this browser's SW & FCM token are synced even when bypassing the lobby
+            if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && !syncedNotificationUsers.has(savedName)) {
+                enableTurnNotifications(messaging, db, savedName).then((ok) => {
+                    if (ok) syncedNotificationUsers.add(savedName);
+                }).catch((err) => console.warn('[NOTIF-DEBUG] Background token sync failed:', err));
+            }
         } else {
             // MOUNT LOBBY
             await mountLobby();
@@ -439,21 +449,33 @@ async function updateLobbyData() {
 
     if (notifBtn) {
         const updateBtnState = () => {
-            console.log(`[NOTIF-DEBUG] UI Button State Update. Browser Permission: ${Notification.permission}`);
+            if (typeof Notification === 'undefined') {
+                notifBtn.innerText = "🔕 Unsupported";
+                notifBtn.className = "bg-slate-800 border border-slate-700 text-slate-400 font-bold px-2 py-0.5 rounded text-[9px] shadow-sm transition opacity-70 cursor-not-allowed";
+                notifBtn.disabled = true;
+                notifBtn.title = "Notifications are not supported in this browser";
+                return;
+            }
+
+            const currentUsername = document.getElementById('setup-username')?.value.trim() || username;
+            const isThisDeviceSynced = syncedNotificationUsers.has(currentUsername);
+
+            console.log(`[NOTIF-DEBUG] UI Button State Update. Browser Permission: ${Notification.permission}, This Device Synced: ${isThisDeviceSynced}`);
+
             if (Notification.permission === 'granted') {
-                if (ClientState.profile && ClientState.profile.fcmTokens && ClientState.profile.fcmTokens.length > 0) {
-                    console.log("[NOTIF-DEBUG] Token found in profile. UI Button -> Active/Disabled.");
+                if (isThisDeviceSynced) {
+                    console.log("[NOTIF-DEBUG] This device is synced. UI Button -> Active (clickable to re-sync).");
                     notifBtn.innerText = "🔔 Notifications Active";
-                    notifBtn.className = "bg-emerald-900/40 border border-emerald-700 text-emerald-300 font-bold px-2 py-0.5 rounded text-[9px] shadow-sm transition opacity-70 cursor-not-allowed";
-                    notifBtn.disabled = true;
-                    notifBtn.title = "Manage in browser settings";
-                } else {
-                    console.log("[NOTIF-DEBUG] Permission granted, but no token in profile. UI Button -> Sync.");
-                    // Browser allows it, but Firebase profile is missing the token
-                    notifBtn.innerText = "🔄 Sync Notifications";
-                    notifBtn.className = "bg-amber-900/40 hover:bg-amber-800 border border-amber-700 text-amber-300 font-bold px-2 py-0.5 rounded text-[9px] shadow-sm transition";
+                    notifBtn.className = "bg-emerald-900/40 hover:bg-emerald-800 border border-emerald-700 text-emerald-300 font-bold px-2 py-0.5 rounded text-[9px] shadow-sm transition cursor-pointer";
                     notifBtn.disabled = false;
-                    notifBtn.title = "Save device to profile";
+                    notifBtn.title = "Active on this device (click to re-sync)";
+                } else {
+                    console.log("[NOTIF-DEBUG] Permission granted, but this device has not synced yet. UI Button -> Sync.");
+                    // Browser allows it, but we haven't verified/saved THIS browser's token yet
+                    notifBtn.innerText = "🔄 Sync This Device";
+                    notifBtn.className = "bg-amber-900/40 hover:bg-amber-800 border border-amber-700 text-amber-300 font-bold px-2 py-0.5 rounded text-[9px] shadow-sm transition cursor-pointer";
+                    notifBtn.disabled = false;
+                    notifBtn.title = "Register this browser for turn notifications";
                 }
             } else if (Notification.permission === 'denied') {
                 console.log("[NOTIF-DEBUG] Permission denied. UI Button -> Blocked.");
@@ -464,7 +486,7 @@ async function updateLobbyData() {
             } else {
                 console.log("[NOTIF-DEBUG] Permission default (not asked). UI Button -> Enable.");
                 notifBtn.innerText = "🔔 Notify on Turn";
-                notifBtn.className = "bg-sky-900/40 hover:bg-sky-800 border border-sky-700 text-sky-300 font-bold px-2 py-0.5 rounded text-[9px] shadow-sm transition";
+                notifBtn.className = "bg-sky-900/40 hover:bg-sky-800 border border-sky-700 text-sky-300 font-bold px-2 py-0.5 rounded text-[9px] shadow-sm transition cursor-pointer";
                 notifBtn.disabled = false;
                 notifBtn.title = "Enable turn notifications";
             }
@@ -473,35 +495,68 @@ async function updateLobbyData() {
         // Run immediately to set initial state
         updateBtnState();
 
+        // Auto-sync this browser's SW + FCM token when permission is already granted
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && !syncedNotificationUsers.has(username)) {
+            console.log(`[NOTIF-DEBUG] Permission already granted; auto-syncing this device for ${username}...`);
+            enableTurnNotifications(messaging, db, username).then((success) => {
+                if (success) {
+                    syncedNotificationUsers.add(username);
+                    console.log(`[NOTIF-DEBUG] Auto-sync succeeded for ${username}.`);
+                } else {
+                    console.warn(`[NOTIF-DEBUG] Auto-sync failed for ${username}. User can retry via Sync button.`);
+                }
+                // Only refresh button if the user hasn't switched to a different username
+                if (document.getElementById('setup-username')?.value.trim() === username) {
+                    updateBtnState();
+                }
+            }).catch((err) => {
+                console.error("[NOTIF-DEBUG] Auto-sync error:", err);
+            });
+        }
+
         // Listen to browser-level permission changes dynamically!
         if (navigator.permissions && navigator.permissions.query) {
             navigator.permissions.query({ name: 'notifications' }).then((status) => {
                 status.onchange = () => {
                     console.log(`[NOTIF-DEBUG] Browser permission changed via system! New status: ${status.state}`);
                     updateBtnState();
-                }
+                };
             });
         }
 
         notifBtn.onclick = async () => {
             console.log("[NOTIF-DEBUG] Notification button clicked!");
+            if (typeof Notification === 'undefined') {
+                showToast("Notifications are not supported in this browser.", "error");
+                return;
+            }
             if (Notification.permission === 'denied') {
                 showToast("Please allow notifications in your browser's URL bar settings.", "error");
                 return;
             }
 
-            const success = await enableTurnNotifications(messaging, db, username);
-            if (success) {
-                console.log("[NOTIF-DEBUG] enableTurnNotifications returned success.");
-                showToast("Turn notifications enabled!", "success");
-                // Mock local profile update so UI updates instantly
-                if (!ClientState.profile) ClientState.profile = {};
-                if (!ClientState.profile.fcmTokens) ClientState.profile.fcmTokens = [];
-                ClientState.profile.fcmTokens.push('local_sync_token');
+            // Read live username from input so rapid edits before debounce never save to a stale profile
+            const activeUsername = document.getElementById('setup-username')?.value.trim() || username;
+            if (!activeUsername) {
+                showToast("Please enter a username first.", "error");
+                return;
+            }
+
+            notifBtn.disabled = true;
+            notifBtn.innerText = "⏳ Syncing...";
+
+            try {
+                const success = await enableTurnNotifications(messaging, db, activeUsername);
+                if (success) {
+                    console.log("[NOTIF-DEBUG] enableTurnNotifications returned success.");
+                    syncedNotificationUsers.add(activeUsername);
+                    showToast("Turn notifications synced for this device!", "success");
+                } else {
+                    console.error("[NOTIF-DEBUG] enableTurnNotifications returned false.");
+                    showToast("Failed to enable notifications. (Check console)", "error");
+                }
+            } finally {
                 updateBtnState();
-            } else {
-                console.error("[NOTIF-DEBUG] enableTurnNotifications returned false.");
-                showToast("Failed to enable notifications. (Check console)", "error");
             }
         };
     }

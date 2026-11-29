@@ -11,21 +11,21 @@ export class GameState {
         this.status = 'active';
         this.activePlayerId = 'player1';
         this.turnNumber = 1;
-        this.turnPhase = 'SACRIFICE_DECISION'; 
+        this.turnPhase = 'SACRIFICE_DECISION';
         this.abilityUses = {};
         this.rules = { allowUndo: true };
         this.players = {
-            player1: { 
-                id: 'player1', name: 'Player 1', 
-                lines: { taunt: [], bodyguard: [], avatar: [], front: [], mid: [], back: [], sheltered: [], sideline: [] }, 
-                hand: [], deck: [], discard: [], banish: [], 
+            player1: {
+                id: 'player1', name: 'Player 1',
+                lines: { taunt: [], bodyguard: [], avatar: [], front: [], mid: [], back: [], sheltered: [], sideline: [] },
+                hand: [], deck: [], discard: [], banish: [],
                 resources: { 'Carnie': { current: 2, max: 2 } },
                 setupComplete: false
             },
-            player2: { 
+            player2: {
                 id: 'player2', name: 'Player 2', isDummy: true,
-                lines: { taunt: [], bodyguard: [], avatar: [], front: [], mid: [], back: [], sheltered: [], sideline: [] }, 
-                hand: [], deck: [], discard: [], banish: [], 
+                lines: { taunt: [], bodyguard: [], avatar: [], front: [], mid: [], back: [], sheltered: [], sideline: [] },
+                hand: [], deck: [], discard: [], banish: [],
                 resources: { 'Carnie': { current: 2, max: 2 } },
                 setupComplete: false
             }
@@ -39,7 +39,7 @@ export function initGame(roomId, p1Name, p1Deck, abilityCatalog, cardCatalog, tr
     const state = new GameState();
     state.gameId = roomId;
     state.rngSeed = Math.floor(Math.random() * 4294967296);
-    
+
     // Catalogs (non-enumerable so they don't bloat Firebase syncs)
     Object.defineProperty(state, 'abilityCatalog', { value: abilityCatalog, enumerable: false, configurable: true });
     Object.defineProperty(state, 'catalog', { value: cardCatalog, enumerable: false, configurable: true });
@@ -50,7 +50,7 @@ export function initGame(roomId, p1Name, p1Deck, abilityCatalog, cardCatalog, tr
 
     // Initialize Deck
     const deckClone = JSON.parse(JSON.stringify(p1Deck));
-    
+
     // Find avatar
     const avatarIdx = deckClone.findIndex(c => c.type === 'avatar');
     if (avatarIdx > -1) {
@@ -73,9 +73,9 @@ export function initGame(roomId, p1Name, p1Deck, abilityCatalog, cardCatalog, tr
     // Set up player 2 as dummy waiting for opponent
     state.players.player2.name = "Waiting for Opponent...";
     state.players.player2.isDummy = true;
-    
+
     state.history_log.push({ text: `Match initialized in room ${roomId}.`, depth: 0 });
-    
+
     return state;
 }
 
@@ -83,14 +83,10 @@ export function joinGame(state, p2Name, p2Deck) {
     const p2 = state.players.player2;
     p2.name = p2Name;
     p2.isDummy = false;
-    p2.setupComplete = false;
-    
-    // Clear out dummy targets generated in test mode
-    p2.lines.front = [];
-    
+
     // Initialize Deck
     const deckClone = JSON.parse(JSON.stringify(p2Deck));
-    
+
     // Find avatar
     const avatarIdx = deckClone.findIndex(c => c.type === 'avatar');
     if (avatarIdx > -1) {
@@ -112,8 +108,8 @@ export function joinGame(state, p2Name, p2Deck) {
     });
 
     p2.unplayedDeck = deckClone;
-    
+
     state.history_log.push({ text: `${p2Name} joined the match.`, depth: 0 });
-    
+
     return state;
 }

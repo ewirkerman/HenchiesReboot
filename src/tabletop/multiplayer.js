@@ -388,8 +388,6 @@ export function reconstructStateFromLog(data) {
                     executeEntityAction(liveState, action.playerId, action.entityId, action.actionType, action.abilityId, action.targetId, action.targetLine, action.abilityInstanceId);
                 } else if (action.type === 'END_TURN') {
                     endTurn(liveState);
-                    const engine = new GameEngine(liveState);
-                    startTurn(liveState, engine);
                 } else if (action.type === 'FORFEIT') {
                     liveState.status = 'finished';
                     let forfeitingPlayerId = action.playerId;
