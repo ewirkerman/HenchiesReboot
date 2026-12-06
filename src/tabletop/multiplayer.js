@@ -6,6 +6,414 @@ import { showToast } from '../ui.js';
 import { checkTurnStateForNotification } from '../profile.js';
 
 const markedViewedGames = new Set();
+const TIMELINE_STORAGE_PREFIX = 'henchies_timeline_';
+const TIMELINE_IDB_NAME = 'henchies_timeline_db';
+const TIMELINE_IDB_STORE = 'timelines';
+const TIMELINE_KEYFRAME_INTERVAL = 40;
+const NO_CHANGE = Symbol('NO_CHANGE');
+const idbHydrationState = new Map(); // roomCode -> 'pending' | 'hydrated' | 'empty'
+const idbHydrationPromises = new Map(); // roomCode -> Promise<Array>
+
+function summarizeTimeline(timeline) {
+    if (!Array.isArray(timeline) || timeline.length === 0) return 'empty (0 frames)';
+    const first = timeline[0];
+    const last = timeline[timeline.length - 1];
+    const deltaCount = timeline.filter(f => f?.__isDelta).length;
+    return `${timeline.length} frames (${deltaCount} deltas) | actionIndex=${first?.actionIndex ?? '?'}..${last?.actionIndex ?? '?'} | historyLogLength=${first?.historyLogLength ?? (first?.history_log?.length ?? '?')}..${last?.historyLogLength ?? (last?.history_log?.length ?? '?')}`;
+}
+
+function isPlainObject(v) {
+    return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function deepClone(v) {
+    if (v === null || typeof v !== 'object') return v;
+    return JSON.parse(JSON.stringify(v));
+}
+
+function computeStateDelta(prev, next) {
+    if (Object.is(prev, next)) return NO_CHANGE;
+    if (next === undefined) return { __d_del: 1 };
+    if (next === null || typeof next !== 'object') return next;
+
+    if (Array.isArray(next)) {
+        if (!Array.isArray(prev)) return { __d_set: deepClone(next) };
+        const ops = {};
+        let changedCount = 0;
+        for (let i = 0; i < next.length; i++) {
+            if (i >= prev.length) {
+                ops[i] = { __d_set: deepClone(next[i]) };
+                changedCount++;
+            } else {
+                const sub = computeStateDelta(prev[i], next[i]);
+                if (sub !== NO_CHANGE) {
+                    ops[i] = sub;
+                    changedCount++;
+                }
+            }
+        }
+        if (changedCount === 0 && prev.length === next.length) return NO_CHANGE;
+        if (next.length > 0 && changedCount > Math.max(2, Math.floor(next.length * 0.6))) {
+            return { __d_set: deepClone(next) };
+        }
+        const out = { __d_arr: 1, len: next.length };
+        if (changedCount > 0) out.ops = ops;
+        return out;
+    }
+
+    if (!isPlainObject(prev)) return { __d_set: deepClone(next) };
+
+    const patch = {};
+    let hasChanges = false;
+    const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
+    for (const k of keys) {
+        if (!(k in next) || next[k] === undefined) {
+            if (k in prev && prev[k] !== undefined) {
+                patch[k] = { __d_del: 1 };
+                hasChanges = true;
+            }
+            continue;
+        }
+        if (!(k in prev) || prev[k] === undefined) {
+            patch[k] = (next[k] !== null && typeof next[k] === 'object')
+                ? { __d_set: deepClone(next[k]) }
+                : next[k];
+            hasChanges = true;
+            continue;
+        }
+        const sub = computeStateDelta(prev[k], next[k]);
+        if (sub !== NO_CHANGE) {
+            patch[k] = sub;
+            hasChanges = true;
+        }
+    }
+    return hasChanges ? patch : NO_CHANGE;
+}
+
+function applyStateDelta(base, delta) {
+    if (delta === undefined || delta === NO_CHANGE) return base;
+    if (delta === null || typeof delta !== 'object') return delta;
+    if (delta.__d_del) return undefined;
+    if ('__d_set' in delta) return deepClone(delta.__d_set);
+
+    if (delta.__d_arr) {
+        const arr = Array.isArray(base) ? base.slice(0, delta.len) : new Array(delta.len);
+        arr.length = delta.len;
+        if (delta.ops) {
+            for (const [idxStr, subDelta] of Object.entries(delta.ops)) {
+                arr[Number(idxStr)] = applyStateDelta(arr[Number(idxStr)], subDelta);
+            }
+        }
+        return arr;
+    }
+
+    const obj = isPlainObject(base) ? { ...base } : {};
+    for (const [k, subDelta] of Object.entries(delta)) {
+        if (subDelta && typeof subDelta === 'object' && subDelta.__d_del) {
+            delete obj[k];
+        } else {
+            obj[k] = applyStateDelta(obj[k], subDelta);
+        }
+    }
+    return obj;
+}
+
+function encodeDeltaFrame(prevFullState, nextFullState) {
+    const rawDelta = computeStateDelta(prevFullState, nextFullState);
+    return {
+        __isDelta: true,
+        actionIndex: nextFullState.actionIndex || 0,
+        historyLogLength: typeof nextFullState.historyLogLength === 'number'
+            ? nextFullState.historyLogLength
+            : (Array.isArray(nextFullState.history_log) ? nextFullState.history_log.length : 0),
+        delta: rawDelta === NO_CHANGE ? {} : rawDelta
+    };
+}
+
+export function resolveTimelineState(timeline, targetIndex) {
+    if (!Array.isArray(timeline) || targetIndex < 0 || targetIndex >= timeline.length) return null;
+    const targetFrame = timeline[targetIndex];
+    if (!targetFrame) return null;
+    if (!targetFrame.__isDelta) return deepClone(targetFrame);
+
+    // Walk backward to the nearest full keyframe
+    let keyframeIdx = targetIndex;
+    while (keyframeIdx > 0 && timeline[keyframeIdx]?.__isDelta) {
+        keyframeIdx--;
+    }
+    const baseFrame = timeline[keyframeIdx];
+    if (!baseFrame || baseFrame.__isDelta) return null;
+
+    let state = deepClone(baseFrame);
+    for (let i = keyframeIdx + 1; i <= targetIndex; i++) {
+        const frame = timeline[i];
+        if (!frame) continue;
+        state = frame.__isDelta
+            ? applyStateDelta(state, frame.delta)
+            : deepClone(frame);
+    }
+    return state;
+}
+if (typeof window !== 'undefined') window.resolveTimelineState = resolveTimelineState;
+
+function cleanupLegacyLocalStorageTimelines() {
+    try {
+        const keysToRemove = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith(TIMELINE_STORAGE_PREFIX)) keysToRemove.push(k);
+        }
+        keysToRemove.forEach(k => localStorage.removeItem(k));
+    } catch (e) { }
+}
+cleanupLegacyLocalStorageTimelines();
+
+function openTimelineIDB() {
+    return new Promise((resolve, reject) => {
+        if (typeof indexedDB === 'undefined') return reject(new Error('IndexedDB unavailable'));
+        const req = indexedDB.open(TIMELINE_IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(TIMELINE_IDB_STORE)) {
+                db.createObjectStore(TIMELINE_IDB_STORE);
+            }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+async function loadTimelineFromIDB(roomCode) {
+    if (!roomCode) return [];
+    try {
+        const db = await openTimelineIDB();
+        return await new Promise((resolve) => {
+            const tx = db.transaction(TIMELINE_IDB_STORE, 'readonly');
+            const req = tx.objectStore(TIMELINE_IDB_STORE).get(roomCode);
+            req.onsuccess = () => {
+                const res = Array.isArray(req.result) ? req.result : [];
+                console.info(`[HISTORY-DEBUG] IDB load (${roomCode}): ${summarizeTimeline(res)}`);
+                resolve(res);
+            };
+            req.onerror = () => {
+                console.warn(`[HISTORY-DEBUG] IDB load error (${roomCode}):`, req.error);
+                resolve([]);
+            };
+        });
+    } catch (e) {
+        console.warn(`[HISTORY-DEBUG] IDB open/load failed (${roomCode}):`, e);
+        return [];
+    }
+}
+
+async function saveTimelineToIDB(roomCode, timeline) {
+    if (!roomCode || !Array.isArray(timeline) || timeline.length === 0) return;
+
+    // Never clobber IndexedDB while initial hydration is still in flight; wait for it
+    // and prepend any older frames before persisting.
+    const pendingHydration = idbHydrationPromises.get(roomCode);
+    let timelineToSave = timeline;
+    if (pendingHydration) {
+        const existing = await pendingHydration;
+        if (Array.isArray(existing) && existing.length > 0) {
+            const firstNewIdx = timeline[0]?.actionIndex ?? Infinity;
+            const earlier = existing.filter(s => (s?.actionIndex ?? 0) < firstNewIdx);
+            if (earlier.length > 0) {
+                timelineToSave = [...earlier, ...timeline];
+                if (ClientState.roomCode === roomCode) {
+                    ClientState.historyTimeline = timelineToSave;
+                }
+            }
+        }
+    }
+
+    console.info(`[HISTORY-DEBUG] IDB save (${roomCode}) [hydration=${idbHydrationState.get(roomCode) || 'none'}]: ${summarizeTimeline(timelineToSave)}`);
+    try {
+        const db = await openTimelineIDB();
+        await new Promise((resolve) => {
+            const tx = db.transaction(TIMELINE_IDB_STORE, 'readwrite');
+            tx.objectStore(TIMELINE_IDB_STORE).put(timelineToSave, roomCode);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => {
+                console.warn(`[HISTORY-DEBUG] IDB save transaction error (${roomCode}):`, tx.error);
+                resolve(false);
+            };
+        });
+    } catch (e) {
+        console.warn(`[HISTORY-DEBUG] IDB save failed (${roomCode}):`, e);
+    }
+}
+
+export async function clearPersistedTimeline(roomCode) {
+    if (!roomCode) return;
+    idbHydrationState.delete(roomCode);
+    idbHydrationPromises.delete(roomCode);
+    try { localStorage.removeItem(TIMELINE_STORAGE_PREFIX + roomCode); } catch (e) { }
+    try {
+        const db = await openTimelineIDB();
+        const tx = db.transaction(TIMELINE_IDB_STORE, 'readwrite');
+        tx.objectStore(TIMELINE_IDB_STORE).delete(roomCode);
+    } catch (e) { }
+}
+if (typeof window !== 'undefined') window.clearPersistedTimeline = clearPersistedTimeline;
+
+function compactTimelineSnapshot(state, isInitialFrame = false) {
+    const snap = cloneGameState(state);
+    snap.historyLogLength = typeof snap.historyLogLength === 'number'
+        ? snap.historyLogLength
+        : (Array.isArray(snap.history_log) ? snap.history_log.length : 0);
+
+    // Keep history_log & full decks on frame 0 so Restart Match has a complete pristine state;
+    // slim unrevealed deck arrays on later frames so localStorage stays ~85% smaller.
+    if (!isInitialFrame) {
+        snap.history_log = [];
+        if (snap.players) {
+            for (const pId of ['player1', 'player2']) {
+                const p = snap.players[pId];
+                if (!p) continue;
+                delete p.startingDeck;
+                if (Array.isArray(p.deck)) {
+                    p.deck = p.deck.map(c => c ? ({
+                        instanceId: c.instanceId,
+                        id: c.id,
+                        cardId: c.cardId,
+                        name: c.name,
+                        type: c.type,
+                        tribe: c.tribe
+                    }) : c);
+                }
+            }
+        }
+    }
+    return snap;
+}
+
+function loadPersistedTimeline(roomCode) {
+    // Timelines are stored in IndexedDB only so localStorage stays free for game saves.
+    return [];
+}
+
+function savePersistedTimeline(roomCode, timeline) {
+    if (!roomCode || !Array.isArray(timeline) || timeline.length === 0) return;
+    saveTimelineToIDB(roomCode, timeline);
+}
+
+function hydrateTimelineFromIDB(roomCode) {
+    if (!roomCode) return Promise.resolve([]);
+    if (idbHydrationPromises.has(roomCode)) {
+        return idbHydrationPromises.get(roomCode);
+    }
+
+    idbHydrationState.set(roomCode, 'pending');
+    console.info(`[HISTORY-DEBUG] Starting async IDB hydration for ${roomCode}...`);
+
+    const promise = loadTimelineFromIDB(roomCode).then((idbTimeline) => {
+        idbHydrationState.set(roomCode, idbTimeline.length > 0 ? 'hydrated' : 'empty');
+        if (!Array.isArray(idbTimeline) || idbTimeline.length === 0) {
+            console.info(`[HISTORY-DEBUG] IDB hydration finished (${roomCode}): no prior frames stored.`);
+            return [];
+        }
+        if (ClientState.roomCode && ClientState.roomCode !== roomCode) return idbTimeline;
+
+        const current = Array.isArray(ClientState.historyTimeline) ? ClientState.historyTimeline : [];
+        const currentFirstIdx = current[0]?.actionIndex ?? Infinity;
+        const idbFirstIdx = idbTimeline[0]?.actionIndex ?? Infinity;
+
+        console.info(`[HISTORY-DEBUG] IDB hydration merging (${roomCode}):`, {
+            idbSummary: summarizeTimeline(idbTimeline),
+            inMemorySummary: summarizeTimeline(current),
+            idbFirstIdx,
+            currentFirstIdx
+        });
+
+        // Backfill any earlier frames stored in IndexedDB
+        if (current.length === 0 || idbFirstIdx < currentFirstIdx || idbTimeline.length > current.length) {
+            const earlier = idbTimeline.filter(s => (s?.actionIndex ?? 0) < currentFirstIdx);
+            ClientState.historyTimeline = current.length > 0 ? [...earlier, ...current] : idbTimeline;
+            ClientState.historyTimelineRoomCode = roomCode;
+            console.info(`[HISTORY-DEBUG] IDB hydration updated ClientState.historyTimeline: ${summarizeTimeline(ClientState.historyTimeline)}`);
+            if (ClientState.gameState) updateUI();
+        }
+        return idbTimeline;
+    }).finally(() => {
+        idbHydrationPromises.delete(roomCode);
+    });
+
+    idbHydrationPromises.set(roomCode, promise);
+    return promise;
+}
+
+function mergeHistoryTimeline(replayStates, data = null) {
+    if (!Array.isArray(replayStates) || replayStates.length === 0) return;
+
+    const hashRoom = typeof window !== 'undefined' ? window.location.hash.replace(/^#/, '').trim() : '';
+    const currentRoom = ClientState.roomCode || data?.gameId || hashRoom || null;
+    const beforeSummary = summarizeTimeline(ClientState.historyTimeline);
+
+    if (
+        ClientState.historyTimelineRoomCode !== currentRoom ||
+        !Array.isArray(ClientState.historyTimeline) ||
+        ClientState.historyTimeline.length === 0
+    ) {
+        ClientState.historyTimelineRoomCode = currentRoom;
+        ClientState.historyTimeline = loadPersistedTimeline(currentRoom);
+        if (idbHydrationState.get(currentRoom) !== 'pending') {
+            hydrateTimelineFromIDB(currentRoom);
+        }
+    }
+
+    const firstActionIndex = replayStates[0]?.actionIndex || 0;
+    const hasNoActions = !Array.isArray(data?.action_log) || data.action_log.length === 0;
+    const isFreshRestart = firstActionIndex === 0 && replayStates.length === 1 && hasNoActions;
+
+    console.groupCollapsed(
+        `[HISTORY-DEBUG] mergeHistoryTimeline (${currentRoom || 'no-room'}) | replay=${summarizeTimeline(replayStates)} | hydration=${idbHydrationState.get(currentRoom) || 'none'}`
+    );
+    console.log('Before merge ClientState.historyTimeline:', beforeSummary);
+    console.log('Flags:', { firstActionIndex, hasNoActions, isFreshRestart, actionLogLen: data?.action_log?.length ?? 0 });
+
+    if (isFreshRestart || ClientState.historyTimeline.length === 0) {
+        const nextTimeline = [];
+        let prevFull = null;
+        replayStates.forEach((s, idx) => {
+            const compacted = compactTimelineSnapshot(s, idx === 0);
+            if (idx === 0 || idx % TIMELINE_KEYFRAME_INTERVAL === 0) {
+                nextTimeline.push(compacted);
+            } else {
+                nextTimeline.push(encodeDeltaFrame(prevFull, compacted));
+            }
+            prevFull = compacted;
+        });
+        ClientState.historyTimeline = nextTimeline;
+    } else {
+        // Preserve all earlier frames before the current turn_start_state checkpoint,
+        // while replacing anything at or after firstActionIndex (cleanly pruning undone branches).
+        const preserved = ClientState.historyTimeline.filter(s => (s?.actionIndex || 0) < firstActionIndex);
+        let prevFull = preserved.length > 0
+            ? resolveTimelineState(preserved, preserved.length - 1)
+            : null;
+
+        const appended = [];
+        replayStates.forEach((s, idx) => {
+            const absoluteIdx = preserved.length + idx;
+            const isInitial = preserved.length === 0 && idx === 0;
+            const compacted = compactTimelineSnapshot(s, isInitial);
+            if (!prevFull || isInitial || absoluteIdx % TIMELINE_KEYFRAME_INTERVAL === 0) {
+                appended.push(compacted);
+            } else {
+                appended.push(encodeDeltaFrame(prevFull, compacted));
+            }
+            prevFull = compacted;
+        });
+
+        ClientState.historyTimeline = [...preserved, ...appended];
+    }
+
+    console.log('After merge ClientState.historyTimeline:', summarizeTimeline(ClientState.historyTimeline));
+    console.groupEnd();
+
+    savePersistedTimeline(currentRoom, ClientState.historyTimeline);
+}
 
 export async function validateAndGetDeck() {
     const username = document.getElementById('setup-username').value.trim();
@@ -108,6 +516,9 @@ export async function handleAIMatch(btn) {
 
     const gameId = 'TEST_AI_' + Date.now();
     ClientState.roomCode = gameId;
+    ClientState.historyTimeline = [];
+    ClientState.historyTimelineRoomCode = gameId;
+    ClientState.historyPreview = null;
     history.pushState(null, null, '#' + gameId);
 
     ClientState.localPlayerRole = 'player1';
@@ -185,6 +596,10 @@ export async function handleResumeMatch(gameId) {
 
 export async function connectToMatch(gameId, username) {
     ClientState.roomCode = gameId;
+    ClientState.historyTimeline = loadPersistedTimeline(gameId);
+    ClientState.historyTimelineRoomCode = gameId;
+    ClientState.historyPreview = null;
+    await hydrateTimelineFromIDB(gameId);
     localStorage.setItem('henchies_last_username', username);
     const deckSelect = document.getElementById('setup-deck-select');
     if (deckSelect && deckSelect.value) {
@@ -318,6 +733,14 @@ export function reconstructStateFromLog(data) {
 
     try {
         const baseState = JSON.parse(data.turn_start_state);
+        console.info('[HISTORY-DEBUG] reconstructStateFromLog input:', {
+            roomCode: ClientState.roomCode || data?.gameId,
+            baseTurn: baseState.turnNumber,
+            baseActionIndex: baseState.actionIndex || 0,
+            baseHistoryLogLen: Array.isArray(baseState.history_log) ? baseState.history_log.length : null,
+            payloadHistoryLogLen: Array.isArray(data.history_log) ? data.history_log.length : null,
+            actionLogLen: Array.isArray(data.action_log) ? data.action_log.length : 0
+        });
         //console.warn(`[DIAGNOSTIC-RECONSTRUCT] Base State Active Player: ${baseState.activePlayerId}, Action Index: ${baseState.actionIndex}`);
 
         Object.defineProperty(baseState, 'abilityCatalog', { value: ClientState.allAbilitiesRegistry, enumerable: false, configurable: true });
@@ -355,7 +778,6 @@ export function reconstructStateFromLog(data) {
                 if (action.type === 'UNDO') {
                     console.log(`[REPLAY] Processed UNDO marker. Fast-forwarding clock to ${action.actionIndex}`);
                     liveState.actionIndex = action.actionIndex;
-                    liveState.history_log.push({ text: `⏪ Previous Action Undone.`, depth: 0 });
                     continue;
                 }
 
@@ -410,6 +832,9 @@ export function reconstructStateFromLog(data) {
                 ClientState.localReplayStates.push(cloneGameState(liveState));
             }
         }
+
+        // Merge reconstructed snapshots into the persistent full-match history timeline
+        mergeHistoryTimeline(ClientState.localReplayStates, data);
 
         liveState.lastRealActionIndex = lastRealActionIndex;
         liveState.isReconstructing = false;

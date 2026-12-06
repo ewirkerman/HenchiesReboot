@@ -1,7 +1,7 @@
 import { ClientState } from './client_state.js';
 import { renderHistorySlider, renderCardHTML, getLineIconSvg } from '../ui.js';
 import { cloneGameState, LINES, getEntityAvailableActions } from '../engine/index.js';
-import { triggerAILoop, getCardPlayState } from './interactions.js';
+import { triggerAILoop, ponderUpcomingAITurn, getCardPlayState } from './interactions.js';
 
 let _lastInnerWidth = window.innerWidth;
 window.addEventListener('resize', () => {
@@ -67,6 +67,31 @@ function updateTurnLockNotice(state, isLocked, localPlayerRole) {
     }
 }
 
+function updatePonderProgressNotice(progress) {
+    const state = ClientState.gameState;
+    const ai = ClientState.aiInstance;
+    const noticeEl = document.getElementById('active-lock-notice');
+    const activePlayer = state?.players?.[state.activePlayerId];
+    const aiPlayer = state?.players?.[ai?.playerId];
+    if (!noticeEl ||
+        !state ||
+        state.status === 'finished' ||
+        state.activePlayerId === ClientState.localPlayerRole ||
+        state.activePlayerId === ai?.playerId ||
+        !aiPlayer?.isAI ||
+        !activePlayer ||
+        activePlayer.isAI ||
+        activePlayer.isPassOnlyAI) {
+        return;
+    }
+
+    noticeEl.innerText =
+        `🤖 Planning · ${progress.expanded.toLocaleString()} expanded / ` +
+        `${progress.known.toLocaleString()} known`;
+    noticeEl.className = "text-[9px] sm:text-[10px] font-bold text-yellow-400 whitespace-nowrap";
+    noticeEl.classList.remove('hidden');
+}
+
 function updateActionButtons(state, isLocked) {
     document.querySelectorAll('#phase3-action-controls button').forEach(btn => btn.disabled = isLocked);
     document.getElementById('cancel-action-btn').classList.toggle('hidden', !ClientState.pendingAbility);
@@ -115,8 +140,8 @@ function updateOpponentDashboard(oppP, oppRole) {
     document.getElementById('opp-resources').innerText = formatResourceString(oppP.resources);
 }
 
-function updateHarvestPhaseUI(state, myP) {
-    const isHarvestPhase = state.turnPhase === 'SACRIFICE_DECISION' && ClientState.isMyTurn();
+function updateHarvestPhaseUI(state, myP, isPreview = false) {
+    const isHarvestPhase = !isPreview && state.turnPhase === 'SACRIFICE_DECISION' && ClientState.isMyTurn();
     const harvestModal = document.getElementById('harvest-modal');
     if (harvestModal) {
         harvestModal.setAttribute('is-active', isHarvestPhase);
@@ -174,24 +199,49 @@ function updateHistoryLogs(state) {
 export function updateUI() {
     if (!ClientState.gameState) return;
 
-    const state = ClientState.gameState;
+    const preview = ClientState.historyPreview;
+    const isPreview = Boolean(preview?.displayState);
+    const liveState = ClientState.gameState;
+    const state = isPreview ? preview.displayState : liveState;
     const localPlayerRole = ClientState.localPlayerRole;
     const oppRole = localPlayerRole === 'player1' ? 'player2' : 'player1';
     const myP = state.players[localPlayerRole];
     const oppP = state.players[oppRole];
-    const isLocked = !ClientState.isMyTurn();
+    const isLocked = isPreview || !ClientState.isMyTurn();
+
+    document.getElementById('match-tabletop-screen')?.classList.toggle('history-preview-mode', isPreview);
 
     toggleDragTetherVisibility();
-    renderHistorySlider(document.getElementById('replay-bar-container'), state.history_log, ClientState.replayStepIndex, 'window.scrubReplay');
+    const replayBar = document.getElementById('replay-bar-container');
+    if (isPreview && replayBar) {
+        replayBar.classList.remove('hidden');
+        replayBar.innerHTML = `
+          <div class="glass-panel rounded-lg px-2.5 py-1.5 border border-cyan-400/60 bg-cyan-950/75 flex flex-wrap items-center justify-between gap-2 shadow-[0_0_20px_rgba(34,211,238,0.25)]">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="px-1.5 py-0.5 rounded bg-cyan-400 text-slate-950 font-black text-[9px] uppercase tracking-wider shrink-0">⏪ Past View</span>
+              <span class="text-[11px] font-bold text-cyan-100 truncate">Turn ${preview.turn} • ${preview.actorName}${preview.label ? ` — ${preview.label}` : ''}</span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" onclick="event.stopPropagation(); window.ActionLogAPI?.stepPreview?.(-1)" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 text-[10px] font-bold transition">◀ Prev</button>
+              <button type="button" onclick="event.stopPropagation(); window.ActionLogAPI?.stepPreview?.(1)" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 text-[10px] font-bold transition">Next ▶</button>
+              <button type="button" onclick="event.stopPropagation(); window.ActionLogAPI?.exitPreview?.(false)" class="px-2.5 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-black text-[10px] font-black transition">Return to Live</button>
+            </div>
+          </div>
+        `;
+    } else {
+        if (replayBar) replayBar.classList.add('hidden');
+        renderHistorySlider(replayBar, liveState.history_log, ClientState.replayStepIndex, 'window.scrubReplay');
+    }
+
     updateHeaderIndicators(state);
     updateTurnLockNotice(state, isLocked, localPlayerRole);
     updateActionButtons(state, isLocked);
     updatePhaseInstructions();
     updateLocalPlayerDashboard(myP, localPlayerRole);
     updateOpponentDashboard(oppP, oppRole);
-    updateHarvestPhaseUI(state, myP);
+    updateHarvestPhaseUI(state, myP, isPreview);
 
-    document.getElementById('phase3-action-controls').classList.toggle('hidden', state.turnPhase !== 'ACTION_PHASE');
+    document.getElementById('phase3-action-controls').classList.toggle('hidden', isPreview || state.turnPhase !== 'ACTION_PHASE');
 
     renderEquator(state.equator);
     renderPlayerBattlelines(myP, 'player');
@@ -199,9 +249,21 @@ export function updateUI() {
     renderDeckAndDiscard(myP, 'player');
     renderDeckAndDiscard(oppP, 'opp');
     renderHand(myP.hand);
-    updateHistoryLogs(state);
+    updateHistoryLogs(liveState);
 
-    const activeP = state.players[state.activePlayerId];
+    if (isPreview) {
+        requestAnimationFrame(() => window.ActionLogAPI?.renderPreviewOverlay?.());
+        return;
+    }
+
+    window.ActionLogAPI?.clearPreviewOverlay?.();
+
+    const activeP = liveState.players[liveState.activePlayerId];
+    ponderUpcomingAITurn(liveState);
+    const ponderWorkerPool = ClientState.aiInstance?.workerPool;
+    if (ponderWorkerPool) {
+        ponderWorkerPool.onPonderProgress = updatePonderProgressNotice;
+    }
     if ((activeP?.isAI || activeP?.isPassOnlyAI) && ClientState.localPlayerRole === 'player1') setTimeout(triggerAILoop, 50);
 }
 window.updateUI = updateUI;
@@ -209,15 +271,17 @@ window.updateUI = updateUI;
 function renderAttachmentsRecursive(attachments, prefix, line, isLocalPlayer, depth = 1) {
     if (!attachments || attachments.length === 0) return '';
     const isMobile = window.innerWidth < 768;
+    const isPreview = Boolean(ClientState.historyPreview?.displayState);
+    const activeState = isPreview ? ClientState.historyPreview.displayState : ClientState.gameState;
 
     return attachments.map((att, i) => {
         const attJson = encodeURIComponent(JSON.stringify(att)).replace(/'/g, "%27");
-        const attIsCasting = (ClientState.pendingAbility && ClientState.pendingAbility.entityId === att.instanceId) || ClientState.activeMenuEntityId === att.instanceId || (window._isDragging && window._dragCardId === att.instanceId);
-        const attIsTargetable = (ClientState.pendingAbility && ClientState.validTargets.some(t => t.id === att.instanceId)) || (window._isDragging && window._dragTargets && window._dragTargets.includes(att.instanceId));
+        const attIsCasting = !isPreview && ((ClientState.pendingAbility && ClientState.pendingAbility.entityId === att.instanceId) || ClientState.activeMenuEntityId === att.instanceId || (window._isDragging && window._dragCardId === att.instanceId));
+        const attIsTargetable = !isPreview && ((ClientState.pendingAbility && ClientState.validTargets.some(t => t.id === att.instanceId)) || (window._isDragging && window._dragTargets && window._dragTargets.includes(att.instanceId)));
 
         let attActionState = 'none';
-        if (ClientState.gameState.turnPhase === 'ACTION_PHASE' && ClientState.isMyTurn() && !ClientState.pendingAbility && !window._isDragging) {
-            const acts = getEntityAvailableActions(ClientState.gameState, ClientState.localPlayerRole, att.instanceId);
+        if (!isPreview && activeState.turnPhase === 'ACTION_PHASE' && ClientState.isMyTurn() && !ClientState.pendingAbility && !window._isDragging) {
+            const acts = getEntityAvailableActions(activeState, ClientState.localPlayerRole, att.instanceId);
             if (acts.length === 1) attActionState = 'single';
             else if (acts.length > 1) attActionState = 'multiple';
         }
@@ -230,7 +294,7 @@ function renderAttachmentsRecursive(attachments, prefix, line, isLocalPlayer, de
             isMicro: !isMobile, isNano: isMobile,
             onClick: `if(event) event.stopPropagation(); window.handleEntityClick('${prefix}', '${line}', '${att.instanceId}')`,
             onInspect: `window.inspectCard('${attJson}')`,
-            abilityUses: ClientState.gameState?.abilityUses || {}
+            abilityUses: activeState?.abilityUses || {}
         });
 
         const nestedHtml = renderAttachmentsRecursive(att.attachments, prefix, line, isLocalPlayer, depth + 1);
@@ -257,14 +321,16 @@ function renderEquator(equatorItems) {
     }
 
     const isMobile = window.innerWidth < 768;
+    const isPreview = Boolean(ClientState.historyPreview?.displayState);
+    const activeState = isPreview ? ClientState.historyPreview.displayState : ClientState.gameState;
     container.innerHTML = equatorItems.map((item) => {
         const json = encodeURIComponent(JSON.stringify(item)).replace(/'/g, "%27");
-        const isCasting = (ClientState.pendingAbility && ClientState.pendingAbility.entityId === item.instanceId) || ClientState.activeMenuEntityId === item.instanceId || (window._isDragging && window._dragCardId === item.instanceId);
-        const isTargetable = (ClientState.pendingAbility && ClientState.validTargets.some(t => t.id === item.instanceId)) || (window._isDragging && window._dragTargets && window._dragTargets.includes(item.instanceId));
+        const isCasting = !isPreview && ((ClientState.pendingAbility && ClientState.pendingAbility.entityId === item.instanceId) || ClientState.activeMenuEntityId === item.instanceId || (window._isDragging && window._dragCardId === item.instanceId));
+        const isTargetable = !isPreview && ((ClientState.pendingAbility && ClientState.validTargets.some(t => t.id === item.instanceId)) || (window._isDragging && window._dragTargets && window._dragTargets.includes(item.instanceId)));
 
         let actionState = 'none';
-        if (ClientState.gameState.turnPhase === 'ACTION_PHASE' && ClientState.isMyTurn() && !ClientState.pendingAbility && !window._isDragging) {
-            const acts = getEntityAvailableActions(ClientState.gameState, ClientState.localPlayerRole, item.instanceId);
+        if (!isPreview && activeState.turnPhase === 'ACTION_PHASE' && ClientState.isMyTurn() && !ClientState.pendingAbility && !window._isDragging) {
+            const acts = getEntityAvailableActions(activeState, ClientState.localPlayerRole, item.instanceId);
             if (acts.length === 1) actionState = 'single';
             else if (acts.length > 1) actionState = 'multiple';
         }
@@ -277,7 +343,7 @@ function renderEquator(equatorItems) {
             isMicro: !isMobile, isNano: isMobile,
             onClick: `window.handleEntityClick('equator', 'equator', '${item.instanceId}')`,
             onInspect: `window.inspectCard('${json}')`,
-            abilityUses: ClientState.gameState?.abilityUses || {}
+            abilityUses: activeState?.abilityUses || {}
         });
 
         let attachmentsHtml = renderAttachmentsRecursive(item.attachments, 'equator', 'equator', false);
@@ -319,13 +385,15 @@ function renderDeckAndDiscard(player, prefix) {
         } else {
             const topCard = player.discard[player.discard.length - 1];
             const json = encodeURIComponent(JSON.stringify(topCard)).replace(/'/g, "%27");
-            const hasDiscardTarget = (ClientState.pendingAbility && ClientState.validTargets.some(t => t.line === 'discard' && t.playerId === player.id)) || (window._isDragging && window._dragTargets && window._dragTargets.some(tid => player.discard.some(c => c.instanceId === tid || c.id === tid)));
+            const isPreview = Boolean(ClientState.historyPreview?.displayState);
+            const activeState = isPreview ? ClientState.historyPreview.displayState : ClientState.gameState;
+            const hasDiscardTarget = !isPreview && ((ClientState.pendingAbility && ClientState.validTargets.some(t => t.line === 'discard' && t.playerId === player.id)) || (window._isDragging && window._dragTargets && window._dragTargets.some(tid => player.discard.some(c => c.instanceId === tid || c.id === tid))));
             const targetHighlight = hasDiscardTarget ? 'ring-2 ring-cyan-400 animate-pulse z-20 cursor-pointer shadow-[0_0_15px_rgba(34,211,238,0.6)]' : '';
 
             const cardHtml = renderCardHTML(topCard, {
                 onClick: `if(event) event.stopPropagation(); window.openZoneModal('${player.id}', 'discard')`,
                 onInspect: `window.inspectCard('${json}', false)`,
-                abilityUses: ClientState.gameState?.abilityUses || {},
+                abilityUses: activeState?.abilityUses || {},
                 readiness: topCard.readiness
             });
 
@@ -364,6 +432,8 @@ function renderPlayerBattlelines(player, prefix) {
     if (centerOccupiedCount === 0) { toggleLine('front', true); centerOccupiedCount = 1; }
 
     const isMobile = window.innerWidth < 768;
+    const isPreview = Boolean(ClientState.historyPreview?.displayState);
+    const activeState = isPreview ? ClientState.historyPreview.displayState : ClientState.gameState;
 
     for (const line of LINES) {
         const lineEl = document.getElementById(`${prefix}-line-${line}`);
@@ -378,12 +448,12 @@ function renderPlayerBattlelines(player, prefix) {
 
         const cardsHtml = units.map(u => {
             const json = encodeURIComponent(JSON.stringify(u)).replace(/'/g, "%27");
-            const isCasting = (ClientState.pendingAbility && ClientState.pendingAbility.entityId === u.instanceId) || ClientState.activeMenuEntityId === u.instanceId || (window._isDragging && window._dragCardId === u.instanceId);
-            const isTargetable = (ClientState.pendingAbility && ClientState.validTargets.some(t => t.id === u.instanceId)) || (window._isDragging && window._dragTargets && window._dragTargets.includes(u.instanceId));
+            const isCasting = !isPreview && ((ClientState.pendingAbility && ClientState.pendingAbility.entityId === u.instanceId) || ClientState.activeMenuEntityId === u.instanceId || (window._isDragging && window._dragCardId === u.instanceId));
+            const isTargetable = !isPreview && ((ClientState.pendingAbility && ClientState.validTargets.some(t => t.id === u.instanceId)) || (window._isDragging && window._dragTargets && window._dragTargets.includes(u.instanceId)));
 
             let actionState = 'none';
-            if (isLocalPlayer && ClientState.gameState.turnPhase === 'ACTION_PHASE' && ClientState.isMyTurn() && !ClientState.pendingAbility && !window._isDragging) {
-                const acts = getEntityAvailableActions(ClientState.gameState, ClientState.localPlayerRole, u.instanceId);
+            if (!isPreview && isLocalPlayer && activeState.turnPhase === 'ACTION_PHASE' && ClientState.isMyTurn() && !ClientState.pendingAbility && !window._isDragging) {
+                const acts = getEntityAvailableActions(activeState, ClientState.localPlayerRole, u.instanceId);
                 if (acts.length === 1) actionState = 'single';
                 else if (acts.length > 1) actionState = 'multiple';
             }
@@ -394,7 +464,7 @@ function renderPlayerBattlelines(player, prefix) {
                 isMicro: !isMobile, isNano: isMobile,
                 onClick: `window.handleEntityClick('${prefix}', '${line}', '${u.instanceId}')`,
                 onInspect: `window.inspectCard('${json}')`,
-                abilityUses: ClientState.gameState?.abilityUses || {}
+                abilityUses: activeState?.abilityUses || {}
             });
 
             let attachmentsHtml = renderAttachmentsRecursive(u.attachments, prefix, line, isLocalPlayer);
@@ -408,7 +478,9 @@ function renderPlayerBattlelines(player, prefix) {
 
 function renderHand(handCards) {
     const container = document.getElementById('player-hand-container');
-    const isTargetingMode = !!ClientState.pendingAbility || window._isDragging;
+    const isPreview = Boolean(ClientState.historyPreview?.displayState);
+    const activeState = isPreview ? ClientState.historyPreview.displayState : ClientState.gameState;
+    const isTargetingMode = !isPreview && (!!ClientState.pendingAbility || window._isDragging);
     const total = handCards.length;
 
     if (total === 0) {
@@ -421,7 +493,8 @@ function renderHand(handCards) {
 
     const isMobile = window.innerWidth < 768;
     const cardWidth = isMobile ? 128 : 144;
-    const containerWidth = window.innerWidth - 16;
+    const isDrawerDocked = !isMobile && document.getElementById('match-tabletop-screen')?.classList.contains('action-log-open');
+    const containerWidth = (window.innerWidth - (isDrawerDocked ? 360 : 0)) - 16;
     let overlap = isMobile ? 25 : 35;
 
     if (total > 1) {
@@ -435,15 +508,15 @@ function renderHand(handCards) {
     container.innerHTML = handCards.map((c, idx) => {
         const json = encodeURIComponent(JSON.stringify(c)).replace(/'/g, "%27");
         const cardRefId = c.instanceId || c.id;
-        const isSelected = ClientState.selectedCardId === cardRefId;
-        const isCasting = (ClientState.pendingAbility && ClientState.pendingAbility.entityId === cardRefId) || ClientState.activeMenuEntityId === cardRefId || (window._isDragging && window._dragCardId === cardRefId);
-        const isTargetable = (ClientState.pendingAbility && ClientState.validTargets.some(t => t.id === cardRefId)) || (window._isDragging && window._dragTargets && window._dragTargets.includes(cardRefId));
-        const isForceHover = window._forceHoverCardId === cardRefId;
+        const isSelected = !isPreview && ClientState.selectedCardId === cardRefId;
+        const isCasting = !isPreview && ((ClientState.pendingAbility && ClientState.pendingAbility.entityId === cardRefId) || ClientState.activeMenuEntityId === cardRefId || (window._isDragging && window._dragCardId === cardRefId));
+        const isTargetable = !isPreview && ((ClientState.pendingAbility && ClientState.validTargets.some(t => t.id === cardRefId)) || (window._isDragging && window._dragTargets && window._dragTargets.includes(cardRefId)));
+        const isForceHover = !isPreview && window._forceHoverCardId === cardRefId;
 
         let actionState = 'none';
         let playable = false;
 
-        if (ClientState.isMyTurn() && ClientState.gameState.turnPhase === 'ACTION_PHASE' && !ClientState.pendingAbility && !window._isDragging) {
+        if (!isPreview && ClientState.isMyTurn() && activeState.turnPhase === 'ACTION_PHASE' && !ClientState.pendingAbility && !window._isDragging) {
             const playState = window.getCardPlayState(cardRefId, c);
             playable = playState.playable;
 
@@ -457,7 +530,7 @@ function renderHand(handCards) {
             onMouseLeave: isForceHover ? `window._forceHoverCardId = null; window.updateUI();` : null,
             onClick: `window.handleHandCardClick('${cardRefId}')`,
             onInspect: `window.inspectCard('${json}', true)`,
-            abilityUses: ClientState.gameState?.abilityUses || {}
+            abilityUses: activeState?.abilityUses || {}
         });
 
         const baseDrop = 85;

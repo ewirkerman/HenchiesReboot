@@ -1,16 +1,69 @@
 import { canPlayCard, playCard, executeEntityAction, executeSacrificeDecision } from '../engine/flow.js';
-import { getValidAbilityTargets, getValidAttackTargets, getEntityAvailableActions } from '../engine/targeting.js';
-import { LINES } from '../engine/utils.js';
+import {
+    LINES,
+    getOwnerId,
+    findEntityLocation,
+    resolveTargetById,
+    getEntityAvailableActions
+} from '../engine/index.js';
+
+const MANDATORY_TARGETED_PLAY_TRIGGERS = new Set([
+    'PLAY',
+    'ON_BE_PLAYED',
+    'ON_PLAY',
+    'ON_PLAYED'
+]);
+
+const PLAY_ABILITY_TRIGGERS = new Set([
+    'PLAY',
+    'PLAY_OPTIONAL',
+    'ON_PLAY',
+    'ON_PLAYED',
+    'ON_BE_PLAYED',
+    'ON_PLAY_OPTIONAL',
+    'MODIFY_PLAY',
+    'WOULD_PLAY',
+    'WOULD_BE_PLAYED',
+    'WOULD_PLAY_OPTIONAL'
+]);
+
+function hasAbilityPayloadOrLimitCost(entity, abilityId, abilityInstanceId = null) {
+    if (!Array.isArray(entity?.abilities)) return false;
+    const ability = entity.abilities.find(
+        (ab) =>
+            typeof ab === 'object' &&
+            ab.abilityId === abilityId &&
+            (!abilityInstanceId || ab.instanceId === abilityInstanceId)
+    );
+    if (!ability) return false;
+
+    if (ability.triggerLimit === 'ONCE_PER_ROUND' || ability.triggerLimit === 'TWICE_PER_ROUND') {
+        return true;
+    }
+
+    return Boolean(
+        Array.isArray(ability.effects) &&
+        ability.effects.some(
+            (group) =>
+                Array.isArray(group?.payloads) &&
+                group.payloads.some((payload) => Boolean(payload?.isCost))
+        )
+    );
+}
 
 /**
- * Determines if a cost object represents a completely free action.
- * Used to enforce the constraint that the AI cannot infinite-loop 0-cost abilities.
+ * Determines if an action has zero engine-enforced resource, readiness, or payload cost.
+ * Note: `cost.freeAction === true` only means the source skips its per-turn Act/readiness cost;
+ * the ability may still spend Carnie/Tribe/Power or target-level `isCost` payloads (like `Blocker`).
  */
-function isCostFree(cost) {
+export function isCostFree(cost, entity = null, abilityId = null, abilityInstanceId = null) {
+    if (hasAbilityPayloadOrLimitCost(entity, abilityId, abilityInstanceId)) {
+        return false;
+    }
     if (!cost) return true;
-    if (cost.freeAction) return true;
 
-    const noReadiness = !cost.readinessCost || cost.readinessCost === 'NONE';
+    const noReadiness =
+        Boolean(cost.freeAction) || !cost.readinessCost || cost.readinessCost === 'NONE';
     const noCarnie = !(cost.carnie > 0) && !(cost.tent > 0);
     const noTribe = !(cost.tribeAmount > 0);
     const noPower = !(cost.power > 0);
@@ -19,8 +72,93 @@ function isCostFree(cost) {
 }
 
 /**
+ * Builds a target-scoped tracker key so using a 0-cost targeted ability (like `Blocker`)
+ * on one unit never blocks using that same ability on other valid targets in the same turn.
+ */
+export function getFreeActionKey(action, targetId = null) {
+    if (!action?.actionKey) return null;
+    return `${action.actionKey}::${targetId || ''}`;
+}
+
+/**
+ * Extracts the acting card or entity ID from an AI action descriptor.
+ */
+export function getActionEntityId(action) {
+    return action?.entityId || action?.cardId || null;
+}
+
+/**
+ * Checks whether an entity ID is currently in the specified player's hand.
+ */
+export function isEntityInHand(state, playerId, entityId) {
+    if (!entityId) return false;
+    const hand = state?.players?.[playerId]?.hand;
+    return Array.isArray(hand) && hand.some((c) => c.instanceId === entityId || c.id === entityId);
+}
+
+/**
+ * Builds an instanceId-independent canonical signature of an entity's full mechanical state
+ * (stats, readiness, cooldowns, abilities, passive flags, round uses, activeEffects, attachments).
+ * Used for both duplicate-action pruning and canonical game-state hashing.
+ */
+export function getEntitySignature(state, entity) {
+    if (!entity) return '';
+
+    const readiness = entity.readiness !== undefined ? Number(entity.readiness) : 1;
+    const usedActs = entity.acts
+        ? Object.keys(entity.acts).filter((k) => entity.acts[k]).sort().join(',')
+        : '';
+    const lifetimeUses = entity.lifetimeAbilityUses
+        ? Object.keys(entity.lifetimeAbilityUses)
+            .sort()
+            .map((k) => `${k}=${entity.lifetimeAbilityUses[k]}`)
+            .join(',')
+        : '';
+
+    const abilSig = Array.isArray(entity.abilities) && entity.abilities.length > 0
+        ? entity.abilities
+            .map((ab) => {
+                if (typeof ab === 'string') return ab;
+                const flags = Array.isArray(ab.passiveFlags) && ab.passiveFlags.length > 0
+                    ? ab.passiveFlags.slice().sort().join('&')
+                    : '';
+                const roundUses = ab.instanceId ? (state?.abilityUses?.[ab.instanceId] || 0) : 0;
+                return `${ab.abilityId || ''}:${ab.paramX ?? ''}:${flags}:${roundUses}`;
+            })
+            .sort()
+            .join('~')
+        : '';
+
+    const effectSig = Array.isArray(entity.activeEffects) && entity.activeEffects.length > 0
+        ? entity.activeEffects
+            .map((ef) => `${ef.type || ''}:${ef.stat || ''}:${ef.amount ?? ''}:${ef.grantedAbilityId || ''}:${ef.grantedAbilityParamX ?? ''}:${ef.duration ?? ef.turnsRemaining ?? ''}`)
+            .sort()
+            .join('~')
+        : '';
+
+    const attSig = Array.isArray(entity.attachments) && entity.attachments.length > 0
+        ? entity.attachments.map((att) => getEntitySignature(state, att)).sort().join('^')
+        : '';
+
+    return `${entity.id}:${entity.health || 0}/${entity.maxHealth || 0}:${entity.strength || 0}:${entity.power || 0}:${entity.armor || 0}:${readiness}:${entity.attackedThisTurn ? 1 : 0}:${usedActs}:${lifetimeUses}:${abilSig}:${effectSig}:[${attSig}]`;
+}
+
+function mapTargets(validTargets) {
+    if (!Array.isArray(validTargets) || validTargets.length === 0) return [];
+    return validTargets.map((t) => ({ id: t.id, line: t.line }));
+}
+
+function hasPlayTriggeredAbility(entity, abilityId) {
+    if (!entity?.abilities || !abilityId) return false;
+    return entity.abilities.some(
+        (ab) => ab.abilityId === abilityId && PLAY_ABILITY_TRIGGERS.has(ab.trigger)
+    );
+}
+
+/**
  * Base AI Interface / Contract.
- * Any AI Personality must extend this class and implement the abstract methods.
+ * Provides shared legal-action discovery, target expansion, deduplication,
+ * and move execution for both live turns and lookahead simulations.
  */
 export class BaseAIEngine {
     constructor(playerId) {
@@ -37,131 +175,327 @@ export class BaseAIEngine {
 
     /**
      * ABSTRACT: Subclasses must implement this to decide what to do during the sacrifice phase.
-     * @returns {Object} e.g. { action: 'OPTION_A', cardId: '...', detail: 'Card Name' } OR { action: 'SKIP' }
      */
     determineSacrifice(state) {
-        throw new Error("AIEngine subclass must implement determineSacrifice(state)");
+        throw new Error('AIEngine subclass must implement determineSacrifice(state)');
     }
 
     /**
      * ABSTRACT: Subclasses must implement this to select one action from the legal pool.
-     * @returns {Object|null} e.g. { action: actionObj, targetId: '...', targetLine: '...' }
      */
     determineMove(state, legalActions) {
-        throw new Error("AIEngine subclass must implement determineMove(state, legalActions)");
+        throw new Error('AIEngine subclass must implement determineMove(state, legalActions)');
     }
 
     /**
-     * Scans the gamestate and returns a flat array of every single legal action
-     * the AI can currently take, paired with all of its legal targets.
-     * Shared logic available to all AI subclasses.
+     * Optional async override for multi-threaded / non-blocking AI subclasses.
      */
-    computeAllLegalActions(state) {
+    async determineMoveAsync(state, legalActions) {
+        return this.determineMove(state, legalActions);
+    }
+
+    /**
+     * Resolves any entity across board, piles, or equator by instanceId or card id.
+     */
+    findEntity(state, entityId) {
+        return resolveTargetById(state, entityId);
+    }
+
+    /**
+     * Selects a scored candidate from the top `topXPercent`% of options.
+     */
+    selectOptionByDifficulty(scoredList, topXPercent = 1) {
+        if (!scoredList || scoredList.length === 0) return null;
+        scoredList.sort((a, b) => b.score - a.score);
+        const poolSize = Math.max(1, Math.ceil(scoredList.length * (topXPercent / 100)));
+        const pool = scoredList.slice(0, poolSize);
+        return pool[Math.floor(Math.random() * pool.length)];
+    }
+
+    /**
+     * Scans the gamestate and returns a flat array of every legal action `actorId`
+     * can take, reusing the engine's `getEntityAvailableActions` target & undoable metadata.
+     */
+    computeAllLegalActions(state, options = {}) {
+        const {
+            actorId = this.playerId,
+            usedFreeActions = this.usedFreeActions,
+            includeHand = true
+        } = options;
+
         const actions = [];
-        const player = state.players[this.playerId];
+        const player = state?.players?.[actorId];
         if (!player || state.turnPhase !== 'ACTION_PHASE') return actions;
 
-        const processEntityActions = (entity) => {
-            const available = getEntityAvailableActions(state, this.playerId, entity.instanceId || entity.id);
+        const pushNonPlayAction = (entity, act) => {
+            const entityId = entity.instanceId || entity.id;
+            const isFree = isCostFree(act.cost, entity, act.abilityId, act.abilityInstanceId);
+            const actionKey = `${entityId}_${act.abilityInstanceId || act.abilityId}`;
 
-            available.forEach(act => {
-                // If it's a native play, skip wrapping it in an ENTITY_ACTION. 
-                // The explicit canPlayCard block directly above this loop already 
-                // correctly creates the PLAY_CARD action for the AI to simulate.
-                if (act.type === 'PLAY') return;
+            if (
+                !act.requiresTarget &&
+                isFree &&
+                (usedFreeActions?.has(actionKey) || usedFreeActions?.has(`${actionKey}::`))
+            ) {
+                return;
+            }
 
-                const isFree = isCostFree(act.cost);
-                const actionKey = `${entity.instanceId || entity.id}_${act.abilityInstanceId || act.abilityId}`;
+            let targets = mapTargets(act.validTargets);
+            if (isFree && act.requiresTarget && usedFreeActions?.size > 0) {
+                targets = targets.filter(
+                    (t) =>
+                        !usedFreeActions.has(actionKey) &&
+                        !usedFreeActions.has(`${actionKey}::${t.id}`)
+                );
+            }
+            if (act.requiresTarget && targets.length === 0) return;
 
-                if (isFree && this.usedFreeActions.has(actionKey)) return;
-
-                let validTargets = [];
-                if (act.type === 'ATTACK') {
-                    validTargets = getValidAttackTargets(state, this.playerId, entity).map(t => ({ id: t.id, line: t.line }));
-                    if (validTargets.length === 0) return;
-                } else {
-                    const ab = entity.abilities?.find(a =>
-                        a.abilityId === act.abilityId && (!act.abilityInstanceId || a.instanceId === act.abilityInstanceId)
-                    );
-                    if (ab?.activation?.method === 'PLAYER_CHOICE') {
-                        validTargets = getValidAbilityTargets(state, this.playerId, entity.instanceId || entity.id, act.abilityId, act.abilityInstanceId).map(t => ({ id: t.id, line: t.line }));
-                        if (validTargets.length === 0) return;
-                    }
-                }
-
-                actions.push({
-                    type: 'ENTITY_ACTION',
-                    actionType: act.type,
-                    entityId: entity.instanceId || entity.id,
-                    entityName: entity.name,
-                    abilityId: act.abilityId,
-                    abilityInstanceId: act.abilityInstanceId,
-                    targets: validTargets,
-                    isFree: isFree,
-                    actionKey: actionKey
-                });
+            actions.push({
+                type: 'ENTITY_ACTION',
+                actionType: act.type,
+                entityId,
+                entityName: entity.name,
+                abilityId: act.abilityId,
+                abilityName: act.name || null,
+                abilityInstanceId: act.abilityInstanceId,
+                targets,
+                isFree,
+                actionKey,
+                undoable: act.undoable !== false
             });
         };
 
-        player.hand.forEach(card => {
-            const playCheck = canPlayCard(state, this.playerId, card);
-            if (playCheck.success) {
-                let mandatoryAbilityId = null;
-                let needsTarget = false;
-                let validTargets = [];
+        if (includeHand && Array.isArray(player.hand)) {
+            for (const card of player.hand) {
+                if (!card) continue;
+                const cardId = card.instanceId || card.id;
+                const available = getEntityAvailableActions(state, actorId, cardId);
+                if (available.length === 0) continue;
 
-                if (card.abilities) {
-                    const playAb = card.abilities.find(ab => ['PLAY', 'PLAY_OPTIONAL', 'ON_BE_PLAYED', 'ON_PLAYED'].includes(ab.trigger) && ab.activation?.method === 'PLAYER_CHOICE');
-                    if (playAb) {
-                        needsTarget = true;
-                        mandatoryAbilityId = playAb.abilityId;
-                        validTargets = getValidAbilityTargets(state, this.playerId, card.instanceId || card.id, playAb.abilityId).map(t => ({ id: t.id, line: t.line }));
+                let playAllowed = null;
+                const checkCanPlay = () => {
+                    if (playAllowed === null) {
+                        playAllowed = Boolean(canPlayCard(state, actorId, card)?.success);
                     }
-                }
+                    return playAllowed;
+                };
 
-                if (needsTarget) {
-                    if (validTargets.length > 0) {
-                        actions.push({ type: 'PLAY_CARD', cardId: card.instanceId || card.id, cardName: card.name, abilityId: mandatoryAbilityId, targets: validTargets });
+                const hasMandatoryTargetedPlay = Boolean(
+                    card.abilities?.some(
+                        (ab) =>
+                            MANDATORY_TARGETED_PLAY_TRIGGERS.has(ab.trigger) &&
+                            ab.activation?.method === 'PLAYER_CHOICE'
+                    )
+                );
+
+                for (const act of available) {
+                    if (act.type === 'PLAY' || act.isPlayAbility) {
+                        if (!checkCanPlay()) continue;
+                        if (act.abilityId === 'native_play' && hasMandatoryTargetedPlay) continue;
+
+                        const targets = mapTargets(act.validTargets);
+                        if (act.requiresTarget && targets.length === 0) continue;
+
+                        actions.push({
+                            type: 'PLAY_CARD',
+                            cardId,
+                            cardName: card.name,
+                            abilityId: act.abilityId === 'native_play' ? null : act.abilityId,
+                            targets,
+                            undoable: act.undoable !== false
+                        });
+                    } else {
+                        pushNonPlayAction(card, act);
                     }
-                } else {
-                    actions.push({ type: 'PLAY_CARD', cardId: card.instanceId || card.id, cardName: card.name, abilityId: null, targets: [] });
                 }
             }
-            processEntityActions(card);
-        });
+        }
 
-        LINES.forEach(line => {
-            if (player.lines[line]) player.lines[line].forEach(u => processEntityActions(u));
-        });
+        if (player.lines) {
+            for (const line of LINES) {
+                const units = player.lines[line];
+                if (!Array.isArray(units)) continue;
+                for (const unit of units) {
+                    const entityId = unit.instanceId || unit.id;
+                    const available = getEntityAvailableActions(state, actorId, entityId);
+                    for (const act of available) {
+                        if (act.type === 'PLAY' || act.isPlayAbility) continue;
+                        pushNonPlayAction(unit, act);
+                    }
+                }
+            }
+        }
 
-        if (state.equator) {
-            state.equator.forEach(item => {
-                if (item.ownerId === this.playerId || item.type === 'artifact') processEntityActions(item);
-            });
+        if (Array.isArray(state.equator)) {
+            for (const item of state.equator) {
+                if (!item) continue;
+                const itemOwner = item.ownerId || getOwnerId(state, item);
+                if (itemOwner !== actorId && item.type !== 'artifact') continue;
+
+                const entityId = item.instanceId || item.id;
+                const available = getEntityAvailableActions(state, actorId, entityId);
+                for (const act of available) {
+                    if (act.type === 'PLAY' || act.isPlayAbility) continue;
+                    pushNonPlayAction(item, act);
+                }
+            }
         }
 
         return actions;
     }
 
     /**
-     * Main execution pipeline. The external hook calls this repeatedly.
+     * Expands target arrays on legal actions into flat `{ action, targetId, targetLine }` options.
+     */
+    getExpandedOptions(legalActions, includePass = true) {
+        const options = includePass
+            ? [{ action: { type: 'PASS' }, targetId: null, targetLine: null }]
+            : [];
+
+        for (const action of legalActions) {
+            if (action.targets?.length > 0) {
+                for (const target of action.targets) {
+                    options.push({ action, targetId: target.id, targetLine: target.line });
+                }
+            } else {
+                options.push({ action, targetId: null, targetLine: null });
+            }
+        }
+        return options;
+    }
+
+    /**
+     * Deduplicates functionally identical options across both sources and targets
+     * (e.g., identical copies in hand or identical twin units on the same unordered line)
+     * without collapsing copies that differ in line, owner, buffs, readiness, abilities, or attachments.
+     */
+    deduplicateOptions(state, options) {
+        const unique = [];
+        const signatures = new Set();
+
+        for (const opt of options) {
+            if (opt.action.type === 'PASS') {
+                unique.push(opt);
+                continue;
+            }
+
+            let sig = '';
+            const entity = this.findEntity(state, getActionEntityId(opt.action));
+            if (entity) {
+                const loc = findEntityLocation(state, entity);
+                sig += `Src[${loc?.zone || ''}|${getEntitySignature(state, entity)}]_`;
+            }
+
+            let tgtSig = `${opt.targetId || ''}|${opt.targetLine || ''}`;
+            if (opt.targetId) {
+                const targetEntity = this.findEntity(state, opt.targetId);
+                if (targetEntity) {
+                    const targetLoc = findEntityLocation(state, targetEntity);
+                    const targetOwner = targetEntity.ownerId || getOwnerId(state, targetEntity) || '';
+                    tgtSig = `${targetOwner}|${targetLoc?.zone || ''}|${getEntitySignature(state, targetEntity)}|${opt.targetLine || ''}`;
+                }
+            }
+
+            if (opt.action.type === 'PLAY_CARD') {
+                sig += `Act[PLAY_CARD|${opt.action.abilityId || ''}]_Tgt[${tgtSig}]`;
+            } else {
+                // Distinguish non-unique ability instances only by abilityId (not random instanceId) so identical twins dedupe
+                sig += `Act[${opt.action.type}|${opt.action.actionType}|${opt.action.abilityId}]_Tgt[${tgtSig}]`;
+            }
+
+            if (!signatures.has(sig)) {
+                signatures.add(sig);
+                unique.push(opt);
+            }
+        }
+        return unique;
+    }
+
+    /**
+     * Executes a single expanded move against `targetState` (used by both live execution and simulation).
+     */
+    applyMoveToState(targetState, move, actorId = this.playerId) {
+        if (!move?.action) return { success: false };
+        const { action, targetId, targetLine } = move;
+
+        if (action.type === 'PASS') return { success: true };
+
+        if (action.type === 'PLAY_CARD') {
+            return playCard(targetState, actorId, action.cardId, 'back', action.abilityId, targetId);
+        }
+
+        if (action.type === 'ENTITY_ACTION') {
+            const entityId = getActionEntityId(action);
+            if (isEntityInHand(targetState, actorId, entityId)) {
+                const entity = this.findEntity(targetState, entityId);
+                if (action.abilityId === 'native_play' || action.actionType === 'PLAY') {
+                    return playCard(targetState, actorId, entityId, 'back', null, targetId);
+                }
+                if (hasPlayTriggeredAbility(entity, action.abilityId)) {
+                    return playCard(targetState, actorId, entityId, 'back', action.abilityId, targetId);
+                }
+            }
+
+            return executeEntityAction(
+                targetState,
+                actorId,
+                entityId,
+                action.actionType,
+                action.abilityId,
+                targetId,
+                targetLine,
+                action.abilityInstanceId
+            );
+        }
+
+        return { success: false };
+    }
+
+    _commitSelectedMove(state, move) {
+        if (!move || !move.action || move.action.type === 'PASS') {
+            return { executed: false, type: 'PASS', detail: null };
+        }
+
+        const { action } = move;
+        const res = this.applyMoveToState(state, move, this.playerId);
+
+        if (action.type === 'PLAY_CARD') {
+            return { executed: Boolean(res?.success), type: 'PLAY_CARD', detail: action.cardName, result: res };
+        }
+
+        if (action.type === 'ENTITY_ACTION') {
+            if (res?.success && action.isFree && action.actionKey) {
+                this.usedFreeActions.add(getFreeActionKey(action, move.targetId));
+            }
+            return { executed: Boolean(res?.success), type: action.actionType, detail: action.entityName, result: res };
+        }
+
+        return { executed: false, type: 'ERROR', detail: 'Unknown action configuration' };
+    }
+
+    _executeSacrificePhase(state) {
+        const decision = this.determineSacrifice(state);
+        console.info('[HARVEST_TRACE] Applying AI sacrifice locally', {
+            playerId: this.playerId,
+            option: decision.action,
+            cardId: decision.cardId,
+            detail: decision.detail
+        });
+        executeSacrificeDecision(state, decision.action, decision.cardId);
+        return {
+            executed: true,
+            type: decision.action === 'SKIP' ? 'SACRIFICE_SKIP' : 'SACRIFICE',
+            action: { action: decision.action, cardId: decision.cardId },
+            detail: decision.detail
+        };
+    }
+
+    /**
+     * Main synchronous execution pipeline.
      */
     executeNextMove(state) {
         if (state.turnPhase === 'SACRIFICE_DECISION') {
-            const decision = this.determineSacrifice(state);
-            console.info('[HARVEST_TRACE] Applying AI sacrifice locally', {
-                playerId: this.playerId,
-                option: decision.action,
-                cardId: decision.cardId,
-                detail: decision.detail
-            });
-            executeSacrificeDecision(state, decision.action, decision.cardId);
-            return {
-                executed: true,
-                type: decision.action === 'SKIP' ? 'SACRIFICE_SKIP' : 'SACRIFICE',
-                action: { action: decision.action, cardId: decision.cardId },
-                detail: decision.detail
-            };
+            return this._executeSacrificePhase(state);
         }
 
         const legalActions = this.computeAllLegalActions(state);
@@ -170,22 +504,23 @@ export class BaseAIEngine {
         }
 
         const move = this.determineMove(state, legalActions);
-        if (!move || !move.action) {
-            return { executed: false, type: 'PASS', detail: null };
+        return this._commitSelectedMove(state, move);
+    }
+
+    /**
+     * Async execution pipeline for non-blocking / multi-threaded Web Worker search.
+     */
+    async executeNextMoveAsync(state) {
+        if (state.turnPhase === 'SACRIFICE_DECISION') {
+            return this._executeSacrificePhase(state);
         }
 
-        const { action, targetId, targetLine } = move;
-
-        if (action.type === 'PLAY_CARD') {
-            const res = playCard(state, this.playerId, action.cardId, 'back', action.abilityId, targetId);
-            return { executed: res.success, type: 'PLAY_CARD', detail: action.cardName, result: res };
-        }
-        else if (action.type === 'ENTITY_ACTION') {
-            const res = executeEntityAction(state, this.playerId, action.entityId, action.actionType, action.abilityId, targetId, targetLine, action.abilityInstanceId);
-            if (res.success && action.isFree) this.usedFreeActions.add(action.actionKey);
-            return { executed: res.success, type: action.actionType, detail: action.entityName, result: res };
+        const legalActions = this.computeAllLegalActions(state);
+        if (legalActions.length === 0) {
+            return { executed: false, type: 'NO_MOVES', detail: null };
         }
 
-        return { executed: false, type: 'ERROR', detail: 'Unknown action configuration' };
+        const move = await this.determineMoveAsync(state, legalActions);
+        return this._commitSelectedMove(state, move);
     }
 }

@@ -10,6 +10,7 @@
    7. Card Size Variants (Standard Overrides, Micro, Nano)
    8. Tabletop Board, Battlelines & Unit Stacks
    9. Game HUD Action Buttons
+   10. History Preview Mode, Spotlight & Delta Pills
    ========================================================================== */
 
 /* ==========================================================================
@@ -932,4 +933,137 @@
 .action-button-attack:hover {
   background-color: #7f1d1d;
   border-color: #f87171;
+}
+
+/* ==========================================================================
+   10. HISTORY PREVIEW MODE, SPOTLIGHT & DELTA PILLS
+   ========================================================================== */
+
+/* Desaturate non-involved cards & zones individually so spotlighted cards stay 100% saturated */
+.history-preview-mode #opponent-board,
+.history-preview-mode #player-board {
+  border-color: rgba(34, 211, 238, 0.35) !important;
+  box-shadow: inset 0 0 0 1px rgba(34, 211, 238, 0.18);
+}
+
+.history-preview-mode game-card > *,
+.history-preview-mode #opp-deck-container > *,
+.history-preview-mode #player-deck-container > *,
+.history-preview-mode #opp-discard-container > *,
+.history-preview-mode #player-discard-container > *,
+.history-preview-mode #opp-deck-badge,
+.history-preview-mode #player-deck-badge,
+.history-preview-mode #opp-discard-badge,
+.history-preview-mode #player-discard-badge {
+  filter: grayscale(0.92) brightness(0.58);
+  opacity: 0.72;
+  transition: filter 0.2s ease, opacity 0.2s ease, box-shadow 0.2s ease;
+}
+
+.history-preview-mode #player-hand-wrapper {
+  opacity: 0.45;
+}
+
+/* Full-saturation spotlight on involved cards & destination piles */
+.history-preview-mode .history-spotlight,
+.history-preview-mode game-card.history-spotlight > *,
+.history-preview-mode .history-spotlight > *,
+.history-preview-mode .history-spotlight game-card > *,
+.history-preview-mode .history-spotlight .card-field-dimmed {
+  filter: none !important;
+  opacity: 1 !important;
+}
+
+.history-preview-mode game-card.history-spotlight--source > *,
+.history-preview-mode .history-spotlight--source {
+  box-shadow: 0 0 0 2px #fbbf24, 0 0 18px rgba(251, 191, 36, 0.75) !important;
+  z-index: 45 !important;
+}
+
+.history-preview-mode game-card.history-spotlight--target > *,
+.history-preview-mode .history-spotlight--target {
+  box-shadow: 0 0 0 2px #e879f9, 0 0 18px rgba(232, 121, 249, 0.75) !important;
+  z-index: 45 !important;
+}
+
+.history-preview-mode game-card.history-spotlight--danger > *,
+.history-preview-mode .history-spotlight--danger {
+  box-shadow: 0 0 0 2px #f43f5e, 0 0 18px rgba(244, 63, 94, 0.8) !important;
+  z-index: 45 !important;
+}
+
+.history-preview-mode .history-spotlight--zone,
+.history-preview-mode .history-spotlight--zone > * {
+  box-shadow: 0 0 0 2px #22d3ee, 0 0 16px rgba(34, 211, 238, 0.65) !important;
+  border-color: #22d3ee !important;
+}
+
+/* Floating effect / outcome pills anchored above involved cards */
+.history-delta-pill {
+  position: fixed;
+  transform: translate(-50%, -50%);
+  padding: 2px 7px;
+  border-radius: 9999px;
+  font-size: 10px;
+  font-weight: 900;
+  line-height: 1.2;
+  white-space: nowrap;
+  letter-spacing: 0.02em;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  pointer-events: none;
+}
+
+.history-delta-pill--danger {
+  background: rgba(159, 18, 57, 0.96);
+  color: #ffe4e6;
+  border-color: #fb7185;
+}
+
+.history-delta-pill--buff {
+  background: rgba(6, 95, 70, 0.96);
+  color: #d1fae5;
+  border-color: #34d399;
+}
+
+.history-delta-pill--status {
+  background: rgba(124, 45, 18, 0.96);
+  color: #ffedd5;
+  border-color: #fb923c;
+}
+
+.history-delta-pill--zone {
+  background: rgba(14, 116, 144, 0.96);
+  color: #cffafe;
+  border-color: #22d3ee;
+}
+
+.history-delta-pill--neutral {
+  background: rgba(30, 41, 59, 0.96);
+  color: #f1f5f9;
+  border-color: #94a3b8;
+}
+
+/* Docked Action Log Drawer (Desktop): shrink playable space instead of covering the board */
+@media (min-width: 768px) {
+  #match-tabletop-screen {
+    transition: padding-right 0.25s ease-out;
+  }
+
+  #match-tabletop-screen.action-log-open {
+    padding-right: calc(360px + 0.5rem) !important;
+  }
+
+  #match-tabletop-screen #player-hand-wrapper {
+    transition: width 0.25s ease-out, right 0.25s ease-out;
+  }
+
+  #match-tabletop-screen.action-log-open #player-hand-wrapper {
+    right: 360px !important;
+    width: calc(100% - 360px) !important;
+  }
+
+  #match-tabletop-screen.action-log-open #action-log-backdrop {
+    display: none !important;
+  }
 }

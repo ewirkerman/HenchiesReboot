@@ -1,5 +1,5 @@
 import { Action, ACTION_REGISTRY } from './core.js';
-import { findEntityLocation, markHiddenInformationReveal, moveEntity, normalizeEntityCooldownGroups } from '../utils.js';
+import { findEntityLocation, hasEngineFlag, markHiddenInformationReveal, moveEntity, normalizeEntityCooldownGroups } from '../utils.js';
 import { SetStatAction } from './set_stat.js';
 
 export class PlayAction extends Action {
@@ -8,6 +8,7 @@ export class PlayAction extends Action {
         instance.maxHealth = instance.maxHealth || instance.health || 1;
         if (instance.health === undefined || instance.health <= 0) instance.health = instance.maxHealth;
         instance.readiness = ['artifact', 'boon'].includes(instance.type) ? 1 : 0;
+        if (hasEngineFlag(engine.state, instance, 'PLAY_EXHAUSTS')) instance.readiness = -1;
         instance.armor = 0;
         normalizeEntityCooldownGroups(instance);
 
@@ -47,7 +48,34 @@ export class PlayAction extends Action {
             }
         }
 
-        engine.state.history_log.push({ text: `🃏 Played ${instance.name} [instanceId=${instance.instanceId}].`, depth: this.getLogDepth(engine) });
+        // Emit a clean, structured history entry (no raw [instanceId=...] in player-facing text)
+        const depth = this.getLogDepth(engine);
+        const actor = ownerId === 'player1' ? 'PLAYER1' : (ownerId === 'player2' ? 'PLAYER2' : 'SYSTEM');
+        const actorName = engine.state.players?.[ownerId]?.name || (ownerId === 'player1' ? 'Player 1' : 'Opponent');
+        const turn = engine.state.turnNumber ?? engine.state.turn ?? 1;
+        const zoneSummary = instance.type === 'unit' ? `played to ${destZone} line` : 'played';
+        const costBadge = typeof instance.cost === 'number' ? `${instance.cost} Cost` : '';
+
+        engine.state.history_log.push({
+            text: `🃏 ${actorName} ${zoneSummary} ${instance.name}.`,
+            depth,
+            turn,
+            actor,
+            actorName,
+            type: 'PLAY_CARD',
+            sourceCard: {
+                instanceId: instance.instanceId,
+                id: instance.id,
+                cardId: instance.cardId,
+                name: instance.name,
+                type: instance.type,
+                tribe: instance.tribe
+            },
+            summary: zoneSummary,
+            badge: costBadge,
+            badgeTone: 'neutral',
+            isSubEvent: depth > 0
+        });
 
         const ctx = this.payload.eventContext || {};
         if (ctx.chosenAbilityId) {

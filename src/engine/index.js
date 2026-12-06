@@ -25,6 +25,7 @@ const {
     getAvatar,
     resolveResourceKey,
     LINES,
+    evaluatePayment,
     canAffordCost,
     payCost,
     getAttackCost,
@@ -37,17 +38,45 @@ const {
     updateAbilityLevel
 } = ALL_ENGINE_UTILS;
 
+const readOnlyProxyCache = new WeakMap();
+const readOnlyMutatingArrayMethods = new Set([
+    'copyWithin', 'fill', 'pop', 'push', 'reverse', 'shift', 'sort', 'splice', 'unshift'
+]);
+const readOnlyMutatingEngineMethods = new Set([
+    'executeAbility', 'moveEntity', 'acquireTargets', 'processStack', 'queueTriggers',
+    'emit', '_checkAndPayCost', '_resolvePayloads', '_evaluateTriggerMatch'
+]);
+
 function createReadOnlyProxy(obj) {
     if (typeof obj !== 'object' || obj === null) return obj;
+    if (readOnlyProxyCache.has(obj)) return readOnlyProxyCache.get(obj);
 
-    return new Proxy(obj, {
+    const proxy = new Proxy(obj, {
         get(target, prop) {
-            const val = target[prop];
-            // Recursively wrap nested objects on-the-fly as they are accessed
+            const val = Reflect.get(target, prop, target);
+
+            if (Array.isArray(target) && readOnlyMutatingArrayMethods.has(String(prop))) {
+                return () => {
+                    console.warn(`[Sandbox] Blocked mutation attempt on array method: ${String(prop)}`);
+                    return undefined;
+                };
+            }
+
             if (typeof val === 'object' && val !== null) {
                 return createReadOnlyProxy(val);
             }
-            return typeof val === 'function' ? val.bind(target) : val;
+
+            if (typeof val === 'function') {
+                if (readOnlyMutatingEngineMethods.has(String(prop))) {
+                    return () => {
+                        console.warn(`[Sandbox] Blocked mutation attempt on engine method: ${String(prop)}`);
+                        return undefined;
+                    };
+                }
+                return val.bind(target);
+            }
+
+            return val;
         },
         set(target, prop, value) {
             console.warn(`[Sandbox] Blocked mutation attempt on property: ${String(prop)}`);
@@ -58,6 +87,9 @@ function createReadOnlyProxy(obj) {
             return true;
         }
     });
+
+    readOnlyProxyCache.set(obj, proxy);
+    return proxy;
 }
 
 function isZoneMovementEvent(eventType) {
@@ -75,8 +107,10 @@ function describeEntity(entity) {
 export class GameEngine {
     constructor(state) {
         this.state = state || {};
+        EngineUtils.restoreAttachmentHostReferences(this.state);
         this.stack = [];
         this.processingDepth = 0;
+        this._logDepth = 0;
         this.activeChainAbilities = new Set();
 
         this.debugConfig = this.state.debugConfig || { enableNearMisses: true };
@@ -432,7 +466,10 @@ export class GameEngine {
     }
 
     processStack(count, originatingEvent = null) {
-        this.processingDepth = (this.processingDepth || 0) + 1;
+        const isLifecycleModifier = typeof originatingEvent === 'string' &&
+            (originatingEvent.startsWith('WOULD_') || originatingEvent.startsWith('MODIFY_'));
+        const depthDelta = isLifecycleModifier ? 0 : 1;
+        this.processingDepth = (this.processingDepth || 0) + depthDelta;
         let rootEventCancelled = false;
         const isUninterruptibleLifecycleEvent = originatingEvent === 'GAME_STARTING';
 
@@ -465,7 +502,7 @@ export class GameEngine {
             }
         }
 
-        this.processingDepth--;
+        this.processingDepth -= depthDelta;
         if (this.processingDepth <= 0) {
             this.activeChainAbilities.clear();
             this.processingDepth = 0;
@@ -494,13 +531,6 @@ export class GameEngine {
 
         log(this.state, `  ▶ [ABILITY] '${ability.name}' abilityId=${ability.abilityId || 'unknown'} abilityInstanceId=${ability.instanceId || 'none'} from=${describeEntity(source)} trigger=${ability.trigger || 'unknown'} eventSource=${describeEntity(eventPayload?.source)} eventTarget=${describeEntity(eventPayload?.target)}`);
         try {
-            if (ability.abilityId !== 'native_attack') {
-                this.state.history_log.push({
-                    text: `✨ ${source.name || 'Entity'} activated '${ability.name}' [entityId=${source.instanceId || source.id || 'none'} abilityId=${ability.abilityId || 'unknown'} event=${originatingEvent || ability.trigger || 'unknown'}]`,
-                    depth: Math.max(0, (this.state._actionDepth || 0) + (this.processingDepth || 0) - 1)
-                });
-            }
-
             if (!ability.effects || !Array.isArray(ability.effects)) {
                 warn(this.state, `[Engine] Ability '${ability.name}' has no effects array. Skipping.`);
                 return;
@@ -508,23 +538,84 @@ export class GameEngine {
 
             ownerId = ownerId || source.ownerId || getOwnerId(this.state, source) || this.state.activePlayerId;
             if (!eventPayload) eventPayload = {};
-            if (!this._checkAndPayCost(ability, source, ownerId, eventPayload)) {
+            const paymentResult = this._checkAndPayCost(ability, source, ownerId, eventPayload);
+            if (!paymentResult) {
                 return;
             }
 
-            if (ability.trigger === 'MANUAL') {
-                const ActClass = ACTION_REGISTRY['ACT'];
-                if (ActClass) {
-                    new ActClass({ source: source, eventContext: { abilityId: ability.abilityId } }).run(this);
-                }
+            // Log structured activation metadata only after trigger limits, readiness, and resource costs pass
+            const prevLogDepth = this._logDepth || 0;
+            const logsAbilityFrame = ability.abilityId !== 'native_attack';
+            if (logsAbilityFrame) {
+                const depth = prevLogDepth;
+                const eventTag = originatingEvent || ability.trigger || 'unknown';
+                const isTurnStarting = eventTag === 'TURN_STARTING';
+                const isAutoUpkeep = isTurnStarting || eventTag === 'GAME_STARTING';
+                const isManual = eventTag === 'MANUAL' || ability.trigger === 'MANUAL';
+                const actor = ownerId === 'player1' ? 'PLAYER1' : (ownerId === 'player2' ? 'PLAYER2' : 'SYSTEM');
+                const actorName = this.state.players?.[ownerId]?.name || (ownerId === 'player1' ? 'Player 1' : 'Opponent');
+                const turn = this.state.turnNumber ?? this.state.turn ?? 1;
+                const costLabel = paymentResult.costLabel || '';
+
+                this.state.history_log.push({
+                    text: `✨ ${source.name || 'Entity'} ${isManual ? 'used' : 'triggered'} '${ability.name}'${costLabel ? ` (${costLabel})` : ''}.`,
+                    depth,
+                    turn,
+                    actor,
+                    actorName,
+                    type: 'ABILITY',
+                    sourceCard: {
+                        instanceId: source.instanceId,
+                        id: source.id,
+                        cardId: source.cardId,
+                        name: source.name || 'Entity',
+                        type: source.type,
+                        tribe: source.tribe
+                    },
+                    abilityId: ability.abilityId,
+                    abilityName: ability.name,
+                    triggerEvent: eventTag,
+                    summary: isManual ? 'used' : 'triggered',
+                    badge: costLabel,
+                    badgeTone: 'neutral',
+                    costPaid: paymentResult.costPaid,
+                    isSubEvent: depth > 0 && !isAutoUpkeep,
+                    isUpkeep: isAutoUpkeep,
+                    _isTurnStartTrigger: isTurnStarting
+                });
+                this._logDepth = prevLogDepth + 1;
             }
 
-            const lockedTargets = acquireTargets(this.state, ability, source, eventPayload, ownerId);
-            this._resolvePayloads(ability, source, eventPayload, ownerId, lockedTargets, originatingEvent);
+            try {
+                if (ability.trigger === 'MANUAL') {
+                    const ActClass = ACTION_REGISTRY['ACT'];
+                    if (ActClass) {
+                        new ActClass({ source: source, eventContext: { abilityId: ability.abilityId } }).run(this);
+                    }
+                }
+
+                const lockedTargets = acquireTargets(this.state, ability, source, eventPayload, ownerId);
+                this._resolvePayloads(ability, source, eventPayload, ownerId, lockedTargets, originatingEvent);
+            } finally {
+                this._logDepth = prevLogDepth;
+            }
 
         } catch (error) {
             console.error(`[Engine] CRITICAL ERROR executing ability '${ability?.name}':`, error);
         }
+    }
+
+    _formatTribeLabel(tribeKey) {
+        if (!tribeKey) return '';
+        const match = this.state.tribeCatalog?.find(
+            tc => tc.id?.toLowerCase() === String(tribeKey).toLowerCase() || tc.name?.toLowerCase() === String(tribeKey).toLowerCase()
+        );
+        if (match?.name) return match.name;
+        return String(tribeKey)
+            .replace(/^tribe_/i, '')
+            .split('_')
+            .map(w => w ? w.charAt(0).toUpperCase() + w.slice(1).toLowerCase() : '')
+            .join(' ');
     }
 
     _checkAndPayCost(ability, source, ownerId, eventPayload) {
@@ -562,10 +653,36 @@ export class GameEngine {
         const lifetimeUses = source.lifetimeAbilityUses?.[ability.abilityId] || 0;
         const escalateAmount = cost.escalates ? lifetimeUses : 0;
 
-        const affordCheck = canAffordCost(this.state, p, source, cost, escalateAmount, false);
-        if (!affordCheck.success) {
+        const payment = evaluatePayment(this.state, p, source, cost, escalateAmount, false);
+        if (!payment.success) {
             if (shouldLog) this._logNearMiss(ability, source, `Could not afford trigger cost`);
-            if (ability.trigger !== 'MANUAL') this.state.history_log.push({ text: `⚠️ ${source.name} tried to trigger '${ability.name}', but lacked resources.`, depth: this.state._actionDepth || this.processingDepth || 0 });
+            if (ability.trigger !== 'MANUAL') {
+                const depth = this._logDepth || 0;
+                const actor = ownerId === 'player1' ? 'PLAYER1' : (ownerId === 'player2' ? 'PLAYER2' : 'SYSTEM');
+                const actorName = this.state.players?.[ownerId]?.name || (ownerId === 'player1' ? 'Player 1' : 'Opponent');
+                this.state.history_log.push({
+                    text: `⚠️ ${source.name} tried to trigger '${ability.name}', but lacked resources.`,
+                    depth,
+                    turn: this.state.turnNumber ?? this.state.turn ?? 1,
+                    actor,
+                    actorName,
+                    type: 'ABILITY',
+                    sourceCard: {
+                        instanceId: source.instanceId,
+                        id: source.id,
+                        cardId: source.cardId,
+                        name: source.name || 'Entity',
+                        type: source.type,
+                        tribe: source.tribe
+                    },
+                    abilityId: ability.abilityId,
+                    abilityName: ability.name,
+                    summary: 'lacked resources for',
+                    badge: 'Unpaid',
+                    badgeTone: 'neutral',
+                    isSubEvent: depth > 0
+                });
+            }
             return false;
         }
 
@@ -578,16 +695,39 @@ export class GameEngine {
         }
 
         const isReuseReadinessExempt = cost.readinessCost && cost.readinessCost !== 'NONE' && cost.reuseIgnoresReadiness && previousUses > 0;
+        let readinessPaid = 'NONE';
         if (!cost.freeAction && !isHandAct && !isReuseReadinessExempt) {
-            if (cost.readinessCost === 'EXHAUSTS') source.readiness -= 2;
-            else if (cost.readinessCost === 'UNREADIES') source.readiness -= 1;
+            if (cost.readinessCost === 'EXHAUSTS') {
+                source.readiness -= 2;
+                readinessPaid = 'EXHAUSTS';
+            } else if (cost.readinessCost === 'UNREADIES') {
+                source.readiness -= 1;
+                readinessPaid = 'UNREADIES';
+            }
 
             source.readiness = Math.max(getReadinessFloor(this.state, source), source.readiness);
         }
 
         payCost(this.state, p, source, cost, escalateAmount, false);
 
-        return true;
+        const tribeLabel = this._formatTribeLabel(payment.entityTribe);
+        const costParts = [];
+        if (payment.tribeDeduct > 0) costParts.push(`${payment.tribeDeduct} ${tribeLabel || 'Tribe'}`);
+        if (payment.carnieDeduct > 0) costParts.push(`${payment.carnieDeduct} Carnie`);
+        if (payment.pCost > 0) costParts.push(`${payment.pCost} Power`);
+
+        return {
+            success: true,
+            costLabel: costParts.join(' + '),
+            costPaid: {
+                carnie: payment.carnieDeduct || 0,
+                tribe: payment.tribeDeduct || 0,
+                tribeKey: payment.entityTribe || null,
+                tribeLabel,
+                power: payment.pCost || 0,
+                readiness: readinessPaid
+            }
+        };
     }
 
     isAbilityUndoable(ability, source, ownerId = null, eventPayload = null) {
@@ -961,16 +1101,23 @@ export class GameEngine {
                         manualTarget = eventPayload.target;
                     }
 
+                    // Ensure attachment `.host` back-links are current on state and script references
+                    EngineUtils.restoreAttachmentHostReferences(this.state);
+                    EngineUtils.syncAttachmentHost(this.state, targetEnt);
+                    EngineUtils.syncAttachmentHost(this.state, source);
+                    EngineUtils.syncAttachmentHost(this.state, manualTarget);
+
                     // Create read-only proxies on the fly to protect data without structuredClone penalty
                     const safeState = createReadOnlyProxy(this.state);
                     const safeTarget = createReadOnlyProxy(targetEnt);
                     const safeSource = createReadOnlyProxy(source);
                     const safeManualTarget = createReadOnlyProxy(manualTarget);
                     const safeEventPayload = createReadOnlyProxy(eventPayload);
+                    const safeEngine = createReadOnlyProxy(this);
 
                     const fn = new Function('target', 'source', 'manualTarget', 'state', 'eventPayload', 'engine', 'paramX', '"use strict";\n' + cleanScript);
 
-                    const result = fn(safeTarget, safeSource, safeManualTarget, safeState, safeEventPayload, this, resolvedParamX);
+                    const result = fn(safeTarget, safeSource, safeManualTarget, safeState, safeEventPayload, safeEngine, resolvedParamX);
 
                     return node.operator === '==' ? !!result : !result;
                 } catch (e) {

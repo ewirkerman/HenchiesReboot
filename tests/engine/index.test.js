@@ -507,7 +507,7 @@ describe('index.js GameEngine', () => {
             const source = { instanceId: 's1', ownerId: 'player1', readiness: 1 };
             const ability = { abilityId: 'ab1', triggerLimit: 'ONCE_PER_ROUND', trigger: 'MANUAL', cost: { carnie: 0 } };
 
-            expect(engine._checkAndPayCost(ability, source, 'player1', {})).toBe(true);
+            expect(engine._checkAndPayCost(ability, source, 'player1', {})).toEqual(expect.objectContaining({ success: true }));
             expect(engine._checkAndPayCost(ability, source, 'player1', {})).toBe(false);
         });
 
@@ -516,7 +516,7 @@ describe('index.js GameEngine', () => {
             const source = { instanceId: 's2', ownerId: 'player1', readiness: 2 };
             const ability = { abilityId: 'ab2', trigger: 'MANUAL', cost: { readinessCost: 'EXHAUSTS', carnie: 0 } };
 
-            expect(engine._checkAndPayCost(ability, source, 'player1', {})).toBe(true);
+            expect(engine._checkAndPayCost(ability, source, 'player1', {})).toEqual(expect.objectContaining({ success: true }));
             expect(source.readiness).toBe(0);
         });
 
@@ -539,7 +539,7 @@ describe('index.js GameEngine', () => {
             };
             const ability = { abilityId: 'ab_exhaust', trigger: 'MANUAL', cost: { readinessCost: 'EXHAUSTS', carnie: 0 } };
 
-            expect(engine._checkAndPayCost(ability, source, 'player1', {})).toBe(true);
+            expect(engine._checkAndPayCost(ability, source, 'player1', {})).toEqual(expect.objectContaining({ success: true }));
             expect(source.readiness).toBe(0);
         });
 
@@ -923,7 +923,11 @@ describe('index.js GameEngine', () => {
                 expect(player.lines.mid.length).toBe(0);
                 expect(player.discard.length).toBe(1);
 
-                const actionLogs = mockState.history_log.filter(l => l.text.includes("activated 'Sacrificial Trigger'"));
+                const actionLogs = mockState.history_log.filter(l =>
+                    l.type === 'ABILITY' &&
+                    l.abilityId === 'ab_triggered_cost' &&
+                    l.summary === 'triggered'
+                );
                 expect(actionLogs.length).toBe(1);
             });
         });

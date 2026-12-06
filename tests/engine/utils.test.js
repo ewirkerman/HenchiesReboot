@@ -774,10 +774,10 @@ describe('Engine Utilities (utils.js)', () => {
             mockPlayer1.lines.front.push(target);
         });
 
-        it('should reset health and _isDying when moving to a board zone', () => {
+        it('should preserve health and _isDying when moving between board zones', () => {
             utils.moveEntity(mockEngine, target, 'player1', 'back');
-            expect(target._isDying).toBe(false);
-            expect(target.health).toBe(10);
+            expect(target._isDying).toBe(true);
+            expect(target.health).toBe(-5);
             expect(mockPlayer1.lines.front.length).toBe(0);
             expect(mockPlayer1.lines.back[0]).toBe(target);
         });

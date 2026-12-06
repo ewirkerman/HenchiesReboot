@@ -1,5 +1,5 @@
 import { Action, registerEffect } from './core.js';
-import { findEntityLocation } from '../utils.js';
+import { findEntityLocation, setAttachmentHost } from '../utils.js';
 
 export class AttachAction extends Action {
     execute(engine) {
@@ -14,10 +14,14 @@ export class AttachAction extends Action {
         if (host.attachments && host.attachments.some(a => a.instanceId === attachment.instanceId)) return;
 
         const loc = findEntityLocation(engine, attachment);
-        if (loc && loc.array) loc.array.splice(loc.index, 1);
+        if (loc && loc.array) {
+            loc.array.splice(loc.index, 1);
+            setAttachmentHost(attachment, null);
+        }
 
         if (!host.attachments) host.attachments = [];
         host.attachments.push(attachment);
+        setAttachmentHost(attachment, host);
 
         //const hostLoc = findEntityLocation(engine, host);
         //if (hostLoc && hostLoc.playerId) attachment.ownerId = hostLoc.playerId;

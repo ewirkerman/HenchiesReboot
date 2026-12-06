@@ -78,6 +78,70 @@ describe('core.js Action Core & Utilities', () => {
             expect(mockEngine.emit).toHaveBeenCalledWith('WOULD_CANCEL_ACTION', expect.any(Object));
         });
 
+        it('adds a structured history entry when an action does not log its own execution', () => {
+            class UNLOGGED_ACTION extends core.Action { execute() { } }
+            core.ACTION_REGISTRY['UNLOGGED_ACTION'] = UNLOGGED_ACTION;
+            const source = {
+                instanceId: 'source-1', name: 'Source', type: 'unit', tribe: 'Pirate',
+                ownerId: 'player1', abilities: [{ abilityId: 'ability-1', name: 'Test Ability' }]
+            };
+            const target = { instanceId: 'target-1', name: 'Target', type: 'unit', ownerId: 'player2' };
+
+            new UNLOGGED_ACTION({
+                source,
+                target,
+                sourceAbilityId: 'ability-1',
+                amount: 2,
+                stat: 'strength',
+                duration: 'TEMPORARY',
+                destination: 'mid',
+                eventContext: {
+                    abilityTargetId: 'event-target',
+                    isCombat: true,
+                    source: { instanceId: 'event-source', name: 'Event source' },
+                    target: { instanceId: 'event-target', name: 'Event target' }
+                }
+            }).run(mockEngine);
+
+            expect(mockEngine.state.history_log).toHaveLength(1);
+            expect(mockEngine.state.history_log[0]).toMatchObject({
+                text: '⚡ unlogged action strength to mid: Target.',
+                depth: 0,
+                turn: 1,
+                actor: 'PLAYER1',
+                actorName: 'Player 1',
+                type: 'UNLOGGED_ACTION',
+                sourceCard: { instanceId: 'source-1', name: 'Source', tribe: 'Pirate', ownerId: 'player1' },
+                targetCard: { instanceId: 'target-1', name: 'Target', ownerId: 'player2' },
+                sourceAbilityId: 'ability-1',
+                abilityName: 'Test Ability',
+                actionContext: {
+                    amount: 2,
+                    stat: 'strength',
+                    duration: 'TEMPORARY',
+                    destination: 'mid',
+                    eventContext: {
+                        abilityTargetId: 'event-target',
+                        isCombat: true,
+                        sourceCard: { instanceId: 'event-source', name: 'Event source' },
+                        targetCard: { instanceId: 'event-target', name: 'Event target' }
+                    }
+                },
+                summary: 'unlogged action strength to mid',
+                badge: '+2',
+                isSubEvent: false
+            });
+        });
+
+        it('does not add a fallback entry for custom scripts', () => {
+            class CUSTOM_SCRIPT extends core.Action { execute() { } }
+            core.ACTION_REGISTRY['CUSTOM_SCRIPT'] = CUSTOM_SCRIPT;
+
+            new CUSTOM_SCRIPT({ type: 'CUSTOM_SCRIPT' }).run(mockEngine);
+
+            expect(mockEngine.state.history_log).toHaveLength(0);
+        });
+
         it('should process leaves play cleanup automatically', () => {
             class LEAVES_PLAY extends core.Action { execute() { } }
             core.ACTION_REGISTRY['LEAVES_PLAY'] = LEAVES_PLAY;

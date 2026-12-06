@@ -1,4 +1,5 @@
 import { Action, ACTION_REGISTRY } from './core.js';
+import { findEntityLocation } from '../utils.js';
 
 function consumeTempHealth(target, damageAmount) {
     if (!target.activeEffects) return;
@@ -21,40 +22,72 @@ function consumeTempHealth(target, damageAmount) {
 }
 
 export class DealDamageAction extends Action {
+    buildHistoryLogEntry(engine, entry) {
+        const target = this.payload.target;
+        const amount = this.payload.amount;
+        if (!target || typeof amount !== 'number' || amount <= 0) return null;
+
+        const loc = findEntityLocation(engine, target);
+        const targetOwnerId = loc?.playerId || this.payload._preRunTargetOwner || target.ownerId || engine.state.activePlayerId;
+        const subjectActor = targetOwnerId === 'player1' ? 'PLAYER1' : (targetOwnerId === 'player2' ? 'PLAYER2' : entry.subjectActor);
+
+        return {
+            ...entry,
+            text: `💥 ${target.name || 'Target'} took ${amount} damage.`,
+            subjectActor,
+            targetCard: entry.targetCard ? { ...entry.targetCard, ownerId: targetOwnerId } : undefined
+        };
+    }
+
     execute(engine) {
-        const { target, source, isCombat } = this.payload; //
-        let amount = this.payload.amount; //[cite: 2]
+        const { target, source, isCombat } = this.payload;
+        let amount = this.payload.amount;
 
-        if (target && amount !== undefined) { //[cite: 2]
-            const currentHealth = target.health || 0; //[cite: 2]
+        if (!target || amount === undefined) {
+            this.skipHistoryLog();
+            return;
+        }
 
-            // Deduct the damage from the buff deltas before actual health is resolved
-            consumeTempHealth(target, amount);
+        const currentHealth = target.health || 0;
 
-            // Record any excess damage directly onto the payload before clamping[cite: 2]
-            if (amount > currentHealth && target.type !== 'avatar') { //[cite: 2]
-                this.payload.excessDamage = amount - currentHealth; //[cite: 2]
-            } else {
-                this.payload.excessDamage = 0; //[cite: 2]
-            }
+        // Deduct the damage from the buff deltas before actual health is resolved
+        consumeTempHealth(target, amount);
 
-            target.health = Math.max(0, currentHealth - amount); //[cite: 2]
-            engine.state.history_log.push({ text: `💥 ${target.name || 'Target'} took ${amount} damage.`, depth: this.getLogDepth(engine) }); //[cite: 2]
+        // Record any excess damage directly onto the payload before clamping
+        if (amount > currentHealth && target.type !== 'avatar') {
+            this.payload.excessDamage = amount - currentHealth;
+        } else {
+            this.payload.excessDamage = 0;
+        }
 
-            if (target.type === 'avatar' && target.health <= 0) { //[cite: 2]
-                let loserId = engine.state.activePlayerId === 'player1' ? 'player2' : 'player1'; //[cite: 2]
-                engine.state.status = 'finished'; //[cite: 2]
-                engine.state.winner = loserId === 'player1' ? 'player2' : 'player1'; //[cite: 2]
-                engine.state.history_log.push({ text: `☠️ Avatar ${target.name} has fallen! Match finished.`, depth: this.getLogDepth(engine) }); //[cite: 2]
-            }
+        target.health = Math.max(0, currentHealth - amount);
 
-            if (target.health <= 0 && target.type !== 'avatar' && !target._isDying) { //[cite: 2]
-                const atkLKI = source && source.abilities ? [...source.abilities] : []; //[cite: 2]
-                const defLKI = target.abilities ? [...target.abilities] : []; //[cite: 2]
-                const KillAction = ACTION_REGISTRY['KILL']; //[cite: 2]
-                if (KillAction) { //[cite: 2]
-                    new KillAction({ source, target, _lkiSourceAbilities: atkLKI, _lkiTargetAbilities: defLKI, isCombat, eventContext: this.payload.eventContext || { isCombat } }).run(engine); //[cite: 2]
-                }
+        if (amount <= 0) {
+            this.skipHistoryLog();
+        }
+
+        if (target.type === 'avatar' && target.health <= 0) {
+            const avatarLoc = findEntityLocation(engine, target);
+            const loserId = avatarLoc?.playerId || target.ownerId || (engine.state.activePlayerId === 'player1' ? 'player2' : 'player1');
+            engine.state.status = 'finished';
+            engine.state.winner = loserId === 'player1' ? 'player2' : 'player1';
+            engine.state.history_log.push({ text: `☠️ Avatar ${target.name} has fallen! Match finished.`, depth: this.getLogDepth(engine) });
+        }
+
+        if (target.health <= 0 && target.type !== 'avatar' && !target._isDying) {
+            const atkLKI = source && source.abilities ? [...source.abilities] : [];
+            const defLKI = target.abilities ? [...target.abilities] : [];
+            const KillAction = ACTION_REGISTRY['KILL'];
+            if (KillAction) {
+                new KillAction({
+                    source,
+                    target,
+                    _lkiSourceAbilities: atkLKI,
+                    _lkiTargetAbilities: defLKI,
+                    isCombat,
+                    _fromDamage: true,
+                    eventContext: this.payload.eventContext || { isCombat }
+                }).run(engine);
             }
         }
     }

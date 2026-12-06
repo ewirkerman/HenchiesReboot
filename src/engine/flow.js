@@ -3,7 +3,7 @@
  * Top-level player actions and turn progression flow.
  */
 
-import { GameEngine } from './index.js';
+import { GameEngine, instantiateEntity } from './index.js';
 import { getAvatar, resolveResourceKey, LINES, CARD_CATALOG, hasEngineFlag, isNameOrIdOnBoard, canAffordCost, payCost, findEntity, getAttackCost, queryState, normalizeEntityCooldownGroups, getAbilityCooldownGroup, hasUsedCooldownGroup, markCooldownGroupUsed, isAttackAbility, canReuseAbilityCooldownGroup } from './utils.js';
 import { HarvestAction, PlayAction, sweepTurnEffects } from './actions/action_index.js';
 import { generateId, shuffleArray } from './prandom.js';
@@ -143,9 +143,11 @@ export function startTurn(state, engine) {
 
         if (pId === 'player2') {
             const catalogDummy = state.catalog?.find(c => c.id === 'target_dummy' || c.name === 'Target Dummy') || CARD_CATALOG.find(c => c.id === 'target_dummy' || c.name === 'Target Dummy');
-            let dummy = catalogDummy ? JSON.parse(JSON.stringify(catalogDummy)) : {
-                id: 'target_dummy', name: 'Target Dummy', type: 'unit', tribe: 'Robot', health: 1, maxHealth: 1, strength: 1, readiness: 0, abilities: []
-            };
+            let dummy = catalogDummy
+                ? instantiateEntity(catalogDummy, state.abilityCatalog || [], null, pId)
+                : {
+                    id: 'target_dummy', name: 'Target Dummy', type: 'unit', tribe: 'Robot', health: 1, maxHealth: 1, strength: 1, readiness: 0, abilities: []
+                };
             dummy.instanceId = 'p2_dum_' + generateId(state, 6);
             dummy.ownerId = pId;
             dummy.originalOwnerId = pId;
@@ -178,8 +180,6 @@ export function startTurn(state, engine) {
         }
     }
 
-    resetPlayerReadiness(state, pId);
-
     state.turnPhase = 'SACRIFICE_DECISION';
 
     if (isFirstTurn && engine) {
@@ -199,6 +199,8 @@ export function startTurn(state, engine) {
         console.trace('Emitting TURN_STARTING');
         engine.emit('TURN_STARTING', { playerId: pId });
     }
+
+    resetPlayerReadiness(state, pId);
 
     let drawn = 0;
     for (let i = 0; i < 2; i++) {

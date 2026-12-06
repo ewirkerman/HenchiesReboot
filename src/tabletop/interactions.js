@@ -156,12 +156,13 @@ export async function handleUndo() {
 
 export async function handleRestartMatch() {
     if (!ClientState.roomCode.toUpperCase().startsWith('TEST_')) return;
-    if (!ClientState.localReplayStates || ClientState.localReplayStates.length === 0) {
+    const initialTimeline = ClientState.historyTimeline?.length ? ClientState.historyTimeline : ClientState.localReplayStates;
+    if (!initialTimeline || initialTimeline.length === 0) {
         showToast('Cannot restart: No initial state found.', 'error');
         return;
     }
 
-    const pristine = ClientState.localReplayStates[0];
+    const pristine = initialTimeline[0];
     const payload = {
         gameId: ClientState.roomCode, status: pristine.status || 'active', turnNumber: pristine.turnNumber || 1,
         activePlayerId: pristine.activePlayerId || 'player1', turnPhase: pristine.turnPhase || 'ACTION_PHASE',
@@ -171,10 +172,17 @@ export async function handleRestartMatch() {
     };
 
     localStorage.setItem(`henchies_game_${ClientState.roomCode}`, JSON.stringify(payload));
+    if (typeof window.clearPersistedTimeline === 'function') {
+        window.clearPersistedTimeline(ClientState.roomCode);
+    } else {
+        try { localStorage.removeItem(`henchies_timeline_${ClientState.roomCode}`); } catch (e) { }
+    }
     ClientState.selectedCardId = null;
     ClientState.pendingAbility = null;
     ClientState.validTargets = [];
     ClientState.replayStepIndex = 0;
+    ClientState.historyTimeline = [];
+    ClientState.historyPreview = null;
 
     reconstructStateFromLog(payload);
     showToast('Match restarted!', 'success');
@@ -300,18 +308,30 @@ function maybeOpenZoneModal() {
 }
 
 window.handleZoneBadgeClick = (prefix, zone) => {
+    if (ClientState.historyPreview) {
+        window.ActionLogAPI?.exitPreview?.(true);
+        return;
+    }
     if (window._isDragging || window._blockClick) return;
     const role = prefix === 'player' ? ClientState.localPlayerRole : (ClientState.localPlayerRole === 'player1' ? 'player2' : 'player1');
     window.openZoneModal(role, zone);
 };
 
 window.handleLineClick = async (clickedPrefix, line) => {
+    if (ClientState.historyPreview) {
+        window.ActionLogAPI?.exitPreview?.(true);
+        return;
+    }
     if (window._isDragging || window._blockClick) return;
     if (typeof event !== 'undefined' && event) event.stopPropagation();
     if (ClientState.pendingAbility) cancelTargeting(null);
 };
 
 window.handleEntityClick = async (prefix, line, entityId) => {
+    if (ClientState.historyPreview) {
+        window.ActionLogAPI?.exitPreview?.(true);
+        return;
+    }
     if (window._isDragging || window._blockClick) return;
     if (typeof event !== 'undefined' && event) event.stopPropagation();
 
@@ -346,6 +366,10 @@ window.handleEntityClick = async (prefix, line, entityId) => {
 };
 
 window.handleHandCardClick = async (cardId) => {
+    if (ClientState.historyPreview) {
+        window.ActionLogAPI?.exitPreview?.(true);
+        return;
+    }
     if (window._isDragging || window._blockClick) return;
     if (typeof event !== 'undefined' && event) event.stopPropagation();
     if (!ClientState.isMyTurn()) return;
@@ -806,6 +830,7 @@ function resolveDragDrop(clientX, clientY) {
 
 function handlePointerDown(e) {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (ClientState.historyPreview) return;
     if (window._isDragging) return;
 
     const target = e.target;
@@ -1079,6 +1104,8 @@ function handlePointerUp(e) {
 window.handleUndo = handleUndo;
 
 function handleContextMenu(e) {
+    if (ClientState.historyPreview) return;
+
     if (window.HoverManager) {
         window.HoverManager.stopScrub();
         window.HoverManager.unfocusHandCard();
@@ -1102,6 +1129,34 @@ window.addEventListener('pointercancel', handlePointerUp, { passive: true });
 window.addEventListener('contextmenu', handleContextMenu, { capture: true, passive: true });
 
 let isAIRunning = false;
+
+export function ponderUpcomingAITurn(state) {
+    const currentAI = ClientState.aiInstance;
+    if (!state || state.status === 'finished') {
+        currentAI?.discardPonder?.();
+        return;
+    }
+
+    const aiPlayer = Object.values(state.players || {}).find(
+        (player) => player?.isAI && !player.isPassOnlyAI
+    );
+    if (!aiPlayer) {
+        currentAI?.discardPonder?.();
+        return;
+    }
+    if (state.activePlayerId === aiPlayer.id) return;
+
+    if (ClientState.replayStepIndex < ClientState.localReplayStates.length - 1) {
+        currentAI?.discardPonder?.();
+        return;
+    }
+
+    if (!(currentAI instanceof MinimaxAI) || currentAI.playerId !== aiPlayer.id) {
+        ClientState.aiInstance = new MinimaxAI(aiPlayer.id);
+    }
+    ClientState.aiInstance.ponderOpponentTurnEnd(state);
+}
+
 export async function triggerAILoop() {
     if (isAIRunning) return;
 
@@ -1128,7 +1183,7 @@ export async function triggerAILoop() {
 
         state.actionIndex = (state.actionIndex || 0) + 1;
         state.lastRealActionIndex = state.actionIndex;
-        const move = ClientState.aiInstance.executeNextMove(state);
+        const move = await ClientState.aiInstance.executeNextMoveAsync(state);
 
         if (move.type === 'SACRIFICE' || move.type === 'SACRIFICE_SKIP') {
             const option = move.action?.action || (move.type === 'SACRIFICE_SKIP' ? 'SKIP' : 'OPTION_A');

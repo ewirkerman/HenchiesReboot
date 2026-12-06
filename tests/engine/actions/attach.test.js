@@ -1,7 +1,9 @@
 import { jest } from '@jest/globals';
+import * as actualUtils from '../../../src/engine/utils.js';
 
 // Mocking core dependencies before importing AttachAction
 jest.unstable_mockModule('../../../src/engine/utils.js', () => ({
+    ...actualUtils,
     findEntityLocation: jest.fn((engine, ent) => {
         if (ent.instanceId === 'host_enemy') return { playerId: 'player2', zone: 'mid' };
         if (ent.instanceId === 'host_friendly') return { playerId: 'player1', zone: 'mid' };
@@ -52,6 +54,9 @@ describe('AttachAction', () => {
 
         // Verify the attachment is now inside the host's array
         expect(targetHost.attachments).toContain(sourceAttachment);
+        expect(sourceAttachment.host).toBe(targetHost);
+        expect(Object.keys(sourceAttachment)).not.toContain('host');
+        expect(() => JSON.stringify(targetHost)).not.toThrow();
         
         // CRITICAL: Verify ownership DID NOT change to player2
         expect(sourceAttachment.ownerId).toBe('player1');

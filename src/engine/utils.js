@@ -528,6 +528,10 @@ export function cloneGameState(state) {
         if (player.unplayedAvatar) normalizeEntityCooldownGroups(player.unplayedAvatar);
     }
     for (const item of clone.equator || []) normalizeEntityCooldownGroups(item);
+
+    // Rebuild non-enumerable attachment `.host` references stripped by JSON serialization
+    restoreAttachmentHostReferences(clone);
+
     if (state.abilityCatalog) Object.defineProperty(clone, 'abilityCatalog', { value: state.abilityCatalog, enumerable: false, configurable: true });
     if (state.catalog) Object.defineProperty(clone, 'catalog', { value: state.catalog, enumerable: false, configurable: true });
     if (state.tribeCatalog) Object.defineProperty(clone, 'tribeCatalog', { value: state.tribeCatalog, enumerable: false, configurable: true });
@@ -700,7 +704,7 @@ export function moveEntity(engine, target, destPlayerId, destZone) {
     markHiddenInformationReveal(engine, currentLocation, destPlayerId, destZone);
 
     removeFromCurrentLocation(engine, target);
-    resetEntityStateForBoard(target, destZone);
+    resetEntityStateForBoard(target, destZone, currentLocation);
     resetEntityReadinessForPile(target, destZone);
     addToDestination(engine, target, destPlayerId, destZone);
 }
@@ -715,9 +719,18 @@ export function markHiddenInformationReveal(engine, sourceLocation, destinationP
 
 function removeFromCurrentLocation(engine, target) {
     const loc = findEntityLocation(engine, target);
-    if (loc && loc.array) loc.array.splice(loc.index, 1);
+    if (loc && loc.array) {
+        loc.array.splice(loc.index, 1);
+        if (loc.zone === 'attachment') {
+            setAttachmentHost(target, null);
+        }
+    }
 }
-function resetEntityStateForBoard(target, destZone) {
+function resetEntityStateForBoard(target, destZone, sourceLocation = null) {
+    const wasAlreadyOnField = sourceLocation && (isFieldZone(sourceLocation.zone) || sourceLocation.zone === 'attachment');
+    const staysOnField = isFieldZone(destZone) || destZone === 'attachment';
+    if (wasAlreadyOnField && staysOnField) return;
+
     const boardZones = ['hand', 'deck', 'back', 'front', 'mid', 'sheltered', 'sideline', 'taunt', 'bodyguard', 'equator', 'attachment'];
     if (boardZones.includes(destZone)) {
         target._isDying = false;
@@ -893,6 +906,48 @@ export function findEntityLocation(engineOrState, target) {
     const state = engineOrState.state ? engineOrState.state : engineOrState;
 
     return queryState(state, { target });
+}
+
+export function setAttachmentHost(attachment, host) {
+    if (!attachment || typeof attachment !== 'object') return;
+
+    if (host) {
+        Object.defineProperty(attachment, 'host', {
+            value: host,
+            configurable: true,
+            enumerable: false,
+            writable: true
+        });
+    } else {
+        delete attachment.host;
+    }
+}
+
+export function syncAttachmentHost(engineOrState, entity) {
+    if (!entity || typeof entity !== 'object') return null;
+
+    const loc = findEntityLocation(engineOrState, entity);
+    const host = loc?.zone === 'attachment' ? loc.host : null;
+    setAttachmentHost(entity, host);
+    return host;
+}
+
+export function restoreAttachmentHostReferences(state) {
+    if (!state?.players) return;
+
+    const locations = queryState(state, {
+        target: entity => Boolean(entity),
+        findAll: true
+    });
+
+    for (const loc of locations) {
+        const entity = loc.array[loc.index];
+        if (loc.zone === 'attachment') {
+            setAttachmentHost(entity, loc.host);
+        } else if (entity && Object.prototype.hasOwnProperty.call(entity, 'host')) {
+            setAttachmentHost(entity, null);
+        }
+    }
 }
 
 export function createReadOnlyProxy(obj) {

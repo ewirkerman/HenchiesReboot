@@ -1,1065 +1,1438 @@
-import { BaseAIEngine } from './base.js';
-import { playCard, executeEntityAction, executeSacrificeDecision } from '../engine/flow.js';
-import { resolveResourceKey, queryState, cloneGameState } from '../engine/index.js';
+import { BaseAIEngine, getActionEntityId, getFreeActionKey } from './base.js';
+import { executeSacrificeDecision } from '../engine/flow.js';
+import {
+  nowMs,
+  getOpponentId,
+  isPlayerDead,
+  prepareSimState,
+  cloneSimBranchState,
+  prepareOpponentTurnState,
+  hashGameState,
+  getSourceBranchSignature,
+  getCardCostByTribe,
+  getPlayerMaxResByTribe
+} from './minimax/state_utils.js';
+import {
+  AI_PROFILES,
+  computeTargetResourcesByTribe,
+  computeTotalMissingResources,
+  evaluateStateWithProfile,
+  evaluateMinRolloutScore,
+  orderActionsForPop
+} from './minimax/heuristics.js';
+import {
+  ACTION_COST_PER_STEP,
+  OPPONENT_STEP_TIEBREAKER,
+  createSearchNode,
+  isMaxLeafVerified,
+  getVerifiedMaxSubtree,
+  rebaseSubtreeAsRoot,
+  isActionSameSignature,
+  backpropagate,
+  pickBestMaxNode,
+  findCurrentWinningMaxLeaf
+} from './minimax/tree.js';
+import {
+  formatMoveDescription,
+  logSearchTelemetry,
+  logChosenMove,
+  logPassAnalysis
+} from './minimax/logger.js';
+import { MinimaxWorkerPool } from './minimax/worker_pool.js';
+import { normalizeSearchConfig } from './minimax/config.js';
+import { MoveSimulator } from './minimax/move_simulator.js';
 
-export const AI_PROFILES = {
-  AGGRO: { hpWeight: 25, boardWeight: 3, handWeight: 1, equatorWeight: 2, resourceWeight: 3 },
-  CONTROL: { hpWeight: 5, boardWeight: 15, handWeight: 8, equatorWeight: 6, resourceWeight: 10 },
-  BALANCED: { hpWeight: 10, boardWeight: 6, handWeight: 4, equatorWeight: 4, resourceWeight: 6 }
+export {
+  AI_PROFILES,
+  evaluateStateWithProfile,
+  getCardCostByTribe,
+  getPlayerMaxResByTribe,
+  hashGameState
 };
 
 export const AI_DIFFICULTIES = {
+  UNFAIR: 1,
   HARD: 1,
   MEDIUM: 10,
   EASY: 50
 };
 
-export function getCardCostByTribe(state, player, card) {
-  const costByTribe = {};
-  if (!card || card.cost === undefined) return costByTribe;
-
-  const tribeKey = resolveResourceKey(state, player, card.tribe);
-
-  if (typeof card.cost === 'number') {
-    if (tribeKey !== 'Carnie' && tribeKey !== 'Generic') {
-      costByTribe[tribeKey] = card.cost;
-    } else {
-      costByTribe['Carnie'] = card.cost;
-    }
-    return costByTribe;
-  }
-
-  for (const [key, val] of Object.entries(card.cost)) {
-    if (typeof val !== 'number' || val <= 0) continue;
-
-    if (key === 'tribeAmount') {
-      costByTribe[tribeKey] = (costByTribe[tribeKey] || 0) + val;
-    } else if (key === 'carnie' || key === 'tent') {
-      costByTribe['Carnie'] = (costByTribe['Carnie'] || 0) + val;
-    } else if (!['power', 'readinessCost', 'escalates', 'freeAction', 'reuseIgnoresReadiness'].includes(key)) {
-      const explicitTribeKey = resolveResourceKey(state, player, key);
-      costByTribe[explicitTribeKey] = (costByTribe[explicitTribeKey] || 0) + val;
-    }
-  }
-  return costByTribe;
-}
-
-export function getPlayerMaxResByTribe(p) {
-  const res = {};
-  if (p && p.resources) {
-    for (const [tribe, data] of Object.entries(p.resources)) {
-      res[tribe] = data.max || 0;
-    }
-  }
-  return res;
-}
-
-export function evaluateStateWithProfile(state, playerId, profile) {
-  const player = state.players[playerId];
-  let opponentId = null;
-  for (const key in state.players) {
-    if (key !== playerId) opponentId = key;
-  }
-  const opponent = state.players[opponentId];
-
-  if (!player) return { total: -99999, details: {} };
-  if (!opponent) return { total: 99999, details: {} };
-
-  const details = {
-    hpDiff: 0,
-    handAdvantage: 0,
-    boardAdvantage: 0,
-    threatAndDefense: 0,
-    equatorControl: 0,
-    resourceAdvantage: 0,
-    unitScores: {},
-    unitLabels: {},
-    unitBreakdown: {}
-  };
-
-  // DYNAMIC AVATAR LOOKUP using queryState to survive structuredClone
-  const pLoc = queryState(state, { players: [playerId], zones: ['BOARD'], target: (c) => c && c.type === 'avatar' });
-  const pAvatar = pLoc ? pLoc.array[pLoc.index] : null;
-
-  const oLoc = queryState(state, { players: [opponentId], zones: ['BOARD'], target: (c) => c && c.type === 'avatar' });
-  const oAvatar = oLoc ? oLoc.array[oLoc.index] : null;
-
-  const pHealth = pAvatar ? (pAvatar.health || 0) : 0;
-  const oHealth = oAvatar ? (oAvatar.health || 0) : 0;
-
-  if (pHealth <= 0) return { total: -99999, details: {} };
-  if (oHealth <= 0) return { total: 99999, details: {} };
-
-  details.hpDiff = (pHealth - oHealth) * (profile.hpWeight || 0);
-
-  const pMaxResByTribe = getPlayerMaxResByTribe(player);
-  const oMaxResByTribe = getPlayerMaxResByTribe(opponent);
-
-  const getHandScore = (p, currentResByTribe) => {
-    if (!p.hand || p.hand.length === 0) return 0;
-
-    let score = 0;
-    let playableCount = 0;
-    let unplayableCount = 0;
-    const seenIds = new Set();
-
-    for (let i = 0; i < p.hand.length; i++) {
-      const c = p.hand[i];
-      const costByTribe = getCardCostByTribe(state, p, c);
-      let missing = 0;
-
-      for (const tribe in costByTribe) {
-        const avail = currentResByTribe[tribe] || 0;
-        if (costByTribe[tribe] > avail) missing += (costByTribe[tribe] - avail);
-      }
-
-      const isDuplicate = seenIds.has(c.id);
-      seenIds.add(c.id);
-
-      if (missing === 0) {
-        if (!isDuplicate) playableCount++;
-        else unplayableCount += 0.5;
-      } else {
-        unplayableCount++;
-      }
-    }
-
-    if (playableCount > 0) score += (profile.handWeight || 1) * 1.0;
-    if (playableCount > 1) score += (profile.handWeight || 1) * 0.5;
-    score += Math.min(3, unplayableCount) * (profile.handWeight || 1) * 0.2;
-
-    return score;
-  };
-
-  details.handAdvantage = getHandScore(player, pMaxResByTribe) - getHandScore(opponent, oMaxResByTribe);
-
-  const getFlagsScore = (unit) => {
-    let flagScore = 0;
-    const badFlags = ['BLOCK_ACT', 'BLOCK_RETALIATE', 'STRIKE_SLOW', 'BLOCK_AVATAR_TARGET'];
-    const goodFlags = ['BLOCK_TARGETING', 'STRIKE_FAST'];
-
-    if (unit.abilities) {
-      for (let i = 0; i < unit.abilities.length; i++) {
-        const ab = unit.abilities[i];
-        if (ab.passiveFlags) {
-          for (let j = 0; j < ab.passiveFlags.length; j++) {
-            const flag = ab.passiveFlags[j];
-            if (badFlags.includes(flag)) flagScore -= 4;
-            else if (goodFlags.includes(flag) || flag.startsWith('IGNORE_')) flagScore += 5;
-          }
-        }
-      }
-    }
-    return flagScore;
-  };
-
-  const getBoardStats = (p, isOpponent) => {
-    let total = 0;
-    if (p.lines) {
-      for (const lineName in p.lines) {
-        const lineUnits = p.lines[lineName];
-        if (Array.isArray(lineUnits)) {
-          for (let j = 0; j < lineUnits.length; j++) {
-            const u = lineUnits[j];
-            if (u.type === 'avatar') continue;
-
-            let hasBlockAttack = false;
-            if (u.abilities) {
-              for (let i = 0; i < u.abilities.length; i++) {
-                if (u.abilities[i].passiveFlags && u.abilities[i].passiveFlags.includes('BLOCK_ATTACK')) {
-                  hasBlockAttack = true;
-                  break;
-                }
-              }
-            }
-
-            const effectiveStrength = hasBlockAttack ? 0 : (u.strength || 0);
-
-            let numAbils = 0;
-            if (u.abilities) {
-              for (let i = 0; i < u.abilities.length; i++) {
-                const a = u.abilities[i];
-                if (a.abilityId !== 'native_attack' && a.abilityId !== 'native_play' && a.trigger !== 'ON_BE_PLAYED' && a.trigger !== 'PLAY_OPTIONAL') {
-                  numAbils++;
-                }
-              }
-            }
-
-            const rawOffense = effectiveStrength + (u.power || 0);
-            const abilityBonus = (numAbils * 2) + getFlagsScore(u);
-
-            let readiness = (u.readiness !== undefined) ? Number(u.readiness) : 1;
-            let kpMod = 0;
-
-            let hasAttackOrTap = false;
-            if (u.abilities) {
-              for (let i = 0; i < u.abilities.length; i++) {
-                const a = u.abilities[i];
-                if (a.abilityId === 'native_attack' || (a.activation && a.activation.method !== 'NONE' && a.activation.method !== 'PASSIVE') || a.trigger === 'ACTIVATE' || a.trigger === 'MANUAL') {
-                  hasAttackOrTap = true;
-                  break;
-                }
-              }
-            }
-
-            // FLATTENED READINESS PENALTY - no longer tied to board weight or stats!
-            if (hasAttackOrTap) {
-              if (readiness > 0) {
-                kpMod = 0.5;
-              } else if (readiness === 0) {
-                kpMod = -1.0; 
-              } else {
-                kpMod = -2.0; 
-              }
-            }
-
-            let positionPenalty = 0;
-            if (!isOpponent) {
-              const isUtilityEngine = numAbils > 0 && effectiveStrength <= 2;
-              if (isUtilityEngine && (lineName === 'bodyguard' || lineName === 'taunt')) {
-                positionPenalty = -20;
-              }
-            }
-
-            let stats = 0;
-            let healthVal = u.health || 0;
-
-            if (isOpponent) {
-              stats = rawOffense + abilityBonus + (healthVal * 1.5) + 4;
-            } else {
-              stats = rawOffense + abilityBonus + (healthVal * 1.0) + positionPenalty;
-            }
-
-            const uKey = u.instanceId || u.id;
-            const mult = (profile.boardWeight || 0) * (isOpponent ? -1 : 1);
-            
-            const finalScore = (stats * mult) + kpMod;
-
-            details.unitScores[uKey] = finalScore;
-            details.unitLabels[uKey] = `${isOpponent ? 'Enemy' : 'Ally'} ${u.name} (S:${effectiveStrength}|H:${healthVal}|R:${readiness})`;
-
-            details.unitBreakdown[uKey] = {
-              Offense: rawOffense * mult,
-              Abilities: abilityBonus * mult,
-              Health: (healthVal * (isOpponent ? 1.5 : 1.0)) * mult,
-              Readiness: kpMod,
-              Position: positionPenalty * mult,
-              AliveBonus: (isOpponent ? 4 : 0) * mult
-            };
-
-            total += finalScore;
-          }
-        }
-      }
-    }
-    return total;
-  };
-
-  details.boardAdvantage = getBoardStats(player, false) + getBoardStats(opponent, true);
-
-  const getActiveThreat = (p) => {
-    let threat = 0;
-    if (p.lines) {
-      for (const line in p.lines) {
-        if (Array.isArray(p.lines[line])) {
-          for (let j = 0; j < p.lines[line].length; j++) {
-            const u = p.lines[line][j];
-            if (u.type === 'avatar') continue;
-            let hasBlockAttack = false;
-            let canAttack = false;
-
-            if (u.abilities) {
-              for (let i = 0; i < u.abilities.length; i++) {
-                const a = u.abilities[i];
-                if (a.passiveFlags && a.passiveFlags.includes('BLOCK_ATTACK')) hasBlockAttack = true;
-                if (a.abilityId === 'native_attack') canAttack = true;
-                if (a.effects) {
-                  for (let k = 0; k < a.effects.length; k++) {
-                    if (a.effects[k].payloads) {
-                      for (let m = 0; m < a.effects[k].payloads.length; m++) {
-                        if (a.effects[k].payloads[m].type === 'ATTACK') canAttack = true;
-                      }
-                    }
-                  }
-                }
-              }
-            }
-
-            if (!hasBlockAttack && canAttack) {
-              let readiness = (u.readiness !== undefined) ? Number(u.readiness) : 1;
-              if (readiness >= 0) threat += ((u.strength || 0) + (u.power || 0));
-            }
-          }
-        }
-      }
-    }
-    return threat;
-  };
-
-  const getBodyguardHP = (p) => {
-    let hp = 0;
-    if (p.lines && p.lines.bodyguard && Array.isArray(p.lines.bodyguard)) {
-      for (let j = 0; j < p.lines.bodyguard.length; j++) {
-        const u = p.lines.bodyguard[j];
-        if (u.type !== 'avatar') hp += (u.health || 0);
-      }
-    }
-    return hp;
-  };
-
-  const pThreat = getActiveThreat(player);
-  const oThreat = getActiveThreat(opponent);
-  const pBgHP = getBodyguardHP(player);
-  const oBgHP = getBodyguardHP(opponent);
-
-  const pAvatarTaunting = pLoc && pLoc.zone === 'taunt';
-  const oAvatarTaunting = oLoc && oLoc.zone === 'taunt';
-
-  let threatScore = 0;
-  threatScore -= oThreat * ((profile.hpWeight || 0) * 0.5);
-  threatScore += pThreat * ((profile.hpWeight || 0) * 0.2);
-
-  const evalBg = (bgHp, avatarHp, incomingThreat) => {
-    if (bgHp <= 0) return 0;
-    let blockMultiplier = 0.05;
-    if (incomingThreat > 0) blockMultiplier = 0.15 + Math.min(0.25, incomingThreat * 0.03);
-    if (avatarHp > 0 && avatarHp <= 12) blockMultiplier = 0.8;
-    if (avatarHp > 0 && avatarHp <= 6) blockMultiplier = 2.0;
-    return bgHp * ((profile.hpWeight || 0) * blockMultiplier);
-  };
-
-  threatScore += evalBg(pAvatarTaunting ? 0 : pBgHP, pHealth, oThreat) - evalBg(oAvatarTaunting ? 0 : oBgHP, oHealth, pThreat);
-  details.threatAndDefense = threatScore;
-
-  if (state.equator) {
-    let equatorDiff = 0;
-    for (let i = 0; i < state.equator.length; i++) {
-      const item = state.equator[i];
-      if (item.ownerId === playerId) equatorDiff += 1;
-      else if (item.ownerId === opponentId) equatorDiff -= 1;
-    }
-    details.equatorControl = equatorDiff * (profile.equatorWeight || 0);
-  }
-
-  const getResourceScore = (p) => {
-    const maxResByTribe = getPlayerMaxResByTribe(p);
-    const maxCostInHandByTribe = {};
-
-    if (p.hand && p.hand.length > 0) {
-      for (let i = 0; i < p.hand.length; i++) {
-        const c = p.hand[i];
-        const costByTribe = getCardCostByTribe(state, p, c);
-        for (const tribe in costByTribe) {
-          if (!maxCostInHandByTribe[tribe]) maxCostInHandByTribe[tribe] = 0;
-          maxCostInHandByTribe[tribe] = Math.max(maxCostInHandByTribe[tribe], costByTribe[tribe]);
-        }
-      }
-    }
-
-    let resScore = 0;
-    const allTribes = new Set([...Object.keys(maxResByTribe), ...Object.keys(maxCostInHandByTribe)]);
-
-    allTribes.forEach(tribe => {
-      const avail = maxResByTribe[tribe] || 0;
-      const needed = maxCostInHandByTribe[tribe] || 0;
-
-      if (avail <= needed) {
-        resScore += avail * 1.5;
-      } else {
-        resScore += (needed * 1.5) + ((avail - needed) * 0.3);
-      }
-    });
-    return resScore;
-  };
-
-  details.resourceAdvantage = (getResourceScore(player) - getResourceScore(opponent)) * (profile.resourceWeight || 0);
-
-  let totalScore = 0;
-  for (const key in details) {
-    if (typeof details[key] === 'number') {
-      if (isNaN(details[key])) {
-        console.error(`[MinimaxAI] NaN detected in heuristic component: ${key}`);
-      } else {
-        totalScore += details[key];
-      }
-    }
-  }
-
-  return { total: totalScore, details };
-}
-
+/**
+ * Progressive Anytime MAX search evaluated with paired greedy MIN rollouts.
+ * Orchestrates sacrifice evaluation, intra-turn subtree reuse, Fair/Unfair RNG
+ * handling, and ping-pong MAX <-> MIN search within a strict per-move time budget.
+ */
 export class MinimaxAI extends BaseAIEngine {
-  constructor(playerId, profileKey = 'BALANCED', difficultyKey = 'HARD') {
+  constructor(playerId, profileKey = 'BALANCED', difficultyKey = 'HARD', options = {}) {
     super(playerId);
-    this.profile = AI_PROFILES[profileKey] || AI_PROFILES.BALANCED;
-    this.topXPercent = AI_DIFFICULTIES[difficultyKey] || AI_DIFFICULTIES.HARD;
-    this.debug = true;
+    const profile = AI_PROFILES[profileKey] || AI_PROFILES.BALANCED;
+    const difficultyValue = AI_DIFFICULTIES[difficultyKey] || AI_DIFFICULTIES.HARD;
+    const config = normalizeSearchConfig(
+      profile,
+      profileKey,
+      difficultyKey,
+      difficultyValue,
+      options
+    );
+    Object.assign(this, config);
+
+    this.ply1RngSamples = Math.max(1, options.ply1RngSamples ?? Math.min(2, this.rngSamples));
+    this.interMoveYieldMs = Math.max(0, options.interMoveYieldMs ?? 30);
+    this.ponderSliceMs = Math.max(20, options.ponderSliceMs ?? Math.min(80, this.ponderTimeBudgetMs));
+    this.ponderYieldMs = Math.max(50, options.ponderYieldMs ?? 250);
+    this.maxPonderSlices = options.maxPonderSlices > 0 ? options.maxPonderSlices : Infinity;
+    this.ponderDebounceMs = Math.max(0, options.ponderDebounceMs ?? 250);
+    this.searchTimeoutMs = Math.max(
+      this.timeBudgetMs + 1500,
+      options.searchTimeoutMs ?? (this.timeBudgetMs + 2500)
+    );
+    this.cachedSubtree = null;
+    this.cachedSubtreeSkipReason = null;
+    this.lastSearchRoot = null;
+    this.ponderGeneration = 0;
+    this.ponderSourceKey = null;
+    this.ponderSourceState = null;
+    this.ponderSourceRevision = null;
+    this.currentSearchSeed = 0x9E3779B9;
+    this.activeRngTracker = null;
+    this.isPondering = false;
+    this.moveSimulator = new MoveSimulator(this);
+    this.workerPool = new MinimaxWorkerPool(import.meta.url, this.workerCount, this.debug);
   }
 
-  findEntity(state, entityId) {
-    if (!entityId) return null;
-    const loc = queryState(state, { zones: ['ALL'], target: (c) => c && (c.instanceId === entityId || c.id === entityId) });
-    return loc ? loc.array[loc.index] : null;
+  resetTurn() {
+    super.resetTurn();
+    this.cachedSubtree = null;
+    this.cachedSubtreeSkipReason = null;
   }
+
+  terminateWorkerPool() {
+    this.workerPool.terminate();
+  }
+
+  getWorkerConfig() {
+    return {
+      playerId: this.playerId,
+      profileKey: this.profileKey,
+      difficultyKey: this.difficultyKey,
+      usedFreeActions: [...this.usedFreeActions],
+      options: {
+        unfair: this.unfair,
+        debug: this.debug,
+        timeBudgetMs: this.timeBudgetMs,
+        ponderTimeBudgetMs: this.ponderTimeBudgetMs,
+        ponderSliceMs: this.ponderSliceMs,
+        ponderYieldMs: this.ponderYieldMs,
+        maxPonderSlices: this.maxPonderSlices,
+        ponderDebounceMs: this.ponderDebounceMs,
+        searchTimeoutMs: this.searchTimeoutMs,
+        minReserveMs: this.minReserveMs,
+        maxSliceMs: this.maxSliceMs,
+        minSliceMs: this.minSliceMs,
+        baselineMaxDepth: this.baselineMaxDepth,
+        baselineOpponentDepth: this.baselineOpponentDepth,
+        baselineMinExpansions: this.baselineMinExpansions,
+        minStagnationLimit: this.minStagnationLimit,
+        minVerificationChecks: this.minVerificationChecks,
+        safetyMaxPlies: this.safetyMaxPlies,
+        maxExpansionDecay: this.maxExpansionDecay,
+        minExpansionDecay: this.minExpansionDecay,
+        rngSamples: this.rngSamples,
+        reuseTree: this.reuseTree
+      }
+    };
+  }
+
+  discardPonder() {
+    this.ponderGeneration++;
+    this.ponderSourceKey = null;
+    this.ponderSourceState = null;
+    this.ponderSourceRevision = null;
+    this.workerPool.cancelPonder(this.ponderGeneration);
+  }
+
+  ponderOpponentTurnEnd(state) {
+    if (!this.reuseTree || !state || state.status === 'finished') {
+      this.discardPonder();
+      return false;
+    }
+    // Preserve any warm ponder tree once control transitions to this AI's turn.
+    if (state.activePlayerId === this.playerId) {
+      return false;
+    }
+    if (state.turnPhase !== 'ACTION_PHASE') {
+      this.discardPonder();
+      return false;
+    }
+
+    const sourceRevision = [
+      state.activePlayerId || '',
+      state.turnPhase || '',
+      state.turnNumber ?? '',
+      state.actionIndex ?? '',
+      state.history_log?.length ?? ''
+    ].join('|');
+    if (state === this.ponderSourceState &&
+      sourceRevision === this.ponderSourceRevision) return false;
+
+    // Avoid synchronous full-state hashing on the main thread; the persistent
+    // worker hashes the state off-thread and skips restarting if unchanged.
+    this.ponderSourceKey = sourceRevision;
+    this.ponderSourceState = state;
+    this.ponderSourceRevision = sourceRevision;
+    const generation = ++this.ponderGeneration;
+    return this.workerPool.startPonder(
+      state,
+      this.getWorkerConfig(),
+      generation,
+      null
+    );
+  }
+
+  // ==========================================================================
+  // Move Simulation, Early Transposition Pruning & Fair/Unfair CRN Sampling
+  // ==========================================================================
+
+  simulateAndEvaluateMove(
+    baseState,
+    actorPlayerId,
+    move,
+    opponentId,
+    isOpponentMove = false,
+    maxSamples = this.rngSamples,
+    visitedHashes = null,
+    candidateDepth = Infinity,
+    phaseLabel = 'SIM'
+  ) {
+    return this.moveSimulator.simulateAndEvaluateMove(
+      baseState,
+      actorPlayerId,
+      move,
+      opponentId,
+      isOpponentMove,
+      maxSamples,
+      visitedHashes,
+      candidateDepth,
+      phaseLabel
+    );
+  }
+
+  refineTopNonDeterministicChildren(simState, rootNode, opponentId) {
+    if (this.unfair || this.rngSamples <= this.ply1RngSamples) return 0;
+
+    let bestPly1 = -Infinity;
+    for (const c of rootNode.children) {
+      if (c.staticScore > bestPly1) bestPly1 = c.staticScore;
+    }
+
+    const contenders = rootNode.children
+      .filter((c) => c.nonDeterministic && c.sampleCount < this.rngSamples && c.staticScore >= bestPly1 - 35)
+      .sort((a, b) => b.staticScore - a.staticScore)
+      .slice(0, 3);
+
+    let extraSamples = 0;
+    for (const child of contenders) {
+      const needed = this.rngSamples - child.sampleCount;
+      if (needed <= 0) continue;
+
+      const more = this.simulateAndEvaluateMove(
+        simState,
+        this.playerId,
+        child.rootMove,
+        opponentId,
+        false,
+        needed,
+        null,
+        1,
+        'Ply1-Refine'
+      );
+      if (!more.success) continue;
+
+      const prevRaw = child.staticScore + ACTION_COST_PER_STEP;
+      const totalCount = child.sampleCount + more.samples;
+      const blendedRaw = ((prevRaw * child.sampleCount) + (more.rawScore * more.samples)) / totalCount;
+
+      child.staticScore = blendedRaw - ACTION_COST_PER_STEP;
+      child.sampleCount = totalCount;
+      extraSamples += more.samples;
+    }
+
+    if (extraSamples > 0) backpropagate(rootNode);
+    return extraSamples;
+  }
+
+  // ==========================================================================
+  // Tree Node Expansion & Progressive Ping-Pong Search
+  // ==========================================================================
 
   deduplicateOptions(state, options) {
-    const unique = [];
-    const signatures = new Set();
+    const baseDeduped = super.deduplicateOptions
+      ? super.deduplicateOptions(state, options)
+      : options;
+    if (!Array.isArray(baseDeduped) || baseDeduped.length <= 1) {
+      return baseDeduped;
+    }
 
-    for (let i = 0; i < options.length; i++) {
-      const opt = options[i];
-      if (opt.action.type === 'PASS') {
-        unique.push(opt);
+    const seen = new Set();
+    const deduped = [];
+
+    for (const opt of baseDeduped) {
+      const act = opt?.action;
+      if (!act) continue;
+
+      if (act.type === 'PASS') {
+        if (!seen.has('PASS')) {
+          seen.add('PASS');
+          deduped.push(opt);
+        }
         continue;
       }
 
-      let sig = '';
-      const eId = opt.action.entityId || opt.action.cardId;
-      const entity = this.findEntity(state, eId);
+      const sourceId = getActionEntityId(act);
+      const sourceSig = getSourceBranchSignature(state, sourceId);
+      const targetKey = opt.targetId
+        ? (opt.targetId === sourceId ? 'SELF' : opt.targetId)
+        : '';
+      const branchKey = [
+        act.type || '',
+        act.actionType || '',
+        act.abilityId || '',
+        act.abilityName || '',
+        act.isFree ? '1' : '0',
+        act.choice ?? '',
+        act.mode ?? '',
+        act.optionIndex ?? '',
+        sourceSig,
+        targetKey,
+        opt.targetLine || ''
+      ].join('|');
 
-      if (entity) {
-        sig += `Src[${entity.id}|${entity.strength}|${entity.health || 0}|${JSON.stringify(entity.acts || {})}]_`;
-      }
-      sig += `Act[${opt.action.type}|${opt.action.actionType}|${opt.action.abilityId}|${opt.action.abilityInstanceId}]_Tgt[${opt.targetId}|${opt.targetLine}]`;
-
-      if (!signatures.has(sig)) {
-        signatures.add(sig);
-        unique.push(opt);
-      }
+      if (seen.has(branchKey)) continue;
+      seen.add(branchKey);
+      deduped.push(opt);
     }
-    return unique;
+
+    return deduped;
   }
 
-  getExpandedOptions(legalActions) {
-    const options = [{ action: { type: 'PASS' }, targetId: null, targetLine: null }];
+  computeNonPassOptions(state, actorId, usedFreeActions, includeHand = true) {
+    const legalActions = this.computeAllLegalActions(state, {
+      actorId,
+      usedFreeActions,
+      includeHand
+    });
+    const expanded = this.getExpandedOptions(legalActions, false);
+    return this.deduplicateOptions(state, expanded);
+  }
 
-    for (let i = 0; i < legalActions.length; i++) {
-      const action = legalActions[i];
-      if (action.targets && action.targets.length > 0) {
-        for (let j = 0; j < action.targets.length; j++) {
-          options.push({ action, targetId: action.targets[j].id, targetLine: action.targets[j].line });
+  ensurePassMinChild(maxNode, opponentId) {
+    if (maxNode.passChild) return maxNode.passChild;
+
+    const t0 = nowMs();
+    const oppState = prepareOpponentTurnState(maxNode.state, opponentId);
+    const t1 = nowMs();
+    const rolloutStateHash = hashGameState(maxNode.state);
+    const oppStateHash = hashGameState(oppState);
+    const t2 = nowMs();
+
+    if (this.debug && (t2 - t0) >= 100) {
+      const lastMoveDesc = maxNode.move
+        ? formatMoveDescription(maxNode.parent?.state || maxNode.state, maxNode.move)
+        : 'ROOT';
+      console.warn(
+        `[MinimaxAI] [PERF] Slow ensurePassMinChild (${(t2 - t0).toFixed(1)}ms): ` +
+        `prepareOppState=${(t1 - t0).toFixed(1)}ms, hash=${(t2 - t1).toFixed(1)}ms ` +
+        `(depth=${maxNode.depth}, lastMove=${lastMoveDesc})`
+      );
+    }
+
+    const minNode = createSearchNode({
+      type: 'MIN',
+      state: oppState,
+      staticScore: maxNode.staticScore,
+      parent: maxNode,
+      rootMove: maxNode.rootMove,
+      depth: maxNode.depth,
+      oppDepth: 0,
+      usedFreeActions: new Set(),
+      visitedMinHashes: new Map([[oppStateHash, 0]])
+    });
+
+    minNode.rolloutStateHash = rolloutStateHash;
+    minNode.minFrontier = [minNode];
+    maxNode.passChild = minNode;
+    backpropagate(maxNode);
+    return minNode;
+  }
+
+  runSingleMinRollout(passMin, opponentId, rolloutType, stats, deadline) {
+    const minRollouts = passMin.minRollouts || [];
+    const previousRollout = minRollouts.find((rollout) => rollout.type === rolloutType);
+    if (previousRollout?.complete &&
+      previousRollout.postStateHash === passMin.rolloutStateHash) {
+      return true;
+    }
+    if (previousRollout?.status === 'action-failed') return false;
+
+    const tCloneStart = nowMs();
+    let currentState = cloneSimBranchState(passMin.state);
+    const cloneMs = nowMs() - tCloneStart;
+    const visitedRolloutHashes = new Set([hashGameState(currentState)]);
+    let usedFreeActions = new Set();
+    const steps = [];
+    let score = passMin.staticScore;
+    let bestScore = passMin.staticScore;
+    let bestEndState = currentState;
+    let bestStepCount = 0;
+    let status = 'step-cap';
+    // Run MIN rollouts exhaustively until the opponent has no productive actions left (PASS).
+    const stepCap = Math.max(1, this.safetyMaxPlies);
+
+    for (let step = 0; step < stepCap; step++) {
+      if (nowMs() >= deadline) return false;
+
+      const tLegal0 = nowMs();
+      const legalActions = this.computeAllLegalActions(currentState, {
+        actorId: opponentId,
+        usedFreeActions,
+        includeHand: this.unfair
+      });
+      const tExpand0 = nowMs();
+      const expanded = this.getExpandedOptions(legalActions, false);
+      const tDedup0 = nowMs();
+      const options = this.deduplicateOptions(currentState, expanded);
+      const tOrder0 = nowMs();
+      const orderedOptions = orderActionsForPop(
+        currentState,
+        options,
+        opponentId,
+        this.playerId,
+        rolloutType
+      );
+      const tOrderEnd = nowMs();
+
+      const prepMs = tOrderEnd - tLegal0;
+      if (this.debug && (prepMs >= 100 || (step === 0 && cloneMs >= 100))) {
+        const parentMoveDesc = passMin.parent?.move
+          ? formatMoveDescription(passMin.parent.parent?.state || passMin.parent.state, passMin.parent.move)
+          : 'ROOT';
+        console.warn(
+          `[MinimaxAI] [PERF] Slow MIN ${rolloutType} step ${step + 1} prep (${prepMs.toFixed(1)}ms` +
+          `${step === 0 ? `, clone=${cloneMs.toFixed(1)}ms` : ''}): ` +
+          `legal=${(tExpand0 - tLegal0).toFixed(1)}ms (${legalActions.length}), ` +
+          `expand=${(tDedup0 - tExpand0).toFixed(1)}ms (${expanded.length}), ` +
+          `dedup=${(tOrder0 - tDedup0).toFixed(1)}ms (${options.length}), ` +
+          `order=${(tOrderEnd - tOrder0).toFixed(1)}ms ` +
+          `(depth=${passMin.depth}, lastMaxMove=${parentMoveDesc})`
+        );
+      }
+
+      if (options.length === 0) {
+        status = 'no-legal-actions';
+        break;
+      }
+
+      let selectedAction = null;
+      let sim = null;
+      let skippedCycles = 0;
+      const rejectedAttempts = [];
+      while (orderedOptions.length > 0 && nowMs() < deadline) {
+        selectedAction = orderedOptions.pop();
+        const tSim0 = nowMs();
+        sim = this.simulateAndEvaluateMove(
+          currentState,
+          opponentId,
+          selectedAction,
+          opponentId,
+          true,
+          this.ply1RngSamples,
+          null,
+          step + 1,
+          `MIN-${rolloutType}`
+        );
+        const simMs = nowMs() - tSim0;
+        if (this.debug && simMs >= 100) {
+          console.warn(
+            `[MinimaxAI] [PERF] Slow MIN ${rolloutType} step ${step + 1} sim (${simMs.toFixed(1)}ms): ` +
+            `${formatMoveDescription(currentState, selectedAction)} (success=${Boolean(sim?.success)})`
+          );
         }
-      } else {
-        options.push({ action, targetId: null, targetLine: null });
+        stats.minRolloutActionsSelected++;
+        if (!sim.success) {
+          rejectedAttempts.push({
+            action: selectedAction,
+            reason: sim.reason || sim.error?.message || 'Engine rejected move'
+          });
+          continue;
+        }
+
+        const nextHash = sim.stateHash || hashGameState(sim.state);
+        if (!sim.nonDeterministic && visitedRolloutHashes.has(nextHash)) {
+          skippedCycles++;
+          sim = null;
+          continue;
+        }
+        visitedRolloutHashes.add(nextHash);
+        break;
+      }
+      if (!sim?.success) {
+        if (nowMs() >= deadline && (selectedAction === null || orderedOptions.length > 0)) {
+          return false;
+        }
+        if (skippedCycles > 0) {
+          status = 'exhausted';
+          break;
+        }
+        status = 'action-failed';
+        const attemptDetails = rejectedAttempts
+          .slice(-4)
+          .map((attempt) =>
+            `${attempt.action?.action?.abilityName || attempt.action?.action?.abilityId || attempt.action?.action?.type || 'unknown'} -> ${attempt.action?.targetId || 'no-target'}: ${attempt.reason}`
+          );
+        console.error(
+          `[MinimaxAI] MIN ${rolloutType} rollout could not apply any of ${options.length} ranked actions.` +
+          (attemptDetails.length > 0 ? ` ${attemptDetails.join(' | ')}` : ' No candidate was reached.')
+        );
+        for (const detail of attemptDetails) {
+          console.error(`[MinimaxAI] MIN rejected: ${detail}`);
+        }
+        passMin.minRollouts = [
+          ...minRollouts.filter((entry) => entry.type !== rolloutType),
+          { type: rolloutType, complete: false, score, steps, status }
+        ];
+        return false;
+      }
+
+      if (sim.nonDeterministic) passMin.nonDeterministic = true;
+      if (sim.samples > 1) stats.rngSamplesRun += sim.samples;
+      const rawScore = evaluateMinRolloutScore(
+        sim.state,
+        currentState,
+        sim.rawScore,
+        this.playerId,
+        opponentId,
+        this.profile,
+        rolloutType
+      );
+      score = Math.abs(rawScore) >= 80000
+        ? rawScore
+        : rawScore -
+        (ACTION_COST_PER_STEP * passMin.depth) +
+        (OPPONENT_STEP_TIEBREAKER * (step + 1));
+      steps.push({ state: currentState, move: selectedAction });
+      currentState = sim.state;
+      // Track the strongest (lowest-scoring for MAX) prefix reached during the rollout so
+      // forced suicidal tail moves cannot erase earlier opponent damage and clamp impact to 0.
+      if (score < bestScore) {
+        bestScore = score;
+        bestEndState = currentState;
+        bestStepCount = steps.length;
+      }
+      stats.minExpanded++;
+      stats.maxOppDepthReached = Math.max(stats.maxOppDepthReached, step + 1);
+      if (selectedAction.action.isFree && selectedAction.action.actionKey) {
+        usedFreeActions.add(getFreeActionKey(selectedAction.action, selectedAction.targetId));
+      }
+      if (isPlayerDead(currentState, this.playerId) || isPlayerDead(currentState, opponentId)) {
+        status = 'terminal';
+        break;
       }
     }
-    return options;
+
+    // Store the best post-reply state reached (opponent can PASS before bad tail moves)
+    // so telemetry and minimax scoring reflect the opponent's strongest stopping point.
+    const rollout = {
+      type: rolloutType,
+      complete: true,
+      score: bestScore,
+      steps: steps.slice(0, bestStepCount),
+      status,
+      endState: bestEndState,
+      postStateHash: passMin.rolloutStateHash
+    };
+    passMin.minRollouts = [...minRollouts.filter((entry) => entry.type !== rolloutType), rollout];
+    passMin.totalMinExpansions = passMin.minRollouts.filter((entry) => entry.complete).length;
+    stats.minRolloutsCompleted++;
+    if (rolloutType === 'FULL_FACE') stats.fullFaceRollouts++;
+    else stats.fullControlRollouts++;
+    return true;
   }
 
-  applyMoveToState(simState, playerId, move) {
-    if (!move || !move.action) return { success: false };
-    const { action, targetId, targetLine } = move;
+  runGreedyMinRollouts(passMin, opponentId, stats, deadline) {
+    if (!opponentId || !passMin) return false;
+    if (!this.runSingleMinRollout(passMin, opponentId, 'FULL_FACE', stats, deadline)) return false;
+    if (!this.runSingleMinRollout(passMin, opponentId, 'FULL_CONTROL', stats, deadline)) return false;
 
-    if (action.type === 'PASS') return { success: true };
+    passMin.minRollouts.sort((a, b) => a.type.localeCompare(b.type));
+    passMin.totalMinExpansions = passMin.minRollouts.filter((rollout) => rollout.complete).length;
+    const complete = passMin.totalMinExpansions === 2;
+    passMin.exhausted = complete;
+    passMin.minFrontier = complete ? [] : [passMin];
+    if (complete) {
+      passMin.minimaxScore = Math.min(
+        passMin.staticScore,
+        ...passMin.minRollouts.map((rollout) => rollout.score)
+      );
+      backpropagate(passMin);
+    }
+    return complete;
+  }
 
-    if (action.type === 'PLAY_CARD') {
-      return playCard(simState, playerId, action.cardId, 'back', action.abilityId, targetId);
-    } else if (action.type === 'ENTITY_ACTION') {
-      const entityId = action.entityId || action.cardId;
-      const entity = this.findEntity(simState, entityId);
+  expandMaxNode(node, maxFrontier, visitedMaxHashes, opponentId, stats) {
+    if (node.depth >= this.safetyMaxPlies) {
+      node.exhausted = true;
+      return null;
+    }
 
-      if (entity) {
-        const player = simState.players[playerId];
-        let inHand = false;
-        if (player && player.hand) {
-          for (let i = 0; i < player.hand.length; i++) {
-            if (player.hand[i].instanceId === entityId) inHand = true;
+    if (node.unexploredActions === null) {
+      const rawOptions = this.computeNonPassOptions(
+        node.state,
+        this.playerId,
+        node.usedFreeActions,
+        true
+      );
+      node.unexploredActions = orderActionsForPop(node.state, rawOptions, this.playerId, opponentId);
+    }
+
+    if (node.unexploredActions.length === 0) {
+      node.exhausted = true;
+      return null;
+    }
+
+    const nextMove = node.unexploredActions.pop();
+    node.expansions++;
+    if (node.unexploredActions.length === 0) node.exhausted = true;
+
+    const childDepth = node.depth + 1;
+    const sim = this.simulateAndEvaluateMove(
+      node.state,
+      this.playerId,
+      nextMove,
+      opponentId,
+      false,
+      this.rngSamples,
+      visitedMaxHashes,
+      childDepth,
+      'MAX'
+    );
+    if (!sim.success) return null;
+
+    if (sim.cacheHit) {
+      stats.cacheHits++;
+      return null;
+    }
+
+    stats.maxExpanded++;
+    if (sim.samples > 1) stats.rngSamplesRun += sim.samples;
+
+    if (sim.lethal) {
+      const lethalFreeActions = new Set(node.usedFreeActions);
+      if (nextMove.action.isFree && nextMove.action.actionKey) {
+        lethalFreeActions.add(getFreeActionKey(nextMove.action, nextMove.targetId));
+      }
+      const lethalNode = createSearchNode({
+        type: 'MAX',
+        state: sim.state,
+        stateHash: sim.stateHash,
+        staticScore: 99999,
+        parent: node,
+        rootMove: node.rootMove,
+        move: nextMove,
+        depth: childDepth,
+        usedFreeActions: lethalFreeActions,
+        nonDeterministic: node.nonDeterministic || sim.nonDeterministic,
+        sampleCount: sim.samples
+      });
+      lethalNode.exhausted = true;
+      lethalNode.minimaxScore = 99999;
+      node.children.push(lethalNode);
+      backpropagate(lethalNode);
+      return node.rootMove;
+    }
+
+    if (!sim.nonDeterministic && sim.stateHash) {
+      visitedMaxHashes.set(sim.stateHash, childDepth);
+    }
+
+    const adjustedScore = sim.rawScore - (ACTION_COST_PER_STEP * childDepth);
+    const childFreeActions = new Set(node.usedFreeActions);
+    if (nextMove.action.isFree && nextMove.action.actionKey) {
+      childFreeActions.add(getFreeActionKey(nextMove.action, nextMove.targetId));
+    }
+
+    const childNode = createSearchNode({
+      type: 'MAX',
+      state: sim.state,
+      stateHash: sim.stateHash,
+      staticScore: adjustedScore,
+      parent: node,
+      rootMove: node.rootMove,
+      move: nextMove,
+      depth: childDepth,
+      usedFreeActions: childFreeActions,
+      nonDeterministic: node.nonDeterministic || sim.nonDeterministic,
+      sampleCount: sim.samples
+    });
+
+    node.children.push(childNode);
+    if (childDepth < this.safetyMaxPlies) {
+      maxFrontier.push(childNode);
+    }
+    if (childDepth > stats.maxDepthReached) stats.maxDepthReached = childDepth;
+
+    backpropagate(childNode);
+    return null;
+  }
+
+  runBestFirstMinimax(
+    rootNode,
+    maxFrontier,
+    visitedMaxHashes,
+    opponentId,
+    deadline,
+    initialMaxDepth = 1,
+    initialOppDepth = 0
+  ) {
+    const stats = {
+      maxExpanded: 0,
+      minExpanded: 0,
+      minRolloutsCompleted: 0,
+      fullFaceRollouts: 0,
+      fullControlRollouts: 0,
+      minRolloutActionsSelected: 0,
+      cacheHits: 0,
+      rngSamplesRun: 0,
+      reusedNodes: 0,
+      reusedMinChecks: 0,
+      reuseStatus: 'COLD',
+      pingPongRounds: 0,
+      maxDepthReached: initialMaxDepth,
+      maxOppDepthReached: initialOppDepth,
+      maxMs: 0,
+      minMs: 0,
+      maxStopReason: maxFrontier.length === 0 ? 'exhausted' : 'time-cap',
+      minStopReason: opponentId ? 'time-cap' : 'no-opponent',
+      isPondering: this.isPondering
+    };
+
+    const maxCutoff = Math.max(nowMs(), deadline - this.minReserveMs);
+    let activeMaxDepth = Math.max(this.baselineMaxDepth, initialMaxDepth);
+
+    while (nowMs() < deadline) {
+      const now = nowMs();
+      const currentLeader = findCurrentWinningMaxLeaf(rootNode);
+      const leaderMinAlreadyExhausted = Boolean(
+        !opponentId ||
+        isMaxLeafVerified(currentLeader, opponentId, this.minVerificationChecks)
+      );
+
+      // Reserve-time MAX bursts are safe once both opponent rollouts verified the current leader.
+      const canExpandMax = maxFrontier.length > 0 && (now < maxCutoff || leaderMinAlreadyExhausted);
+
+      if (canExpandMax) {
+        stats.pingPongRounds++;
+        const sliceEnd = now < maxCutoff
+          ? Math.min(maxCutoff, now + this.maxSliceMs)
+          : Math.min(deadline, now + 25);
+        const maxStart = nowMs();
+
+        while (nowMs() < sliceEnd && maxFrontier.length > 0) {
+          let pick = pickBestMaxNode(maxFrontier, activeMaxDepth, this.maxExpansionDecay);
+
+          if (!pick.node && pick.hasDepthDeferred && activeMaxDepth < this.safetyMaxPlies) {
+            activeMaxDepth = Math.min(this.safetyMaxPlies, activeMaxDepth + 2);
+            pick = pickBestMaxNode(maxFrontier, activeMaxDepth, this.maxExpansionDecay);
+          }
+
+          if (!pick.node) {
+            stats.maxStopReason = 'exhausted';
+            break;
+          }
+
+          const lethalMove = this.expandMaxNode(
+            pick.node,
+            maxFrontier,
+            visitedMaxHashes,
+            opponentId,
+            stats
+          );
+          if (lethalMove) {
+            stats.maxStopReason = 'lethal';
+            stats.maxMs += nowMs() - maxStart;
+            stats.minStopReason = 'skipped';
+            return { lethalMove, stats };
           }
         }
 
-        if (inHand) {
-          if (action.abilityId === 'native_play' || action.actionType === 'PLAY') {
-            return playCard(simState, playerId, entityId, 'back', null, targetId);
-          }
-
-          if (entity.abilities) {
-            for (let i = 0; i < entity.abilities.length; i++) {
-              const ab = entity.abilities[i];
-              if (ab.abilityId === action.abilityId && (ab.trigger === 'PLAY' || ab.trigger === 'PLAY_OPTIONAL' || ab.trigger === 'ON_BE_PLAYED' || ab.trigger === 'WOULD_PLAY')) {
-                return playCard(simState, playerId, entityId, 'back', action.abilityId, targetId);
-              }
-            }
-          }
+        stats.maxMs += nowMs() - maxStart;
+        if (maxFrontier.length === 0) {
+          stats.maxStopReason = 'exhausted';
         }
       }
 
-      return executeEntityAction(simState, playerId, entityId, action.actionType, action.abilityId, targetId, targetLine, action.abilityInstanceId);
+      if (!opponentId) {
+        if (maxFrontier.length === 0) break;
+        continue;
+      }
+
+      // --- MIN Verification Burst on whichever MAX leaf is currently winning ---
+      const inReserveWindow = nowMs() >= maxCutoff;
+      const maxCompletelyDone = maxFrontier.length === 0;
+      const minStart = nowMs();
+      const minSliceEnd = (inReserveWindow || maxCompletelyDone)
+        ? deadline
+        : Math.min(deadline, minStart + this.minSliceMs);
+
+      const winningLeaf = findCurrentWinningMaxLeaf(rootNode);
+      const passMin = this.ensurePassMinChild(winningLeaf, opponentId);
+      const rolloutsComplete = this.runGreedyMinRollouts(passMin, opponentId, stats, minSliceEnd);
+      stats.minMs += nowMs() - minStart;
+      if (rolloutsComplete) {
+        stats.minStopReason = `verified (${passMin.totalMinExpansions}/2 rollouts)`;
+        if (maxFrontier.length > 0 && nowMs() < deadline) continue;
+        break;
+      }
+
+      stats.minStopReason = `time-cap (${passMin.totalMinExpansions}/2 rollouts)`;
+      if (passMin.minRollouts?.some((rollout) => rollout.status === 'no-successful-actions')) {
+        stats.minStopReason = `rollout-failed (${passMin.totalMinExpansions}/2 completed)`;
+        break;
+      }
+      if (nowMs() >= deadline) break;
     }
-    return { success: false };
+
+    return { lethalMove: null, stats };
   }
 
-  selectOptionByDifficulty(scoredList) {
-    if (scoredList.length === 0) return null;
-    scoredList.sort((a, b) => b.score - a.score);
-    const poolSize = Math.max(1, Math.ceil(scoredList.length * (this.topXPercent / 100)));
-    const pool = scoredList.slice(0, poolSize);
-    return pool[Math.floor(Math.random() * pool.length)];
-  }
+  // ==========================================================================
+  // Public BaseAIEngine Contract Implementation
+  // ==========================================================================
 
   determineSacrifice(state) {
+    this.cachedSubtree = null;
+    this.cachedSubtreeSkipReason = null;
     if (this.debug) console.log(`\n[MinimaxAI ${this.playerId}] --- EVALUATING SACRIFICE ---`);
     const player = state.players[this.playerId];
     const candidates = [{ action: 'SKIP', cardId: null, detail: 'Skipped', card: null }];
 
-    if (player && player.hand) {
-      for (let i = 0; i < player.hand.length; i++) {
-        const card = player.hand[i];
-        candidates.push({ action: 'OPTION_A', cardId: card.instanceId || card.id, detail: card.name, card: card });
+    if (player?.hand) {
+      for (const card of player.hand) {
+        candidates.push({
+          action: 'OPTION_A',
+          cardId: card.instanceId || card.id,
+          detail: card.name,
+          card
+        });
       }
     }
 
-    const pool = [];
-    if (player && player.deck) pool.push(...player.deck);
-    if (player && player.hand) pool.push(...player.hand);
-    
-    const costsPerTribe = {};
-
-    for (let i = 0; i < pool.length; i++) {
-      const c = pool[i];
-      const costByTribe = getCardCostByTribe(state, player, c);
-      for (const tribe in costByTribe) {
-        if (!costsPerTribe[tribe]) costsPerTribe[tribe] = [];
-        costsPerTribe[tribe].push(costByTribe[tribe]);
-      }
-    }
-
-    const targetResourcesByTribe = {};
-    for (const tribe in costsPerTribe) {
-      const costs = costsPerTribe[tribe];
-      costs.sort((a, b) => a - b);
-      const highest = costs[costs.length - 1];
-      const midIdx = Math.floor(costs.length / 2);
-      const median = costs.length % 2 !== 0
-        ? costs[midIdx]
-        : (costs[midIdx - 1] + costs[midIdx]) / 2;
-      targetResourcesByTribe[tribe] = Math.max(highest, Math.ceil(2 * median));
-    }
-
+    const targetResourcesByTribe = computeTargetResourcesByTribe(state, player);
     const currentMaxResByTribe = getPlayerMaxResByTribe(player);
-    let totalMissingResources = 0;
-
-    for (const tribe in targetResourcesByTribe) {
-      const target = targetResourcesByTribe[tribe];
-      const avail = currentMaxResByTribe[tribe] || 0;
-      if (avail < target) {
-        totalMissingResources += (target - avail);
-      }
-    }
-
+    const totalMissingResources = computeTotalMissingResources(currentMaxResByTribe, targetResourcesByTribe);
     const needsResources = totalMissingResources > 0;
+
     if (this.debug) {
-      console.log(`[MinimaxAI] Resource Check: Has ${JSON.stringify(currentMaxResByTribe)}, Target ${JSON.stringify(targetResourcesByTribe)}. Missing Total: ${totalMissingResources}`);
+      const allTribes = new Set([
+        ...Object.keys(currentMaxResByTribe),
+        ...Object.keys(targetResourcesByTribe)
+      ]);
+      const resourceLines = [...allTribes].map((tribe) => {
+        const current = currentMaxResByTribe[tribe] || 0;
+        const target = targetResourcesByTribe[tribe] || 0;
+        const missing = Math.max(0, target - current);
+        return `${tribe}: ${current}/${target}${missing > 0 ? ` (-${missing})` : ''}`;
+      });
+      console.log(
+        `[MinimaxAI] Resource Check: ${resourceLines.join(', ') || 'none'} | Missing Total: ${totalMissingResources}`
+      );
     }
 
+    const baseSim = prepareSimState(state);
     const scoredCandidates = [];
-    for (let i = 0; i < candidates.length; i++) {
-      const cand = candidates[i];
-      const simState = cloneGameState(state);
-      simState.simulation = true;
 
+    for (const cand of candidates) {
+      const simState = cloneSimBranchState(baseSim);
       if (cand.cardId) {
         executeSacrificeDecision(simState, cand.action, cand.cardId);
       }
 
-      let evalResult = evaluateStateWithProfile(simState, this.playerId, this.profile);
-      let score = evalResult.total;
-
-      if (isNaN(score)) continue;
+      let score = evaluateStateWithProfile(simState, this.playerId, this.profile, false, {
+        sacrificeEval: true
+      }).total;
+      if (Number.isNaN(score)) continue;
 
       if (cand.action === 'SKIP') {
-        if (needsResources) {
-          score -= (25 * totalMissingResources);
-        } else {
-          score += 20;
-        }
+        score += needsResources ? -(25 * totalMissingResources) : 20;
       }
 
       scoredCandidates.push({ option: cand, score });
     }
 
-    const bestCandidate = this.selectOptionByDifficulty(scoredCandidates);
+    const bestCandidate = this.selectOptionByDifficulty(scoredCandidates, this.topXPercent);
     return bestCandidate ? bestCandidate.option : candidates[0];
   }
 
-  determineMove(state, legalActions) {
+  /**
+   * Core search entrypoint returning `{ move, minimaxScore, passBaselineScore }`.
+   * Used directly by `determineMove` and by Web Workers in `worker_pool.js`.
+   */
+  searchBestMove(state, legalActions) {
+    const startTime = nowMs();
+    const deadline = this.isPondering
+      ? startTime + this.ponderTimeBudgetMs
+      : startTime + this.timeBudgetMs;
+    const mainLoopDeadline = Math.max(startTime, deadline - 25);
+
+    // Fresh per-search Common Random Numbers seed (never derived from liveState.rngSeed)
+    this.currentSearchSeed = (((Math.random() * 0x7fffffff) | 1) ^ 0x9E3779B9) >>> 0;
+    this.activeRngTracker = this.debug
+      ? {
+        rngSources: new Map(),
+        deterministicUndoableFlags: new Map(),
+        deterministicFlagCount: 0
+      }
+      : null;
+
     if (this.debug) {
-        console.log(`\n[MinimaxAI ${this.playerId}] --- SEARCHING FOR NEXT BEST ACTION ---`);
-        console.log(`[MinimaxAI] Engine provided ${legalActions.length} legal actions.`);
+      console.log(
+        `\n[MinimaxAI ${this.playerId}${this.unfair ? ' (UNFAIR)' : ''}] --- ` +
+        `${this.isPondering ? `PONDERING (${this.ponderTimeBudgetMs}ms budget)` : 'SEARCHING FOR NEXT BEST ACTION'} ---`
+      );
+      console.log(`[MinimaxAI] Engine provided ${legalActions.length} legal actions.`);
     }
 
-    const simState = cloneGameState(state);
-    simState.simulation = true;
+    const simState = prepareSimState(state);
+    const rootHash = hashGameState(simState);
 
-    const baselineEval = evaluateStateWithProfile(simState, this.playerId, this.profile);
+    const opponentId = getOpponentId(simState, this.playerId);
+    const baselineEval = evaluateStateWithProfile(simState, this.playerId, this.profile, this.debug);
     const currentScore = baselineEval.total;
 
-    const options = this.getExpandedOptions(legalActions);
+    const options = this.getExpandedOptions(legalActions, true);
     const dedupedOptions = this.deduplicateOptions(simState, options);
 
     if (this.debug) console.log(`[MinimaxAI] Expanded to ${dedupedOptions.length} unique tactical options.`);
 
-    let bestOption = null;
-    let bestScore = currentScore;
-    let bestDetails = null;
+    // Attempt Subtree Reuse from the previous move in the same turn
+    let rootNode = null;
+    let visitedMaxHashes = null;
+    let maxFrontier = null;
+    let reusedNodesCount = 0;
+    let reusedMinChecksCount = 0;
+    let reuseStatus = 'COLD';
+    let initialMaxDepth = 1;
+    let initialOppDepth = 0;
+
+    if (!this.reuseTree) {
+      reuseStatus = 'OFF';
+    } else if (!this.cachedSubtree) {
+      reuseStatus = this.cachedSubtreeSkipReason ? `SKIP (${this.cachedSubtreeSkipReason})` : 'COLD';
+    } else if (!this.unfair && this.cachedSubtree.nonDeterministic) {
+      reuseStatus = 'SKIP (rng/reveal)';
+    } else if ((this.cachedSubtree.stateHash || hashGameState(this.cachedSubtree.state)) !== rootHash) {
+      reuseStatus = 'MISS (state-changed)';
+    } else {
+      rootNode = this.cachedSubtree;
+      rootNode.state = simState;
+      rootNode.staticScore = currentScore - (ACTION_COST_PER_STEP * rootNode.depth);
+      rootNode.usedFreeActions = new Set(this.usedFreeActions);
+
+      const rebased = rebaseSubtreeAsRoot(rootNode, this.safetyMaxPlies);
+      visitedMaxHashes = rebased.visitedMaxHashes;
+      maxFrontier = rebased.maxFrontier;
+      reusedNodesCount = rebased.reusedNodes;
+      reusedMinChecksCount = rebased.reusedMinChecks;
+      initialMaxDepth = rebased.maxDepthReached;
+      initialOppDepth = rebased.maxOppDepthReached;
+      reuseStatus = `HIT (+${reusedNodesCount} MAX, ${reusedMinChecksCount} MIN)`;
+    }
+
+    if (!rootNode) {
+      rootNode = createSearchNode({
+        type: 'MAX',
+        state: simState,
+        stateHash: rootHash,
+        staticScore: currentScore,
+        depth: 0,
+        usedFreeActions: new Set(this.usedFreeActions)
+      });
+      visitedMaxHashes = new Map([[rootHash, 0]]);
+      maxFrontier = [];
+    }
+    this.lastSearchRoot = rootNode;
+    this.cachedSubtree = null;
+    this.cachedSubtreeSkipReason = null;
 
     let highestOption = null;
     let highestScore = -999999;
-    let highestDetails = null;
+    let highestState = null;
+    let ply1RngSamples = 0;
+    let ply1CacheHits = 0;
 
     const entityBestMoves = {};
-    for (let i = 0; i < dedupedOptions.length; i++) {
-      const opt = dedupedOptions[i];
+    for (const opt of dedupedOptions) {
       if (opt.action.type === 'PASS') continue;
-      const eId = opt.action.entityId || opt.action.cardId;
+      const eId = getActionEntityId(opt.action);
       if (eId && !entityBestMoves[eId]) {
         entityBestMoves[eId] = { attempted: 0, best: null };
       }
     }
 
-    for (let i = 0; i < dedupedOptions.length; i++) {
-      const opt = dedupedOptions[i];
+    // Phase 1: Full 1-ply scan (reuses existing root children; never blocks depth-1 moves behind depth-2+ transpositions)
+    for (const opt of dedupedOptions) {
+      if (nowMs() >= deadline) break;
       if (opt.action.type === 'PASS') continue;
 
-      const nextState = cloneGameState(simState);
-      let res;
-      try {
-        res = this.applyMoveToState(nextState, this.playerId, opt);
-      } catch (err) {
-        console.log(`[MinimaxAI] [ERROR] Engine crashed during simulation:`, err.message);
+      const entityId = getActionEntityId(opt.action);
+      const existingChild = rootNode.children.find((c) => isActionSameSignature(c.rootMove, opt));
+
+      if (existingChild) {
+        existingChild.rootMove = opt;
+        existingChild.move = opt;
+        if (existingChild.staticScore >= 90000) {
+          if (this.debug) console.log(`[MinimaxAI] LETHAL REUSED (Ply 1). Executing.`);
+          return { move: opt, minimaxScore: 99999, passBaselineScore: currentScore, exhausted: true };
+        }
+        if (entityId && entityBestMoves[entityId]) {
+          entityBestMoves[entityId].attempted++;
+          if (!entityBestMoves[entityId].best || existingChild.staticScore > entityBestMoves[entityId].best.score) {
+            entityBestMoves[entityId].best = {
+              option: opt,
+              score: existingChild.staticScore,
+              state: existingChild.state
+            };
+          }
+        }
+        if (existingChild.staticScore > highestScore) {
+          highestScore = existingChild.staticScore;
+          highestOption = opt;
+          highestState = existingChild.state;
+        }
         continue;
       }
 
-      const entityId = opt.action.entityId || opt.action.cardId;
+      const sim = this.simulateAndEvaluateMove(
+        simState,
+        this.playerId,
+        opt,
+        opponentId,
+        false,
+        this.ply1RngSamples,
+        visitedMaxHashes,
+        1,
+        'Ply1'
+      );
 
-      if (res && res.success) {
-        if (entityId && entityBestMoves[entityId]) entityBestMoves[entityId].attempted++;
-
-        let oppId = null;
-        for (const key in nextState.players) {
-          if (key !== this.playerId) oppId = key;
+      if (!sim.success) {
+        if (sim.error) {
+          console.log(`[MinimaxAI] [ERROR] Engine crashed during simulation:`, sim.error.message);
         }
-        
-        let oppAvatar = null;
-        if (oppId) {
-            const oppAvatarLoc = queryState(nextState, { players: [oppId], zones: ['BOARD'], target: (c) => c && c.type === 'avatar' });
-            if (oppAvatarLoc) oppAvatar = oppAvatarLoc.array[oppAvatarLoc.index];
+        continue;
+      }
+
+      if (sim.cacheHit) {
+        ply1CacheHits++;
+        continue;
+      }
+
+      if (sim.samples > 1) ply1RngSamples += sim.samples;
+
+      if (entityId && entityBestMoves[entityId]) {
+        entityBestMoves[entityId].attempted++;
+      }
+
+      if (sim.lethal) {
+        if (this.debug) console.log(`[MinimaxAI] LETHAL DISCOVERED (Ply 1). Executing.`);
+        return { move: opt, minimaxScore: 99999, passBaselineScore: currentScore, exhausted: true };
+      }
+
+      const jitter = Math.random() * 0.01;
+      const finalScore = (sim.rawScore - ACTION_COST_PER_STEP) + jitter;
+
+      if (entityId && entityBestMoves[entityId]) {
+        if (!entityBestMoves[entityId].best || finalScore > entityBestMoves[entityId].best.score) {
+          entityBestMoves[entityId].best = { option: opt, score: finalScore, state: sim.state };
+        }
+      }
+
+      if (finalScore > highestScore) {
+        highestScore = finalScore;
+        highestOption = opt;
+        highestState = sim.state;
+      }
+
+      if (!sim.nonDeterministic && sim.stateHash) {
+        visitedMaxHashes.set(sim.stateHash, 1);
+      }
+
+      const childFreeActions = new Set(this.usedFreeActions);
+      if (opt.action.isFree && opt.action.actionKey) {
+        childFreeActions.add(getFreeActionKey(opt.action, opt.targetId));
+      }
+
+      const childNode = createSearchNode({
+        type: 'MAX',
+        state: sim.state,
+        stateHash: sim.stateHash,
+        staticScore: finalScore,
+        parent: rootNode,
+        rootMove: opt,
+        move: opt,
+        depth: 1,
+        usedFreeActions: childFreeActions,
+        nonDeterministic: sim.nonDeterministic,
+        sampleCount: sim.samples
+      });
+
+      rootNode.children.push(childNode);
+      maxFrontier.push(childNode);
+    }
+
+    ply1RngSamples += this.refineTopNonDeterministicChildren(simState, rootNode, opponentId);
+    backpropagate(rootNode);
+    const ply1Ms = nowMs() - startTime;
+
+    // Phase 2: Progressive Anytime Ping-Pong Minimax
+    const { lethalMove, stats } = this.runBestFirstMinimax(
+      rootNode,
+      maxFrontier,
+      visitedMaxHashes,
+      opponentId,
+      mainLoopDeadline,
+      initialMaxDepth,
+      initialOppDepth
+    );
+    stats.reusedNodes = reusedNodesCount;
+    stats.reusedMinChecks = reusedMinChecksCount;
+    stats.reuseStatus = reuseStatus;
+    stats.rngSamplesRun += ply1RngSamples;
+    stats.cacheHits += ply1CacheHits;
+    if (this.activeRngTracker) {
+      stats.rngSources = this.activeRngTracker.rngSources;
+      stats.deterministicUndoableFlags = this.activeRngTracker.deterministicUndoableFlags;
+      stats.deterministicFlagCount = this.activeRngTracker.deterministicFlagCount;
+    }
+
+    if (lethalMove) {
+      const lethalElapsed = nowMs() - startTime;
+      this.activeRngTracker = null;
+      if (this.debug) {
+        console.log(
+          `[MinimaxAI] MULTI-STEP LETHAL DISCOVERED in ${lethalElapsed.toFixed(1)}ms ` +
+          `(Ply1: ${ply1Ms.toFixed(0)}ms | MAX: ${stats.maxMs.toFixed(0)}ms | ` +
+          `MAX:+${stats.maxExpanded}, MIN:+${stats.minExpanded}, TreeReuse:${stats.reuseStatus}). Executing.`
+        );
+      }
+      const chosenLethalChild = rootNode.children.find((c) => c.rootMove === lethalMove);
+      if (this.reuseTree && chosenLethalChild) {
+        if (this.unfair || !chosenLethalChild.nonDeterministic) {
+          this.cachedSubtree = chosenLethalChild;
+        } else {
+          this.cachedSubtreeSkipReason = 'rng/reveal';
+        }
+      }
+      return { move: lethalMove, minimaxScore: 99999, passBaselineScore: currentScore, exhausted: true };
+    }
+
+    // Both rollouts are the verification threshold; the legacy check count no longer gates selection.
+    const strictChecks = this.minVerificationChecks;
+    let bestStrictChild = null;
+    let bestStrictLeaf = null;
+    let bestStrictScore = -Infinity;
+    let bestAnyChild = null;
+    let bestAnyLeaf = null;
+    let bestAnyScore = -Infinity;
+    let bestRejectedChild = null;
+
+    const scanRootCandidates = () => {
+      bestStrictChild = null;
+      bestStrictLeaf = null;
+      bestStrictScore = -Infinity;
+      bestAnyChild = null;
+      bestAnyLeaf = null;
+      bestAnyScore = -Infinity;
+      bestRejectedChild = null;
+
+      for (const child of rootNode.children) {
+        if (!bestRejectedChild || child.minimaxScore > bestRejectedChild.minimaxScore) {
+          bestRejectedChild = child;
         }
 
-        if (oppAvatar && oppAvatar.health <= 0) {
-          if (this.debug) console.log(`[MinimaxAI] LETHAL DISCOVERED. Executing.`);
-
-          if (opt.action.type === 'ENTITY_ACTION') {
-            const entity = this.findEntity(simState, entityId);
-            if (entity) {
-                let p = simState.players[this.playerId];
-                let inHand = false;
-                if (p && p.hand) {
-                    for(let x=0; x < p.hand.length; x++) { if (p.hand[x].instanceId === entityId) inHand = true; }
-                }
-                if (inHand && entity.abilities) {
-                    for(let x=0; x < entity.abilities.length; x++) {
-                        const ab = entity.abilities[x];
-                        if (ab.abilityId === opt.action.abilityId && (ab.trigger === 'PLAY' || ab.trigger === 'PLAY_OPTIONAL' || ab.trigger === 'ON_BE_PLAYED' || ab.trigger === 'WOULD_PLAY')) {
-                            opt.action.type = 'PLAY_CARD';
-                            opt.action.cardId = entityId;
-                        }
-                    }
-                }
-            }
-          }
-          return opt;
+        const strictSub = getVerifiedMaxSubtree(child, opponentId, strictChecks);
+        if (
+          strictSub.leaf &&
+          (strictSub.score > bestStrictScore ||
+            (strictSub.score === bestStrictScore &&
+              (!bestStrictLeaf || strictSub.leaf.staticScore > bestStrictLeaf.staticScore)))
+        ) {
+          bestStrictScore = strictSub.score;
+          bestStrictChild = child;
+          bestStrictLeaf = strictSub.leaf;
         }
 
-        const nextEval = evaluateStateWithProfile(nextState, this.playerId, this.profile);
-        const nextScore = nextEval.total;
-
-        if (isNaN(nextScore)) continue;
-
-        const actionCost = 0.1;
-        const jitter = Math.random() * 0.01;
-        const finalScore = (nextScore - actionCost) + jitter;
-
-        if (entityId && entityBestMoves[entityId]) {
-          if (!entityBestMoves[entityId].best || finalScore > entityBestMoves[entityId].best.score) {
-            entityBestMoves[entityId].best = { option: opt, score: finalScore, details: nextEval.details };
-          }
+        if (child.minimaxScore > bestAnyScore) {
+          bestAnyScore = child.minimaxScore;
+          bestAnyChild = child;
+          bestAnyLeaf = findCurrentWinningMaxLeaf(child);
         }
+      }
+    };
 
-        if (finalScore > highestScore) {
-          highestScore = finalScore;
-          highestOption = opt;
-          highestDetails = nextEval.details;
-        }
+    scanRootCandidates();
 
-        if (finalScore > bestScore) {
-          bestScore = finalScore;
-          bestOption = opt;
-          bestDetails = nextEval.details;
-        }
+    // Keep verifying the current leader until no unverified line can outrank the best verified one.
+    if (opponentId) {
+      const leaderVerifyStart = nowMs();
+      while (
+        nowMs() < deadline &&
+        bestAnyChild &&
+        (!bestStrictChild || bestAnyScore > bestStrictScore)
+      ) {
+        const leaderLeaf = findCurrentWinningMaxLeaf(bestAnyChild);
+        if (isMaxLeafVerified(leaderLeaf, opponentId, strictChecks)) break;
+        const leaderMin = this.ensurePassMinChild(leaderLeaf, opponentId);
+        const completed = this.runGreedyMinRollouts(leaderMin, opponentId, stats, deadline);
+        if (!completed) break;
+        scanRootCandidates();
+      }
+      stats.minMs += nowMs() - leaderVerifyStart;
+    }
+
+    if (
+      opponentId &&
+      nowMs() < deadline &&
+      !isMaxLeafVerified(rootNode, opponentId, strictChecks) &&
+      (!bestStrictChild ||
+        (rootNode.passChild ? rootNode.passChild.minimaxScore : currentScore) >= bestStrictScore)
+    ) {
+      const passVerifyStart = nowMs();
+      const passMin = this.ensurePassMinChild(rootNode, opponentId);
+      this.runGreedyMinRollouts(passMin, opponentId, stats, deadline);
+      stats.minMs += nowMs() - passVerifyStart;
+    }
+
+    const passVerified = isMaxLeafVerified(rootNode, opponentId, strictChecks);
+    const passBaselineScore = rootNode.passChild ? rootNode.passChild.minimaxScore : currentScore;
+
+    let bestChild = null;
+    let bestChosenLeaf = null;
+    let bestMinimaxScore = passBaselineScore;
+
+    if (bestStrictChild) {
+      if (!passVerified || bestStrictScore > passBaselineScore) {
+        bestChild = bestStrictChild;
+        bestChosenLeaf = bestStrictLeaf;
+        bestMinimaxScore = bestStrictScore;
+      }
+    } else if (bestAnyChild) {
+      if (!passVerified || bestAnyScore > passBaselineScore) {
+        bestChild = bestAnyChild;
+        bestChosenLeaf = bestAnyLeaf;
+        bestMinimaxScore = bestAnyScore;
       }
     }
 
-    const detailNames = {
-      hpDiff: 'Avatar Health',
-      handAdvantage: 'Hand Advantage',
-      boardAdvantage: 'Board Presence',
-      threatAndDefense: 'Threat/Bodyguard',
-      equatorControl: 'Equator Control',
-      resourceAdvantage: 'Resources'
-    };
+    // Fight-to-the-end fallback: if PASS is facing forced lethal (<= -90000) and every
+    // candidate is tied at lethal, play the highest-static-score defensive line instead
+    // of resigning, stopping once no move improves on the current static board.
+    if (!bestChild && passBaselineScore <= -90000 && rootNode.children.length > 0) {
+      let resistChild = null;
+      let resistLeaf = null;
+      let resistStatic = currentScore;
 
-    if (bestOption) {
+      const findBestStaticLeaf = (node) => {
+        let bestNode = node;
+        const stack = [node];
+        while (stack.length > 0) {
+          const curr = stack.pop();
+          if (curr.staticScore > bestNode.staticScore) bestNode = curr;
+          for (const c of curr.children || []) stack.push(c);
+        }
+        return bestNode;
+      };
+
+      for (const child of rootNode.children) {
+        const candidateLeaf = findBestStaticLeaf(child);
+        if (candidateLeaf.staticScore > resistStatic) {
+          resistStatic = candidateLeaf.staticScore;
+          resistChild = child;
+          resistLeaf = candidateLeaf;
+        }
+      }
+
+      if (resistChild) {
+        bestChild = resistChild;
+        bestChosenLeaf = resistLeaf;
+        bestMinimaxScore = resistLeaf.passChild
+          ? resistLeaf.passChild.minimaxScore
+          : resistChild.minimaxScore;
+      }
+    }
+
+    const elapsedMs = nowMs() - startTime;
+    this.activeRngTracker = null;
+
+    const searchExhausted = Boolean(
+      stats.maxStopReason === 'exhausted' &&
+      (!opponentId || (bestChild
+        ? isMaxLeafVerified(bestChosenLeaf || bestChild, opponentId, strictChecks)
+        : passVerified))
+    );
+
+    if (this.debug) {
+      logSearchTelemetry({
+        simState,
+        rootNode,
+        bestChild,
+        bestChosenLeaf,
+        playerId: this.playerId,
+        profile: this.profile,
+        stats,
+        ply1Ms,
+        elapsedMs,
+        currentScore,
+        passBaselineScore,
+        passVerified,
+        minVerificationChecks: strictChecks
+      });
+    }
+
+    if (bestChild) {
+      if (this.reuseTree) {
+        if (this.unfair || !bestChild.nonDeterministic) {
+          this.cachedSubtree = bestChild;
+        } else {
+          this.cachedSubtreeSkipReason = 'rng/reveal';
+        }
+      }
+
+      const bestOption = bestChild.rootMove;
       if (this.debug) {
-        try {
-            let actionName = bestOption.action.name || bestOption.action.abilityId || bestOption.action.type;
-            const entityId = bestOption.action.entityId || bestOption.action.cardId;
-            const entity = this.findEntity(simState, entityId);
-
-            if (entity) {
-                if (bestOption.action.type === 'PLAY_CARD' || bestOption.action.actionType === 'PLAY') {
-                    actionName = `Play ${entity.name}`;
-                    if (entity.abilities) {
-                        for(let i=0; i<entity.abilities.length; i++) {
-                            const ab = entity.abilities[i];
-                            if (ab.abilityId === bestOption.action.abilityId && ab.name && bestOption.action.abilityId !== 'native_play') {
-                                actionName += ` (${ab.name})`;
-                            }
-                        }
-                    }
-                } else if (bestOption.action.actionType === 'ATTACK' || bestOption.action.abilityId === 'native_attack') {
-                    actionName = `Attack with ${entity.name}`;
-                } else if (bestOption.action.abilityId) {
-                    let abName = bestOption.action.abilityId;
-                    if (entity.abilities) {
-                        for(let i=0; i<entity.abilities.length; i++) {
-                            if (entity.abilities[i].abilityId === bestOption.action.abilityId) {
-                                abName = entity.abilities[i].name || abName;
-                            }
-                        }
-                    }
-                    actionName = `${entity.name} uses ${abName}`;
-                }
-            }
-
-            if (bestOption.targetId) {
-                const targetEntity = this.findEntity(simState, bestOption.targetId);
-                if (targetEntity) actionName += ` on -> [${targetEntity.name}]`;
-                else actionName += ` on -> [Target ID: ${bestOption.targetId}]`;
-            } else if (bestOption.targetLine) {
-                actionName += ` (Placed in ${bestOption.targetLine} line)`;
-            }
-
-            console.log(`\n[MinimaxAI] Chosen Move Score: ${Number(bestScore).toFixed(2)} (Baseline: ${Number(currentScore).toFixed(2)})`);
-            console.log(`[MinimaxAI] Executing: ${actionName}`);
-            console.log(`[MinimaxAI] Itemized Score Deltas (Next - Baseline):`);
-
-            let hasDeltas = false;
-            for (const key in bestDetails) {
-                if (key === 'unitScores' || key === 'unitLabels' || key === 'unitBreakdown') continue;
-                const nVal = Number(bestDetails[key]) || 0;
-                const bVal = Number(baselineEval.details[key]) || 0;
-                const diff = nVal - bVal;
-
-                if (Math.abs(diff) > 0.01) {
-                    hasDeltas = true;
-                    const sign = diff > 0 ? '+' : '';
-                    const name = detailNames[key] || key;
-                    console.log(`[MinimaxAI]      * ${name}: ${sign}${diff.toFixed(2)}`);
-                }
-            }
-
-            const nextUnits = bestDetails.unitScores || {};
-            const baseUnits = baselineEval.details.unitScores || {};
-            const allUnitKeys = [];
-            for (const k in nextUnits) { if (!allUnitKeys.includes(k)) allUnitKeys.push(k); }
-            for (const k in baseUnits) { if (!allUnitKeys.includes(k)) allUnitKeys.push(k); }
-            
-            let hasUnitDiff = false;
-            for (let j = 0; j < allUnitKeys.length; j++) {
-              const uKey = allUnitKeys[j];
-              const nVal = Number(nextUnits[uKey]) || 0;
-              const bVal = Number(baseUnits[uKey]) || 0;
-              const unitDiff = nVal - bVal;
-
-              if (Math.abs(unitDiff) > 0.01) {
-                if (!hasUnitDiff) {
-                  console.log(`[MinimaxAI]      * BOARD UNIT BREAKDOWN (Weighted Deltas):`);
-                  hasUnitDiff = true;
-                }
-                const sign = unitDiff > 0 ? '+' : '';
-                let nLabel = String(bestDetails.unitLabels[uKey] || '');
-                let bLabel = String(baselineEval.details.unitLabels[uKey] || '');
-                let displayLabel = nLabel;
-
-                if (nLabel && bLabel && nLabel !== bLabel) {
-                    let newStats = '';
-                    const match = nLabel.match(/\((.*)\)/);
-                    if (match && match[1]) newStats = match[1];
-                    displayLabel = `${bLabel} => (${newStats})`;
-                } else if (!nLabel) {
-                  displayLabel = `${bLabel} [DIED/REMOVED]`;
-                } else if (!bLabel) {
-                  displayLabel = `${nLabel} [PLAYED/CREATED]`;
-                }
-
-                let breakdownExplanation = [];
-                const nBreak = bestDetails.unitBreakdown[uKey];
-                const bBreak = baselineEval.details.unitBreakdown[uKey];
-                
-                if (nBreak || bBreak) {
-                    const safeN = nBreak || {};
-                    const safeB = bBreak || {};
-                    const statKeys = ['Offense', 'Abilities', 'Health', 'Readiness', 'Position', 'AliveBonus'];
-
-                    for (let s = 0; s < statKeys.length; s++) {
-                      const stat = statKeys[s];
-                      const nStat = Number(safeN[stat]) || 0;
-                      const bStat = Number(safeB[stat]) || 0;
-                      const statDiff = nStat - bStat;
-                      if (Math.abs(statDiff) > 0.01) {
-                        breakdownExplanation.push(`${stat}: ${statDiff > 0 ? '+' : ''}${statDiff.toFixed(2)}`);
-                      }
-                    }
-                }
-
-                const explanationStr = breakdownExplanation.length > 0 ? ` (${breakdownExplanation.join(', ')})` : '';
-                console.log(`[MinimaxAI]        - ${displayLabel}: ${sign}${unitDiff.toFixed(2)}${explanationStr}`);
-              }
-            }
-
-            if (!hasDeltas && !hasUnitDiff) console.log(`[MinimaxAI]    -> (No top-level score differences found)`);
-            
-        } catch(e) {
-            console.log(`[MinimaxAI] [ERROR] Formatting Chosen Move Log: ${e.message}`);
-        }
+        const bestEval = evaluateStateWithProfile(bestChild.state, this.playerId, this.profile, true);
+        logChosenMove({
+          simState,
+          bestOption,
+          minimaxScore: bestMinimaxScore,
+          baselineStaticScore: currentScore,
+          passScore: passBaselineScore,
+          passVerified,
+          immediateScore: bestChild.staticScore,
+          bestDetails: bestEval.details,
+          baselineDetails: baselineEval.details
+        });
       }
-
-      const chosenAction = bestOption.action;
-      if (chosenAction.type === 'ENTITY_ACTION') {
-        const entityId = chosenAction.entityId || chosenAction.cardId;
-        const entity = this.findEntity(simState, entityId);
-
-        if (entity) {
-          const player = simState.players[this.playerId];
-          let inHand = false;
-          if (player && player.hand) {
-              for(let i=0; i<player.hand.length; i++) {
-                  if (player.hand[i].instanceId === entityId) inHand = true;
-              }
-          }
-
-          if (inHand && entity.abilities) {
-            for(let i=0; i<entity.abilities.length; i++) {
-                const ab = entity.abilities[i];
-                if (ab.abilityId === chosenAction.abilityId && (ab.trigger === 'PLAY' || ab.trigger === 'PLAY_OPTIONAL' || ab.trigger === 'ON_BE_PLAYED' || ab.trigger === 'WOULD_PLAY')) {
-                    if (this.debug) console.log(`[MinimaxAI] Intercepted live execution: Converting ${entity.name}'s play ability from ENTITY_ACTION to PLAY_CARD.`);
-                    chosenAction.type = 'PLAY_CARD';
-                    chosenAction.cardId = entityId;
-                }
-            }
-          }
-        }
-      }
-
-      return bestOption;
+      return {
+        move: bestOption,
+        minimaxScore: bestMinimaxScore,
+        passBaselineScore,
+        exhausted: searchExhausted
+      };
     }
 
     if (this.debug) {
-      console.log(`\n[MinimaxAI] === DECIDED TO PASS ===`);
-      if (highestOption) {
-          let actName = highestOption.action.name || highestOption.action.abilityId || highestOption.action.type;
-          const entityId = highestOption.action.entityId || highestOption.action.cardId;
-          const entity = this.findEntity(simState, entityId);
-          if (entity) actName = `${entity.name} uses ${actName}`;
-          console.log(`[MinimaxAI] Best rejected move: ${actName}`);
-          console.log(`[MinimaxAI] Rejected Score: ${Number(highestScore).toFixed(2)} (Baseline: ${Number(currentScore).toFixed(2)})`);
-          
-          let hasDeltas = false;
-          console.log(`[MinimaxAI] Itemized Score Deltas (Next - Baseline):`);
-          for (const key in highestDetails) {
-              if (key === 'unitScores' || key === 'unitLabels' || key === 'unitBreakdown') continue;
-              const nVal = Number(highestDetails[key]) || 0;
-              const bVal = Number(baselineEval.details[key]) || 0;
-              const diff = nVal - bVal;
-              if (Math.abs(diff) > 0.01) {
-                  hasDeltas = true;
-                  const name = detailNames[key] || key;
-                  console.log(`[MinimaxAI]    -> ${name}: ${diff > 0 ? '+' : ''}${diff.toFixed(2)}`);
-              }
-          }
-          if (!hasDeltas) console.log(`[MinimaxAI]    -> (No top-level score differences found)`);
-      } else {
-          console.log(`[MinimaxAI] No actions attempted.`);
-      }
-
-      console.log(`\n[MinimaxAI] --- DETAILED ENTITY BREAKDOWN (Why the AI Passed) ---`);
-      try {
-        const allMyEntities = [];
-        const p = state.players[this.playerId];
-        if (p) {
-          if (p.hand) {
-            for (let i = 0; i < p.hand.length; i++) {
-              if (p.hand[i]) allMyEntities.push(p.hand[i]);
-            }
-          }
-          if (p.lines) {
-            for (const line in p.lines) {
-              if (Array.isArray(p.lines[line])) {
-                  for (let i = 0; i < p.lines[line].length; i++) {
-                    if (p.lines[line][i]) allMyEntities.push(p.lines[line][i]);
-                  }
-              }
-            }
-          }
-        }
-        if (state.equator) {
-          for (let i = 0; i < state.equator.length; i++) {
-            const u = state.equator[i];
-            if (u && u.ownerId === this.playerId) allMyEntities.push(u);
-          }
-        }
-
-        console.log(`[MinimaxAI] Auditing ${allMyEntities.length} entities...`);
-
-        for (let i = 0; i < allMyEntities.length; i++) {
-          const entity = allMyEntities[i];
-          if (!entity || entity.type === 'avatar') continue;
-
-          const eId = entity.instanceId || entity.id;
-          const data = entityBestMoves[eId];
-
-          console.log(`\n[MinimaxAI] -> Entity: [${entity.name || 'Unknown'}]`);
-
-          if (!data) {
-            console.log(`[MinimaxAI]      * IGNORING: The engine provided ZERO legal actions for this entity.`);
-            console.log(`[MinimaxAI]      * (Check readiness, cooldown groups, or BLOCK_ targeting flags in targeting.js)`);
-            continue;
-          }
-
-          if (data.attempted === 0) {
-            console.log(`[MinimaxAI]      * FAILED: All simulated actions were rejected by the engine (success: false). Mechanically illegal.`);
-            continue;
-          }
-
-          if (data.best) {
-            let actName = data.best.option.action.name || data.best.option.action.abilityId || data.best.option.action.type;
-
-            if (data.best.option.action.type === 'PLAY_CARD' || data.best.option.action.actionType === 'PLAY') {
-              actName = `Play ${entity.name}`;
-              if (entity.abilities) {
-                  for(let k=0; k<entity.abilities.length; k++) {
-                      const ab = entity.abilities[k];
-                      if (ab.abilityId === data.best.option.action.abilityId && ab.name && data.best.option.action.abilityId !== 'native_play') {
-                          actName += ` (${ab.name})`;
-                      }
-                  }
-              }
-            } else if (data.best.option.action.actionType === 'ATTACK' || data.best.option.action.abilityId === 'native_attack') {
-              actName = `Attack with ${entity.name}`;
-            } else if (data.best.option.action.abilityId) {
-                let abName = data.best.option.action.abilityId;
-                if (entity.abilities) {
-                    for(let k=0; k<entity.abilities.length; k++) {
-                        if (entity.abilities[k].abilityId === data.best.option.action.abilityId) {
-                            abName = entity.abilities[k].name || abName;
-                        }
-                    }
-                }
-                actName = `${entity.name} uses ${abName}`;
-            }
-
-            if (data.best.option.targetId) {
-              const tEnt = this.findEntity(simState, data.best.option.targetId);
-              if (tEnt) actName += ` on -> [${tEnt.name}]`;
-              else actName += ` on -> [Target ID: ${data.best.option.targetId}]`;
-            } else if (data.best.option.targetLine) {
-              actName += ` (Placed in ${data.best.option.targetLine} line)`;
-            }
-
-            const diff = Number(data.best.score) - Number(currentScore);
-            console.log(`[MinimaxAI]      Best Simulated Move: ${actName}`);
-            console.log(`[MinimaxAI]      Resulting Score: ${Number(data.best.score).toFixed(2)} (Delta vs Baseline: ${diff > 0 ? '+' : ''}${diff.toFixed(2)})`);
-
-            let hasDeltas = false;
-            for (const key in data.best.details) {
-              if (key === 'unitScores' || key === 'unitLabels' || key === 'unitBreakdown') continue;
-              const bVal = Number(baselineEval.details[key]) || 0;
-              const nVal = Number(data.best.details[key]) || 0;
-              const delta = nVal - bVal;
-              if (Math.abs(delta) > 0.01) {
-                hasDeltas = true;
-                const name = detailNames[key] || key;
-                console.log(`[MinimaxAI]        * ${name}: ${delta > 0 ? '+' : ''}${delta.toFixed(2)}`);
-              }
-            }
-
-            const nextUnits = data.best.details.unitScores || {};
-            const baseUnits = baselineEval.details.unitScores || {};
-            const allUnitKeys = [];
-            for (const k in nextUnits) { if (!allUnitKeys.includes(k)) allUnitKeys.push(k); }
-            for (const k in baseUnits) { if (!allUnitKeys.includes(k)) allUnitKeys.push(k); }
-            
-            let hasUnitDiff = false;
-
-            for (let j = 0; j < allUnitKeys.length; j++) {
-              const uKey = allUnitKeys[j];
-              const nVal = Number(nextUnits[uKey]) || 0;
-              const bVal = Number(baseUnits[uKey]) || 0;
-              const unitDiff = nVal - bVal;
-
-              if (Math.abs(unitDiff) > 0.01) {
-                if (!hasUnitDiff) {
-                  console.log(`[MinimaxAI]        * BOARD UNIT BREAKDOWN:`);
-                  hasUnitDiff = true;
-                }
-                const sign = unitDiff > 0 ? '+' : '';
-                let nLabel = String(data.best.details.unitLabels[uKey] || '');
-                let bLabel = String(baselineEval.details.unitLabels[uKey] || '');
-                let displayLabel = nLabel;
-
-                if (nLabel && bLabel && nLabel !== bLabel) {
-                    let newStats = '';
-                    const match = nLabel.match(/\((.*)\)/);
-                    if (match && match[1]) newStats = match[1];
-                    displayLabel = `${bLabel} => (${newStats})`;
-                } else if (!nLabel) {
-                  displayLabel = `${bLabel} [DIED/REMOVED]`;
-                } else if (!bLabel) {
-                  displayLabel = `${nLabel} [PLAYED/CREATED]`;
-                }
-
-                let breakdownExplanation = [];
-                const nBreak = data.best.details.unitBreakdown[uKey];
-                const bBreak = baselineEval.details.unitBreakdown[uKey];
-                
-                if (nBreak || bBreak) {
-                    const safeN = nBreak || {};
-                    const safeB = bBreak || {};
-                    const statKeys = ['Offense', 'Abilities', 'Health', 'Readiness', 'Position', 'AliveBonus'];
-
-                    for (let s = 0; s < statKeys.length; s++) {
-                      const stat = statKeys[s];
-                      const nStat = Number(safeN[stat]) || 0;
-                      const bStat = Number(safeB[stat]) || 0;
-                      const statDiff = nStat - bStat;
-                      if (Math.abs(statDiff) > 0.01) {
-                        breakdownExplanation.push(`${stat}: ${statDiff > 0 ? '+' : ''}${statDiff.toFixed(2)}`);
-                      }
-                    }
-                }
-
-                const explanationStr = breakdownExplanation.length > 0 ? ` (${breakdownExplanation.join(', ')})` : '';
-                console.log(`[MinimaxAI]          - ${displayLabel}: ${sign}${unitDiff.toFixed(2)}${explanationStr}`);
-              }
-            }
-          }
-        }
-      } catch (err) {
-        console.log(`[MinimaxAI] [ERROR] Crash in entity breakdown: ${err.message}`);
-      }
-      console.log(`[MinimaxAI] ===========================================================\n`);
+      const highestDetails = highestState
+        ? evaluateStateWithProfile(highestState, this.playerId, this.profile, true).details
+        : null;
+      logPassAnalysis({
+        state,
+        simState,
+        playerId: this.playerId,
+        profile: this.profile,
+        bestRejectedChild,
+        highestOption,
+        highestScore,
+        highestDetails,
+        currentScore,
+        passBaselineScore,
+        baselineDetails: baselineEval.details,
+        entityBestMoves
+      });
     }
 
-    return { action: { type: 'PASS' } };
+    return {
+      move: { action: { type: 'PASS' } },
+      minimaxScore: passBaselineScore,
+      passBaselineScore,
+      exhausted: searchExhausted
+    };
+  }
+
+  yieldToMainThread(delayMs = this.interMoveYieldMs) {
+    return new Promise((resolve) => setTimeout(resolve, Math.max(0, delayMs)));
+  }
+
+  async determineSacrificeAsync(state) {
+    const decision = await this.workerPool.runSacrifice(
+      state,
+      this.getWorkerConfig(),
+      Math.max(2000, this.timeBudgetMs + 1000)
+    );
+    if (decision) return decision;
+    return this.determineSacrifice(state);
+  }
+
+  determineMove(state, legalActions) {
+    return this.searchBestMove(state, legalActions).move;
+  }
+
+  async determineMoveAsync(state, legalActions) {
+    // Yield a macrotask before starting search so UI frames and DevTools stay responsive.
+    if (this.interMoveYieldMs > 0) {
+      await this.yieldToMainThread(this.interMoveYieldMs);
+    }
+
+    const sharedConfig = this.getWorkerConfig();
+
+    // Persistent worker handles live state hashing and ponder/tree reuse off-thread.
+    let workerMove = await this.workerPool.runPonderedSearch(
+      state,
+      legalActions,
+      sharedConfig,
+      this.ponderGeneration,
+      this.searchTimeoutMs
+    );
+
+    // If the worker crashed or timed out, retry once on a fresh worker before ever touching the main thread.
+    if (!workerMove && typeof Worker !== 'undefined') {
+      workerMove = await this.workerPool.runPonderedSearch(
+        state,
+        legalActions,
+        sharedConfig,
+        ++this.ponderGeneration,
+        this.searchTimeoutMs
+      );
+    }
+
+    if (workerMove) {
+      this.ponderSourceKey = null;
+      this.ponderSourceState = null;
+      this.ponderSourceRevision = null;
+      if (this.interMoveYieldMs > 0) {
+        await this.yieldToMainThread(this.interMoveYieldMs);
+      }
+      return workerMove;
+    }
+
+    const parallelMove = await this.workerPool.runRootParallelSearch(
+      state,
+      legalActions,
+      sharedConfig
+    );
+    if (parallelMove) {
+      if (this.interMoveYieldMs > 0) {
+        await this.yieldToMainThread(this.interMoveYieldMs);
+      }
+      return parallelMove;
+    }
+
+    // Emergency sync fallback (only when Web Workers are unavailable): cap budget so the UI never freezes.
+    await this.yieldToMainThread(Math.max(16, this.interMoveYieldMs));
+    const savedBudget = this.timeBudgetMs;
+    this.timeBudgetMs = Math.min(savedBudget, 150);
+    try {
+      return this.determineMove(state, legalActions);
+    } finally {
+      this.timeBudgetMs = savedBudget;
+    }
   }
 }

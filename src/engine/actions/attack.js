@@ -5,17 +5,35 @@ export class AttackAction extends Action {
     constructor(payload) {
         super(payload);
         this._combatHitTargets = new Set();
+        this._logIndexBeforeRun = 0;
     }
 
     run(engine) {
         // Wrap the entire action in a combat state so DealDamage defers deaths
         const previousCombatState = engine.state.activeCombatState;
         engine.state.activeCombatState = true;
+        this._logIndexBeforeRun = engine.state?.history_log?.length ?? 0;
 
         const result = super.run(engine);
 
         engine.state.activeCombatState = previousCombatState;
         return result;
+    }
+
+    /**
+     * Builds a lightweight card snapshot so the play history drawer can render
+     * clickable chips linked to openInspectionModal().
+     */
+    _buildCardSnapshot(entity) {
+        if (!entity) return null;
+        return {
+            instanceId: entity.instanceId,
+            id: entity.id,
+            cardId: entity.cardId,
+            name: entity.name || 'Unit',
+            type: entity.type,
+            tribe: entity.tribe
+        };
     }
 
     execute(engine) {
@@ -29,20 +47,54 @@ export class AttackAction extends Action {
             }
         }
 
+        const attackerLoc = findEntityLocation(engine, attacker);
+        const attackerOwnerId = attackerLoc?.playerId || this.payload.actingPlayerId || engine.state.activePlayerId;
+        const turnOwnerId = engine.state.activePlayerId || attackerOwnerId;
+        const actor = turnOwnerId === 'player1' ? 'PLAYER1' : (turnOwnerId === 'player2' ? 'PLAYER2' : 'SYSTEM');
+        const subjectActor = attackerOwnerId === 'player1' ? 'PLAYER1' : (attackerOwnerId === 'player2' ? 'PLAYER2' : null);
+        const actorName = engine.state.players?.[turnOwnerId]?.name || (turnOwnerId === 'player1' ? 'Player 1' : 'Opponent');
+        const turn = engine.state.turnNumber ?? engine.state.turn ?? 1;
+        const depth = this.getLogDepth(engine);
+
         const isTimid = engine.utils.hasEngineFlag(engine.state, attacker, 'BLOCK_TARGET_AVATAR');
 
         if (isTimid && defender.type === 'avatar') {
-            engine.state.history_log.push({
+            this.recordHistoryLog(engine, {
                 text: `🙈 ${attacker.name} cannot attack the Avatar!`,
-                depth: this.getLogDepth(engine)
+                depth,
+                turn,
+                actor,
+                subjectActor,
+                actorName,
+                type: 'ATTACK',
+                sourceCard: this._buildCardSnapshot(attacker),
+                targetCard: this._buildCardSnapshot(defender),
+                summary: 'cannot attack',
+                badge: 'Blocked',
+                badgeTone: 'neutral',
+                isSubEvent: depth > 0
             });
             return;
         }
 
-        engine.state.history_log.push({
+        const attackLogEntry = {
             text: `⚔️ ${attacker.name || 'Unit'} attacks ${defender.name || 'Unit'}!`,
-            depth: this.getLogDepth(engine)
-        });
+            depth,
+            turn,
+            actor,
+            subjectActor,
+            actorName,
+            type: 'ATTACK',
+            sourceCard: this._buildCardSnapshot(attacker),
+            targetCard: this._buildCardSnapshot(defender),
+            summary: 'attacked',
+            isSubEvent: depth > 0
+        };
+
+        // If MODIFY_ATTACK triggers (e.g. 'Aggressive') logged during super.run() before execute(),
+        // place the Attack entry ahead of them so they appear nested underneath this attack.
+        const insertIdx = Math.min(this._logIndexBeforeRun, engine.state.history_log.length);
+        this.recordHistoryLog(engine, attackLogEntry, insertIdx);
 
         // Suppress default ON_ATTACK/ON_BE_ATTACKED so they align with the first strike phase
         this.payload.preventReaction = true;
@@ -181,14 +233,23 @@ export class AttackAction extends Action {
                     for (let i = arr.length - 1; i >= 0; i--) {
                         const target = arr[i];
                         if (target && target._deathDeferred && !target._isDying) {
+                            const killer = target._deferredKillerId === combatDefender?.instanceId
+                                ? combatDefender
+                                : (target._deferredKillerId === combatAttacker?.instanceId
+                                    ? combatAttacker
+                                    : (target.instanceId === combatAttacker?.instanceId ? combatDefender : combatAttacker));
+                            delete target._deferredKillerId;
+
+                            const killerLKI = killer?.abilities ? [...killer.abilities] : [];
                             const targetLKI = target.abilities ? [...target.abilities] : [];
 
                             new KillAction({
-                                source: combatAttacker,
+                                source: killer,
                                 target: target,
-                                _lkiSourceAbilities: [],
+                                _lkiSourceAbilities: killerLKI,
                                 _lkiTargetAbilities: targetLKI,
                                 isCombat: true,
+                                _fromDamage: true,
                                 forceKill: true,
                                 eventContext: {
                                     isCombat: true,

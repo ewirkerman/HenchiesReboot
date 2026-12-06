@@ -94,6 +94,11 @@
         <div id="active-lock-notice" class="text-[9px] sm:text-[10px] font-bold text-yellow-400 hidden whitespace-nowrap">
           🔒 Locked
         </div>
+        <!-- Desktop Play History Trigger (Mobile uses right-edge floating pull-tab inside <action-log>) -->
+        <button id="history-log-btn" type="button" onclick="window.toggleActionLog()" class="hidden md:inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[10px] font-bold px-2.5 py-1 rounded shadow border border-slate-700 transition" title="Play History (Hotkey: H)">
+          <span>📜 History</span>
+          <span id="history-log-desktop-badge" class="hidden px-1 rounded-full bg-amber-500 text-black text-[9px] font-black leading-tight">0</span>
+        </button>
         <button id="forfeit-match-btn" onclick="window.handleForfeitInGame()" class="hidden bg-slate-800 hover:bg-red-900 text-slate-400 hover:text-white text-[9px] sm:text-[10px] font-bold px-2 py-1 rounded shadow border border-slate-700 hover:border-red-500 transition" title="Forfeit Match">
           Forfeit 🏳️
         </button>
@@ -231,6 +236,7 @@
     
     <unit-action-modal></unit-action-modal>
     <zone-viewer-modal></zone-viewer-modal>
+    <action-log></action-log>
 
   </main>
   
@@ -248,6 +254,36 @@
       <path id="drag-tether-line" fill="none" stroke="#22d3ee" stroke-width="4" stroke-dasharray="8,4" filter="url(#tether-glow)" />
       <circle id="drag-tether-head" r="6" fill="#22d3ee" filter="url(#tether-glow)" />
   </svg>
+
+  <!-- History Preview Arrow & Delta Overlays -->
+  <svg id="history-arrow-overlay" class="fixed inset-0 w-full h-full pointer-events-none z-[92] hidden">
+      <defs>
+          <filter id="history-arrow-glow" x="-50%" y="-50%" width="200%" height="200%">
+              <feGaussianBlur in="SourceGraphic" stdDeviation="2.5" result="blur"/>
+              <feMerge>
+                  <feMergeNode in="blur"/>
+                  <feMergeNode in="SourceGraphic"/>
+              </feMerge>
+          </filter>
+          <marker id="history-arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+          </marker>
+          <marker id="history-arrow-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#f43f5e" />
+          </marker>
+          <marker id="history-arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d3ee" />
+          </marker>
+          <marker id="history-arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+          </marker>
+          <marker id="history-arrow-fuchsia" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#e879f9" />
+          </marker>
+      </defs>
+      <g id="history-arrow-group"></g>
+  </svg>
+  <div id="history-delta-overlay" class="fixed inset-0 pointer-events-none z-[93] hidden"></div>
 
   <script type="module" src="./src/tabletop/index.js"></script>
 </body>
