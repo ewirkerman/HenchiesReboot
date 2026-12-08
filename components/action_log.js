@@ -964,7 +964,7 @@ export class ActionLog extends HTMLElement {
         if (frames.length === 0) return;
 
         const currentIdx = frames.findIndex(e => e.id === this.selectedEventId);
-        let nextIdx = currentIdx === -1
+        const nextIdx = currentIdx === -1
             ? (delta < 0 ? frames.length - 1 : 0)
             : Math.max(0, Math.min(frames.length - 1, currentIdx + delta));
 
@@ -1167,9 +1167,9 @@ export class ActionLog extends HTMLElement {
 
         // 1. Resolve or stage the primary source card
         let sourceId = rootEvt.sourceCard?.instanceId || null;
-        let sourceName = rootEvt.sourceCard?.name || null;
-        let sourcePre = this._findEntityInState(displayState, sourceId, sourceId ? null : sourceName, ownerId);
-        let sourcePost = this._findEntityInState(postState, sourceId || sourcePre?.entity?.instanceId, (sourceId || sourcePre?.entity?.instanceId) ? null : sourceName, ownerId);
+        const sourceName = rootEvt.sourceCard?.name || null;
+        const sourcePre = this._findEntityInState(displayState, sourceId, sourceId ? null : sourceName, ownerId);
+        const sourcePost = this._findEntityInState(postState, sourceId || sourcePre?.entity?.instanceId, (sourceId || sourcePre?.entity?.instanceId) ? null : sourceName, ownerId);
 
         if (!sourceId) {
             sourceId = sourcePre?.entity?.instanceId || sourcePost?.entity?.instanceId || null;

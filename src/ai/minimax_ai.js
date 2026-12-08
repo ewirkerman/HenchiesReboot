@@ -14,9 +14,11 @@ import {
 } from './minimax/state_utils.js';
 import {
   AI_PROFILES,
+  computePlayerCurveNeeds,
   computeTargetResourcesByTribe,
   computeTotalMissingResources,
   evaluateStateWithProfile,
+  captureMinRolloutPreSnapshot,
   evaluateMinRolloutScore,
   orderActionsForPop
 } from './minimax/heuristics.js';
@@ -274,6 +276,16 @@ export class MinimaxAI extends BaseAIEngine {
     }
 
     const seen = new Set();
+    const sigCache = new Map();
+    const getCachedSig = (entityId) => {
+      if (!entityId) return 'no-source';
+      let sig = sigCache.get(entityId);
+      if (sig === undefined) {
+        sig = getSourceBranchSignature(state, entityId);
+        sigCache.set(entityId, sig);
+      }
+      return sig;
+    };
     const deduped = [];
 
     for (const opt of baseDeduped) {
@@ -289,9 +301,9 @@ export class MinimaxAI extends BaseAIEngine {
       }
 
       const sourceId = getActionEntityId(act);
-      const sourceSig = getSourceBranchSignature(state, sourceId);
+      const sourceSig = getCachedSig(sourceId);
       const targetKey = opt.targetId
-        ? (opt.targetId === sourceId ? 'SELF' : opt.targetId)
+        ? (opt.targetId === sourceId ? 'SELF' : getCachedSig(opt.targetId))
         : '';
       const branchKey = [
         act.type || '',
@@ -329,10 +341,11 @@ export class MinimaxAI extends BaseAIEngine {
     if (maxNode.passChild) return maxNode.passChild;
 
     const t0 = nowMs();
-    const oppState = prepareOpponentTurnState(maxNode.state, opponentId);
+    const oppState = prepareOpponentTurnState(maxNode.state, opponentId, { unfair: this.unfair });
     const t1 = nowMs();
-    const rolloutStateHash = hashGameState(maxNode.state);
-    const oppStateHash = hashGameState(oppState);
+    // Reuse maxNode.stateHash when already computed; defer oppState hashing lazily
+    // until a free action actually requires cycle detection inside runSingleMinRollout.
+    const rolloutStateHash = maxNode.stateHash || hashGameState(maxNode.state);
     const t2 = nowMs();
 
     if (this.debug && (t2 - t0) >= 100) {
@@ -346,16 +359,23 @@ export class MinimaxAI extends BaseAIEngine {
       );
     }
 
+    let initialMinScore = maxNode.staticScore;
+    if (isPlayerDead(oppState, this.playerId)) {
+      initialMinScore = -99999;
+    } else if (opponentId && isPlayerDead(oppState, opponentId)) {
+      initialMinScore = 99999;
+    }
+
     const minNode = createSearchNode({
       type: 'MIN',
       state: oppState,
-      staticScore: maxNode.staticScore,
+      staticScore: initialMinScore,
       parent: maxNode,
       rootMove: maxNode.rootMove,
       depth: maxNode.depth,
       oppDepth: 0,
       usedFreeActions: new Set(),
-      visitedMinHashes: new Map([[oppStateHash, 0]])
+      visitedMinHashes: null
     });
 
     minNode.rolloutStateHash = rolloutStateHash;
@@ -365,7 +385,7 @@ export class MinimaxAI extends BaseAIEngine {
     return minNode;
   }
 
-  runSingleMinRollout(passMin, opponentId, rolloutType, stats, deadline) {
+  runSingleMinRollout(passMin, opponentId, rolloutType, stats, deadline, precomputedStep0Options = null) {
     const minRollouts = passMin.minRollouts || [];
     const previousRollout = minRollouts.find((rollout) => rollout.type === rolloutType);
     if (previousRollout?.complete &&
@@ -374,15 +394,17 @@ export class MinimaxAI extends BaseAIEngine {
     }
     if (previousRollout?.status === 'action-failed') return false;
 
-    const tCloneStart = nowMs();
-    let currentState = cloneSimBranchState(passMin.state);
-    const cloneMs = nowMs() - tCloneStart;
-    const visitedRolloutHashes = new Set([hashGameState(currentState)]);
-    let usedFreeActions = new Set();
+    const captureDebugEndState = this.debug && !this.isPondering;
+    // Defer cloning passMin.state until step 0 has at least one candidate action.
+    let currentState = null;
+    let cloneMs = 0;
+    // Lazily populated only if a free ability is attempted that could form a cycle.
+    let visitedRolloutHashes = null;
+    const usedFreeActions = new Set();
     const steps = [];
     let score = passMin.staticScore;
     let bestScore = passMin.staticScore;
-    let bestEndState = currentState;
+    let bestEndState = captureDebugEndState ? passMin.state : null;
     let bestStepCount = 0;
     let status = 'step-cap';
     // Run MIN rollouts exhaustively until the opponent has no productive actions left (PASS).
@@ -392,24 +414,49 @@ export class MinimaxAI extends BaseAIEngine {
       if (nowMs() >= deadline) return false;
 
       const tLegal0 = nowMs();
-      const legalActions = this.computeAllLegalActions(currentState, {
-        actorId: opponentId,
-        usedFreeActions,
-        includeHand: this.unfair
-      });
-      const tExpand0 = nowMs();
-      const expanded = this.getExpandedOptions(legalActions, false);
-      const tDedup0 = nowMs();
-      const options = this.deduplicateOptions(currentState, expanded);
+      const queryTargetState = currentState || passMin.state;
+      let options;
+      let legalActionsLen = 0;
+      let expandedLen = 0;
+      let tExpand0 = tLegal0;
+      let tDedup0 = tLegal0;
+
+      if (step === 0 && Array.isArray(precomputedStep0Options)) {
+        options = precomputedStep0Options;
+      } else {
+        const legalActions = this.computeAllLegalActions(queryTargetState, {
+          actorId: opponentId,
+          usedFreeActions,
+          includeHand: this.unfair
+        });
+        legalActionsLen = legalActions.length;
+        tExpand0 = nowMs();
+        const expanded = this.getExpandedOptions(legalActions, false);
+        expandedLen = expanded.length;
+        tDedup0 = nowMs();
+        options = this.deduplicateOptions(queryTargetState, expanded);
+      }
+
       const tOrder0 = nowMs();
       const orderedOptions = orderActionsForPop(
-        currentState,
+        queryTargetState,
         options,
         opponentId,
         this.playerId,
         rolloutType
       );
       const tOrderEnd = nowMs();
+
+      if (orderedOptions.length === 0) {
+        status = 'no-legal-actions';
+        break;
+      }
+
+      if (!currentState) {
+        const tCloneStart = nowMs();
+        currentState = cloneSimBranchState(passMin.state);
+        cloneMs = nowMs() - tCloneStart;
+      }
 
       const prepMs = tOrderEnd - tLegal0;
       if (this.debug && (prepMs >= 100 || (step === 0 && cloneMs >= 100))) {
@@ -419,45 +466,73 @@ export class MinimaxAI extends BaseAIEngine {
         console.warn(
           `[MinimaxAI] [PERF] Slow MIN ${rolloutType} step ${step + 1} prep (${prepMs.toFixed(1)}ms` +
           `${step === 0 ? `, clone=${cloneMs.toFixed(1)}ms` : ''}): ` +
-          `legal=${(tExpand0 - tLegal0).toFixed(1)}ms (${legalActions.length}), ` +
-          `expand=${(tDedup0 - tExpand0).toFixed(1)}ms (${expanded.length}), ` +
+          `legal=${(tExpand0 - tLegal0).toFixed(1)}ms (${legalActionsLen}), ` +
+          `expand=${(tDedup0 - tExpand0).toFixed(1)}ms (${expandedLen}), ` +
           `dedup=${(tOrder0 - tDedup0).toFixed(1)}ms (${options.length}), ` +
           `order=${(tOrderEnd - tOrder0).toFixed(1)}ms ` +
           `(depth=${passMin.depth}, lastMaxMove=${parentMoveDesc})`
         );
       }
 
-      if (options.length === 0) {
-        status = 'no-legal-actions';
-        break;
-      }
-
       let selectedAction = null;
+      let selectedLabel = null;
+      let preSnapshot = null;
       let sim = null;
       let skippedCycles = 0;
       const rejectedAttempts = [];
+
       while (orderedOptions.length > 0 && nowMs() < deadline) {
         selectedAction = orderedOptions.pop();
+        selectedLabel = this.debug ? formatMoveDescription(currentState, selectedAction) : null;
+        preSnapshot = captureMinRolloutPreSnapshot(currentState, this.playerId, opponentId, rolloutType);
+
+        const act = selectedAction.action;
+        // All non-free actions consume readiness, resources, hand cards, or cooldown groups,
+        // so they can run in-place without cloning (Fair RNG/deck reseeding happens in-place).
+        const useInPlace = !act.isFree;
+
         const tSim0 = nowMs();
-        sim = this.simulateAndEvaluateMove(
-          currentState,
-          opponentId,
-          selectedAction,
-          opponentId,
-          true,
-          this.ply1RngSamples,
-          null,
-          step + 1,
-          `MIN-${rolloutType}`
-        );
+        if (useInPlace) {
+          if (captureDebugEndState && bestStepCount > 0 && bestStepCount === steps.length && !bestEndState) {
+            bestEndState = cloneSimBranchState(currentState);
+          }
+          sim = this.moveSimulator.simulateMinStepInPlace(
+            currentState,
+            opponentId,
+            selectedAction,
+            step + 1,
+            `MIN-${rolloutType}`,
+            true // skipHash: non-free moves cannot form cycles
+          );
+        } else {
+          if (!visitedRolloutHashes) {
+            visitedRolloutHashes = new Set(
+              passMin.visitedMinHashes?.size > 0
+                ? passMin.visitedMinHashes.keys()
+                : [hashGameState(currentState)]
+            );
+          }
+          sim = this.simulateAndEvaluateMove(
+            currentState,
+            opponentId,
+            selectedAction,
+            opponentId,
+            true,
+            1, // single sample in greedy MIN rollout
+            null,
+            step + 1,
+            `MIN-${rolloutType}`
+          );
+        }
         const simMs = nowMs() - tSim0;
         if (this.debug && simMs >= 100) {
           console.warn(
             `[MinimaxAI] [PERF] Slow MIN ${rolloutType} step ${step + 1} sim (${simMs.toFixed(1)}ms): ` +
-            `${formatMoveDescription(currentState, selectedAction)} (success=${Boolean(sim?.success)})`
+            `${selectedLabel} (success=${Boolean(sim?.success)})`
           );
         }
         stats.minRolloutActionsSelected++;
+
         if (!sim.success) {
           rejectedAttempts.push({
             action: selectedAction,
@@ -466,15 +541,18 @@ export class MinimaxAI extends BaseAIEngine {
           continue;
         }
 
-        const nextHash = sim.stateHash || hashGameState(sim.state);
-        if (!sim.nonDeterministic && visitedRolloutHashes.has(nextHash)) {
-          skippedCycles++;
-          sim = null;
-          continue;
+        if (!useInPlace) {
+          const nextHash = sim.stateHash || hashGameState(sim.state);
+          if (!sim.nonDeterministic && visitedRolloutHashes.has(nextHash)) {
+            skippedCycles++;
+            sim = null;
+            continue;
+          }
+          visitedRolloutHashes.add(nextHash);
         }
-        visitedRolloutHashes.add(nextHash);
         break;
       }
+
       if (!sim?.success) {
         if (nowMs() >= deadline && (selectedAction === null || orderedOptions.length > 0)) {
           return false;
@@ -505,9 +583,11 @@ export class MinimaxAI extends BaseAIEngine {
 
       if (sim.nonDeterministic) passMin.nonDeterministic = true;
       if (sim.samples > 1) stats.rngSamplesRun += sim.samples;
+      currentState = sim.state;
+
       const rawScore = evaluateMinRolloutScore(
-        sim.state,
         currentState,
+        preSnapshot,
         sim.rawScore,
         this.playerId,
         opponentId,
@@ -519,14 +599,15 @@ export class MinimaxAI extends BaseAIEngine {
         : rawScore -
         (ACTION_COST_PER_STEP * passMin.depth) +
         (OPPONENT_STEP_TIEBREAKER * (step + 1));
-      steps.push({ state: currentState, move: selectedAction });
-      currentState = sim.state;
+
+      steps.push({ move: selectedAction, label: selectedLabel });
+
       // Track the strongest (lowest-scoring for MAX) prefix reached during the rollout so
       // forced suicidal tail moves cannot erase earlier opponent damage and clamp impact to 0.
       if (score < bestScore) {
         bestScore = score;
-        bestEndState = currentState;
         bestStepCount = steps.length;
+        bestEndState = null; // Reuses currentState directly if this remains the final best step
       }
       stats.minExpanded++;
       stats.maxOppDepthReached = Math.max(stats.maxOppDepthReached, step + 1);
@@ -537,6 +618,10 @@ export class MinimaxAI extends BaseAIEngine {
         status = 'terminal';
         break;
       }
+    }
+
+    if (captureDebugEndState && bestStepCount > 0 && bestStepCount === steps.length && !bestEndState) {
+      bestEndState = currentState;
     }
 
     // Store the best post-reply state reached (opponent can PASS before bad tail moves)
@@ -560,8 +645,42 @@ export class MinimaxAI extends BaseAIEngine {
 
   runGreedyMinRollouts(passMin, opponentId, stats, deadline) {
     if (!opponentId || !passMin) return false;
-    if (!this.runSingleMinRollout(passMin, opponentId, 'FULL_FACE', stats, deadline)) return false;
-    if (!this.runSingleMinRollout(passMin, opponentId, 'FULL_CONTROL', stats, deadline)) return false;
+
+    // Cache step-0 opponent options once across both FULL_FACE and FULL_CONTROL rollouts.
+    if (passMin._step0OptionsHash !== passMin.rolloutStateHash) {
+      const legal0 = this.computeAllLegalActions(passMin.state, {
+        actorId: opponentId,
+        usedFreeActions: new Set(),
+        includeHand: this.unfair
+      });
+      const expanded0 = this.getExpandedOptions(legal0, false);
+      passMin._step0Options = this.deduplicateOptions(passMin.state, expanded0);
+      passMin._step0OptionsHash = passMin.rolloutStateHash;
+    }
+
+    if (!this.runSingleMinRollout(passMin, opponentId, 'FULL_FACE', stats, deadline, passMin._step0Options)) {
+      return false;
+    }
+
+    // Short-circuit FULL_CONTROL if FULL_FACE already found opponent lethal.
+    const faceRollout = passMin.minRollouts?.find((r) => r.type === 'FULL_FACE');
+    if (faceRollout?.complete && faceRollout.score <= -80000) {
+      const controlSkip = {
+        type: 'FULL_CONTROL',
+        complete: true,
+        score: faceRollout.score,
+        steps: [],
+        status: 'skipped-face-lethal',
+        endState: null,
+        postStateHash: passMin.rolloutStateHash
+      };
+      passMin.minRollouts = [
+        ...passMin.minRollouts.filter((entry) => entry.type !== 'FULL_CONTROL'),
+        controlSkip
+      ];
+    } else if (!this.runSingleMinRollout(passMin, opponentId, 'FULL_CONTROL', stats, deadline, passMin._step0Options)) {
+      return false;
+    }
 
     passMin.minRollouts.sort((a, b) => a.type.localeCompare(b.type));
     passMin.totalMinExpansions = passMin.minRollouts.filter((rollout) => rollout.complete).length;
@@ -905,6 +1024,36 @@ export class MinimaxAI extends BaseAIEngine {
     const rootHash = hashGameState(simState);
 
     const opponentId = getOpponentId(simState, this.playerId);
+
+    // Precompute full-match curve needs once per search and attach as non-enumerable
+    // metadata preserved across branch clones so evaluateStateWithProfile avoids
+    // rescanning every deck/hand/discard/board zone on every node.
+    const curveNeedsByPlayer = {};
+    if (simState.players?.[this.playerId]) {
+      curveNeedsByPlayer[this.playerId] = computePlayerCurveNeeds(
+        simState,
+        simState.players[this.playerId],
+        this.playerId
+      );
+    }
+    if (opponentId && simState.players?.[opponentId]) {
+      curveNeedsByPlayer[opponentId] = computePlayerCurveNeeds(
+        simState,
+        simState.players[opponentId],
+        opponentId
+      );
+    }
+    Object.defineProperty(simState, '_curveNeedsByPlayer', {
+      value: curveNeedsByPlayer,
+      enumerable: false,
+      configurable: true
+    });
+    Object.defineProperty(simState, '_aiUnfair', {
+      value: Boolean(this.unfair),
+      enumerable: false,
+      configurable: true
+    });
+
     const baselineEval = evaluateStateWithProfile(simState, this.playerId, this.profile, this.debug);
     const currentScore = baselineEval.total;
 
@@ -1091,6 +1240,39 @@ export class MinimaxAI extends BaseAIEngine {
     ply1RngSamples += this.refineTopNonDeterministicChildren(simState, rootNode, opponentId);
     backpropagate(rootNode);
     const ply1Ms = nowMs() - startTime;
+
+    // Immediately execute any legal, already-proven multi-step lethal preserved by
+    // TreeReuse instead of re-entering Phase 2 and risking a time-cap drop.
+    let reusedLethalChild = null;
+    for (const child of rootNode.children) {
+      if (child.minimaxScore >= 90000 && dedupedOptions.includes(child.rootMove)) {
+        if (!reusedLethalChild || child.staticScore > reusedLethalChild.staticScore) {
+          reusedLethalChild = child;
+        }
+      }
+    }
+    if (reusedLethalChild) {
+      this.activeRngTracker = null;
+      if (this.debug) {
+        console.log(
+          `[MinimaxAI] MULTI-STEP LETHAL REUSED in ${ply1Ms.toFixed(1)}ms ` +
+          `(TreeReuse:${reuseStatus}). Executing.`
+        );
+      }
+      if (this.reuseTree) {
+        if (this.unfair || !reusedLethalChild.nonDeterministic) {
+          this.cachedSubtree = reusedLethalChild;
+        } else {
+          this.cachedSubtreeSkipReason = 'rng/reveal';
+        }
+      }
+      return {
+        move: reusedLethalChild.rootMove,
+        minimaxScore: 99999,
+        passBaselineScore: currentScore,
+        exhausted: true
+      };
+    }
 
     // Phase 2: Progressive Anytime Ping-Pong Minimax
     const { lethalMove, stats } = this.runBestFirstMinimax(

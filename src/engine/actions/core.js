@@ -1,4 +1,4 @@
-import { findEntityLocation, isUndoable, moveEntity } from '../utils.js';
+import { cloneEntityFast, fastCloneValue, findEntityLocation, isUndoable, moveEntity, getCatalogAbilityMap, LINES } from '../utils.js';
 
 export const ACTION_MANIFEST = {
     'DEAL_DAMAGE': { passiveType: 'BE_DAMAGED', canInvert: true, canBeCost: true, requiresAmount: true, validZones: ['FIELD'], validDurations: ['INSTANT'] },
@@ -28,7 +28,6 @@ export const ACTION_MANIFEST = {
     'CUSTOM_SCRIPT': { passiveType: null, canInvert: true, canBeCost: true, requiresScript: true, validZones: 'ALL', validDurations: ['INSTANT'] },
     'TRANSFORM': { passiveType: 'BE_TRANSFORMED', canInvert: false, canBeCost: true, requiresCardId: true, validZones: 'ALL', validDurations: ['INSTANT', 'ACTION', 'TEMPORARY', 'PERMANENT', 'WHILE_ATTACHED', 'BRIEF', 'INDEFINITE'] },
     'DISCARD': { passiveType: 'BE_DISCARDED', canInvert: true, canBeCost: true, requiresAmount: false, validZones: ['HAND'], endZone: ['DISCARD'], validDurations: ['INSTANT'], isLeavesPlay: true },
-    //    'DISCARD_CARD': { passiveType: 'BE_DISCARDED', canInvert: true, canBeCost: true, requiresAmount: false, validZones: ['HAND', 'DECK'], endZone: ['DISCARD'], validDurations: ['INSTANT'], isLeavesPlay: true },
     'MILL': { passiveType: 'BE_DISCARDED', canInvert: true, canBeCost: true, requiresAmount: false, validZones: ['DECK'], endZone: ['DISCARD'], validDurations: ['INSTANT'], isLeavesPlay: true },
     'SHUFFLE': { passiveType: 'BE_SHUFFLED', canInvert: true, canBeCost: true, validZones: 'ALL', validDurations: ['INSTANT'], isLeavesPlay: true },
     'RETURN': { passiveType: 'BE_RETURNED', canInvert: true, canBeCost: true, validZones: ['FIELD'], endZone: ['HAND'], validDurations: ['INSTANT'], isLeavesPlay: true },
@@ -50,6 +49,11 @@ export const EVENT_MANIFEST = {
 
 export const ACTION_REGISTRY = {};
 
+const FIELD_LINE_SET = new Set(LINES);
+const SILENT_LOG_TYPES = new Set(['CUSTOM_SCRIPT', 'CONDITIONAL', 'HIT', 'ACT']);
+const DEFAULT_PLAYERS = ['player1', 'player2'];
+const PILE_NAMES = ['hand', 'deck', 'discard', 'banish'];
+
 export class Action {
     constructor(payload) {
         this.type = payload.type || this.resolveActionType();
@@ -65,23 +69,28 @@ export class Action {
         // Dynamically resolve 'X' values from context, ability, or source entity
         let px = this.payload.paramX;
 
-        // 1. Highest Priority: X was chosen dynamically during an ability activation
         if (px === undefined && this.payload.eventContext && this.payload.eventContext.paramX !== undefined) {
             px = this.payload.eventContext.paramX;
         }
-        // 2. Second Priority: The specific ability firing this action has a persistent X level
         if (px === undefined && this.payload.source && this.payload.sourceAbilityId) {
-            const firingAb = this.payload.source.abilities?.find(a => a.abilityId === this.payload.sourceAbilityId || a.instanceId === this.payload.sourceAbilityId);
-            if (firingAb && firingAb.paramX !== undefined) px = firingAb.paramX;
+            const abs = this.payload.source.abilities;
+            if (abs) {
+                const sabId = this.payload.sourceAbilityId;
+                for (let i = 0; i < abs.length; i++) {
+                    const a = abs[i];
+                    if (a.abilityId === sabId || a.instanceId === sabId) {
+                        if (a.paramX !== undefined) px = a.paramX;
+                        break;
+                    }
+                }
+            }
         }
-
-        // 3. Lowest Priority: The entity itself is an X-cost entity
         if (px === undefined && this.payload.source && this.payload.source.paramX !== undefined) {
             px = this.payload.source.paramX;
         }
 
         if (px !== undefined) {
-            this.payload.paramX = px; // Preserve for downstream/nested actions
+            this.payload.paramX = px;
             if (this.payload.amountIsX) this.payload.amount = px;
             if (this.payload.targetCountIsX) this.payload.targetCount = px;
             if (this.payload.grantedAbilityParamXIsX) this.payload.grantedAbilityParamX = px;
@@ -89,17 +98,16 @@ export class Action {
     }
 
     resolveActionType() {
-        return Object.keys(ACTION_REGISTRY).find(k => ACTION_REGISTRY[k] === this.constructor);
+        const ctor = this.constructor;
+        if (ctor._cachedActionType) return ctor._cachedActionType;
+        const found = Object.keys(ACTION_REGISTRY).find(k => ACTION_REGISTRY[k] === ctor);
+        if (found) ctor._cachedActionType = found;
+        return found;
     }
 
-    /**
-     * Only actions that emit their own visible history row advance child log depth.
-     * Silent wrappers (HIT, ACT, CONDITIONAL, CUSTOM_SCRIPT, suppressed plumbing, and
-     * end-of-turn Cleanse checks) pass the current log depth through unchanged.
-     */
     shouldAdvanceLogDepth() {
         if (this._skipHistoryLog || this.payload?._suppressHistoryLog) return false;
-        if (['CUSTOM_SCRIPT', 'CONDITIONAL', 'HIT', 'ACT'].includes(this.type)) return false;
+        if (SILENT_LOG_TYPES.has(this.type)) return false;
         if (this.type === 'CLEANSE' && this.payload?.endingPlayerId) return false;
         return true;
     }
@@ -116,21 +124,39 @@ export class Action {
         const prevLogDepth = engine._logDepth || 0;
         const actionLogDepth = prevLogDepth;
         this._actionLogDepth = actionLogDepth;
-        const actionLogExecutionStart = engine.state.history_log?.length ?? 0;
+        const isSim = Boolean(engine.state?.simulation);
+        const actionLogExecutionStart = isSim ? 0 : (engine.state.history_log?.length ?? 0);
 
-        if (this.shouldAdvanceLogDepth()) {
+        if (isSim) {
+            if (this.payload.target?._cowPile) {
+                const tLoc = findEntityLocation(engine, this.payload.target);
+                const freshTarget = cloneEntityFast(this.payload.target, null);
+                freshTarget._cowPile = false;
+                if (tLoc && tLoc.array) tLoc.array[tLoc.index] = freshTarget;
+                if (this.payload.source === this.payload.target) this.payload.source = freshTarget;
+                this.payload.target = freshTarget;
+            }
+            if (this.payload.source?._cowPile) {
+                const sLoc = findEntityLocation(engine, this.payload.source);
+                const freshSource = cloneEntityFast(this.payload.source, null);
+                freshSource._cowPile = false;
+                if (sLoc && sLoc.array) sLoc.array[sLoc.index] = freshSource;
+                this.payload.source = freshSource;
+            }
+        }
+
+        if (!isSim && this.shouldAdvanceLogDepth()) {
             engine._logDepth = prevLogDepth + 1;
         }
 
         engine.currentActionActorId = this.payload.actingPlayerId || this.payload.source?.ownerId || engine.state.activePlayerId;
         this.incrementDepth(engine);
         this.recordPreRunOwners();
-        this.evaluateUndoSafety(engine);
-        this.logExecution(engine);
+        if (!engine.state._irreversibleActionOccurred) {
+            this.evaluateUndoSafety(engine);
+        }
 
         try {
-            // console.log(`[Action] ${this.type} executing...`, this.payload);
-
             if (this.emitWouldEvents(engine)) return false;
 
             this.emitModifyEvents(engine);
@@ -144,7 +170,9 @@ export class Action {
                 this.emitOnEvents(engine);
             }
 
-            this.ensureHistoryLog(engine, actionLogExecutionStart, actionLogDepth);
+            if (!isSim) {
+                this.ensureHistoryLog(engine, actionLogExecutionStart, actionLogDepth);
+            }
             return true;
         } finally {
             try {
@@ -176,10 +204,13 @@ export class Action {
     }
 
     evaluateUndoSafety(engine) {
-        const targetLocation = findEntityLocation(engine, this.payload.target);
-        const actingPlayerId = this.payload.actingPlayerId || this.payload.source?.ownerId || engine.state.activePlayerId;
-        if (targetLocation && ['hand', 'deck'].includes(targetLocation.zone) && targetLocation.playerId !== actingPlayerId) {
-            engine.state._irreversibleActionOccurred = true;
+        if (this.payload.target) {
+            const targetLocation = findEntityLocation(engine, this.payload.target);
+            const actingPlayerId = this.payload.actingPlayerId || this.payload.source?.ownerId || engine.state.activePlayerId;
+            if (targetLocation && (targetLocation.zone === 'hand' || targetLocation.zone === 'deck') && targetLocation.playerId !== actingPlayerId) {
+                engine.state._irreversibleActionOccurred = true;
+                return;
+            }
         }
 
         const abilityId = this.payload.sourceAbilityId || this.payload.eventContext?.abilityId;
@@ -191,22 +222,36 @@ export class Action {
     }
 
     checkAbilityUndoSafety(engine, abilityId) {
-        let catAb = engine.state.abilityCatalog?.find(ca => ca.abilityId === abilityId);
-        if (!catAb && this.payload.source?.abilities) {
-            catAb = this.payload.source.abilities.find(a => a.abilityId === abilityId);
+        let catAb = null;
+        if (engine.state.abilityCatalog) {
+            const catIndex = getCatalogAbilityMap(engine.state.abilityCatalog);
+            catAb = catIndex
+                ? catIndex.byId.get(abilityId)
+                : engine.state.abilityCatalog.find(ca => ca.abilityId === abilityId);
         }
-        const abilityUndoable = catAb && (typeof engine.isAbilityUndoable === 'function'
-            ? engine.isAbilityUndoable(catAb, this.payload.source, this.payload.actingPlayerId)
-            : isUndoable(engine.state, catAb));
-        if (catAb && !abilityUndoable) {
-            engine.state._irreversibleActionOccurred = true;
-        } else if (!catAb) {
+        if (!catAb && this.payload.source?.abilities) {
+            const abs = this.payload.source.abilities;
+            for (let i = 0; i < abs.length; i++) {
+                if (abs[i].abilityId === abilityId) {
+                    catAb = abs[i];
+                    break;
+                }
+            }
+        }
+        if (catAb) {
+            const abilityUndoable = typeof engine.isAbilityUndoable === 'function'
+                ? engine.isAbilityUndoable(catAb, this.payload.source, this.payload.actingPlayerId)
+                : isUndoable(engine.state, catAb);
+            if (!abilityUndoable) {
+                engine.state._irreversibleActionOccurred = true;
+            }
+        } else {
             this.checkNativeUndoSafety(engine);
         }
     }
 
     checkNativeUndoSafety(engine) {
-        if (['SHUFFLE', 'MILL', 'TOP_DECK'].includes(this.type) ||
+        if (this.type === 'SHUFFLE' || this.type === 'MILL' || this.type === 'TOP_DECK' ||
             (this.type === 'CUSTOM_SCRIPT' && this.payload.undoSafe !== true)) {
             engine.state._irreversibleActionOccurred = true;
         }
@@ -218,18 +263,8 @@ export class Action {
         }
     }
 
-    logExecution(engine) {
-        if (engine.state.isReconstructing) return;
-        const sId = this.payload.source?.instanceId || this.payload.source?.id || 'none';
-        const tId = this.payload.target?.instanceId || this.payload.target?.id || 'none';
-        const sName = this.payload.source ? `${this.payload.source.name || 'Unknown'} (${sId})` : `System (${sId})`;
-        const tName = this.payload.target ? `${this.payload.target.name || 'Unknown'} (${tId})` : `None (${tId})`;
-        let extra = '';
-        if (['DEAL_DAMAGE', 'HEAL', 'MODIFY_STAT', 'SET_STAT', 'MODIFY_RESOURCE'].includes(this.type)) {
-            extra = `(${this.payload.stat ? this.payload.stat + ': ' : ''}${this.payload.amount !== undefined ? this.payload.amount : 0}) `;
-        }
-        const indent = '  '.repeat(engine.state._actionDepth - 1);
-        //console.log(`${indent}⚡ [ACTION] ${this.type} ${extra}| Src: ${sName} -> Tgt: ${tName}`);
+    logExecution() {
+        // No-op (verbose action logging disabled)
     }
 
     _resolveAffectedAbilityName(engine, target) {
@@ -242,11 +277,16 @@ export class Action {
             this.payload.abilityId ||
             this.payload.eventContext?.grantedAbilityId;
 
+        const catIndex = abilityRef && engine.state.abilityCatalog
+            ? getCatalogAbilityMap(engine.state.abilityCatalog)
+            : null;
         const catalogMatch = abilityRef
-            ? engine.state.abilityCatalog?.find(a =>
-                a?.abilityId === abilityRef ||
-                a?.name?.toLowerCase() === String(abilityRef).toLowerCase()
-            )
+            ? (catIndex
+                ? (catIndex.byId.get(abilityRef) || catIndex.byLowerName.get(String(abilityRef).toLowerCase()))
+                : engine.state.abilityCatalog?.find(a =>
+                    a?.abilityId === abilityRef ||
+                    a?.name?.toLowerCase() === String(abilityRef).toLowerCase()
+                ))
             : null;
         const targetMatch = abilityRef
             ? target?.abilities?.find(a =>
@@ -290,22 +330,21 @@ export class Action {
     }
 
     ensureHistoryLog(engine, executionStartIndex, depth) {
+        if (engine.state?.simulation) return;
         const history = engine.state.history_log;
-        if (!history || ['CUSTOM_SCRIPT', 'CONDITIONAL', 'HIT', 'ACT'].includes(this.type)) return;
+        if (!history || SILENT_LOG_TYPES.has(this.type)) return;
 
         if (this._skipHistoryLog || this._historyLogEntryWritten) return;
-        const hasExecutionEntry = history.slice(executionStartIndex).some(entry =>
-            entry && typeof entry === 'object' && entry.depth === depth
-        );
-        if (hasExecutionEntry) return;
+        for (let i = executionStartIndex; i < history.length; i++) {
+            const entry = history[i];
+            if (entry && typeof entry === 'object' && entry.depth === depth) return;
+        }
 
         const eventContext = this.payload.eventContext;
         const nestedEventContext = eventContext?.eventContext;
         const source = this.payload.source || eventContext?.source || nestedEventContext?.source;
         const target = this.payload.target || eventContext?.target || nestedEventContext?.target;
 
-        // Always group entries under the active turn player so reactive/retaliation sub-actions
-        // never split the turn header; preserve entity ownership in subjectActor for border accents.
         const turnActorId = engine.state.activePlayerId || this.payload.actingPlayerId || engine.currentActionActorId;
         const actor = turnActorId === 'player1' ? 'PLAYER1' : (turnActorId === 'player2' ? 'PLAYER2' : 'SYSTEM');
         const actorName = engine.state.players?.[turnActorId]?.name ||
@@ -321,10 +360,13 @@ export class Action {
         const actionName = String(this.type || 'ACTION').replace(/_/g, ' ').toLowerCase();
         const sourceAbilityId = this.payload.sourceAbilityId ||
             eventContext?.abilityId || nestedEventContext?.abilityId;
+        const catIndex = sourceAbilityId && engine.state.abilityCatalog
+            ? getCatalogAbilityMap(engine.state.abilityCatalog)
+            : null;
         const sourceAbility = sourceAbilityId
             ? source?.abilities?.find(ability =>
                 ability?.abilityId === sourceAbilityId || ability?.instanceId === sourceAbilityId
-            ) || engine.state.abilityCatalog?.find(ability => ability?.abilityId === sourceAbilityId)
+            ) || (catIndex ? catIndex.byId.get(sourceAbilityId) : engine.state.abilityCatalog?.find(ability => ability?.abilityId === sourceAbilityId))
             : null;
         const cardSnapshot = (entity, ownerId) => entity ? {
             instanceId: entity.instanceId,
@@ -559,15 +601,12 @@ export class Action {
         this.recordHistoryLog(engine, finalizedEntry || entry, executionStartIndex);
     }
 
-    /**
-     * Optional child-class hook to customize or suppress the auto-generated history entry.
-     * Return a modified entry object, or null/false to skip logging.
-     */
     buildHistoryLogEntry(engine, entry) {
         return entry;
     }
 
     recordHistoryLog(engine, entry, insertionIndex) {
+        if (engine.state?.simulation) return;
         const history = engine.state.history_log;
         if (!history) return;
 
@@ -604,11 +643,9 @@ export class Action {
         if (!manifest || !manifest.isLeavesPlay || !this.payload.target) return;
 
         const target = this.payload.target;
-        if (this.isDeferringToUnfield(engine, target)) return;
-
-        // Ensure that if the entity leaving play is currently attached to something,
-        // we formally unattach it so the host's WHILE_ATTACHED effects are reverted.
         const loc = findEntityLocation(engine, target);
+        if (loc && FIELD_LINE_SET.has(loc.zone) && this.type !== 'UNFIELD') return;
+
         if (loc && loc.zone === 'attachment' && this.type !== 'UNATTACH') {
             const UnattachClass = ACTION_REGISTRY['UNATTACH'];
             if (UnattachClass) new UnattachClass({ target: target }).run(engine);
@@ -621,21 +658,23 @@ export class Action {
 
     isDeferringToUnfield(engine, target) {
         const loc = findEntityLocation(engine, target);
-        const isOnField = loc && ['front', 'mid', 'back', 'sheltered', 'sideline', 'taunt', 'bodyguard', 'avatar'].includes(loc.zone);
+        const isOnField = loc && FIELD_LINE_SET.has(loc.zone);
         return isOnField && this.type !== 'UNFIELD';
     }
 
     unattachChildren(engine, target) {
         if (!target.attachments || target.attachments.length === 0) return;
-        const atts = [...target.attachments];
+        const atts = target.attachments.slice();
         const UnattachClass = ACTION_REGISTRY['UNATTACH'];
         if (UnattachClass) {
-            for (const att of atts) new UnattachClass({ target: att }).run(engine);
+            for (let i = 0; i < atts.length; i++) {
+                new UnattachClass({ target: atts[i] }).run(engine);
+            }
         }
     }
 
     revertTemporaryEffects(engine, target) {
-        if (!target.activeEffects) return;
+        if (!target.activeEffects || target.activeEffects.length === 0) return;
         const effectsToRevert = [];
         for (let i = target.activeEffects.length - 1; i >= 0; i--) {
             const eff = target.activeEffects[i];
@@ -644,8 +683,8 @@ export class Action {
                 target.activeEffects.splice(i, 1);
             }
         }
-        for (const eff of effectsToRevert) {
-            if (eff.type !== 'SUMMON') revertEffect(engine, target, eff, true);
+        for (let i = 0; i < effectsToRevert.length; i++) {
+            if (effectsToRevert[i].type !== 'SUMMON') revertEffect(engine, target, effectsToRevert[i], true);
         }
     }
 
@@ -658,32 +697,52 @@ export class Action {
     }
 
     sweepActionEffects(engine) {
-        for (const pId of ['player1', 'player2']) {
-            const p = engine.state.players[pId];
-            if (p && p.lines) {
-                for (const line in p.lines) {
-                    if (p.lines[line]) p.lines[line].forEach(ent => this.cleanseEntityEffects(engine, ent));
+        // Fast path: skip full-board/pile sweeps when no ACTION-duration effect was registered
+        if (!engine._hasActionDurationEffect) return;
+        engine._hasActionDurationEffect = false;
+
+        for (let pi = 0; pi < DEFAULT_PLAYERS.length; pi++) {
+            const p = engine.state.players[DEFAULT_PLAYERS[pi]];
+            if (!p) continue;
+            if (p.lines) {
+                for (let li = 0; li < LINES.length; li++) {
+                    const arr = p.lines[LINES[li]];
+                    if (!arr || arr.length === 0) continue;
+                    for (let i = 0; i < arr.length; i++) {
+                        this.cleanseEntityEffects(engine, arr[i]);
+                    }
                 }
             }
-            if (p) {
-                ['hand', 'deck', 'discard', 'banish'].forEach(z => {
-                    if (p[z]) p[z].forEach(ent => this.cleanseEntityEffects(engine, ent));
-                });
+            for (let zi = 0; zi < PILE_NAMES.length; zi++) {
+                const arr = p[PILE_NAMES[zi]];
+                if (!arr || arr.length === 0) continue;
+                for (let i = 0; i < arr.length; i++) {
+                    this.cleanseEntityEffects(engine, arr[i]);
+                }
             }
         }
-        if (engine.state.equator) engine.state.equator.forEach(ent => this.cleanseEntityEffects(engine, ent));
+        const eq = engine.state.equator;
+        if (eq && eq.length > 0) {
+            for (let i = 0; i < eq.length; i++) {
+                this.cleanseEntityEffects(engine, eq[i]);
+            }
+        }
     }
 
     cleanseEntityEffects(engine, ent) {
         if (!ent) return;
         if (ent.attachments && ent.attachments.length > 0) {
-            [...ent.attachments].forEach(att => this.cleanseEntityEffects(engine, att));
+            const atts = ent.attachments.slice();
+            for (let i = 0; i < atts.length; i++) {
+                this.cleanseEntityEffects(engine, atts[i]);
+            }
         }
-        if (ent.activeEffects) {
-            for (let i = ent.activeEffects.length - 1; i >= 0; i--) {
-                if (ent.activeEffects[i].duration === 'ACTION') {
-                    const eff = ent.activeEffects[i];
-                    ent.activeEffects.splice(i, 1);
+        const effects = ent.activeEffects;
+        if (effects && effects.length > 0) {
+            for (let i = effects.length - 1; i >= 0; i--) {
+                if (effects[i].duration === 'ACTION') {
+                    const eff = effects[i];
+                    effects.splice(i, 1);
                     revertEffect(engine, ent, eff);
                 }
             }
@@ -697,10 +756,9 @@ export class Action {
     executeZoneMovement(engine, defaultDestination) {
         const loc = findEntityLocation(engine, this.payload.target);
         if (!loc) return;
-        // FIX: Check this.payload.destination first (injected by interceptors) before falling back!
         const dest = this.payload.destination || this.payload.eventContext?.destination || defaultDestination;
 
-        if (['front', 'mid', 'back', 'sheltered', 'sideline', 'taunt', 'bodyguard', 'avatar'].includes(loc.zone)) {
+        if (FIELD_LINE_SET.has(loc.zone)) {
             const UnfieldAction = ACTION_REGISTRY['UNFIELD'];
             if (UnfieldAction) {
                 new UnfieldAction({
@@ -719,6 +777,10 @@ export class Action {
 export function registerEffect(engine, target, payload, extraData = {}) {
     const { duration, type, source } = payload;
     if (!duration || duration === 'INSTANT' || duration === 'PERMANENT') return;
+
+    if (duration === 'ACTION' && engine) {
+        engine._hasActionDurationEffect = true;
+    }
 
     initializeActiveEffects(target);
     const expiresAt = calculateExpiration(engine, duration);
@@ -788,7 +850,7 @@ function revertAbilityLevel(engine, target, effect) {
     ) ?? -1;
     if (abilityIndex !== -1 && effect.originalAbility) {
         const abilities = target.abilities.slice();
-        abilities[abilityIndex] = JSON.parse(JSON.stringify(effect.originalAbility));
+        abilities[abilityIndex] = fastCloneValue(effect.originalAbility);
         target.abilities = abilities;
     }
 
@@ -800,7 +862,7 @@ function revertAbilityLevel(engine, target, effect) {
         );
         if (grantIndex !== -1) {
             const activeEffects = target.activeEffects.slice();
-            activeEffects[grantIndex] = JSON.parse(JSON.stringify(effect.originalGrantEffect));
+            activeEffects[grantIndex] = fastCloneValue(effect.originalGrantEffect);
             target.activeEffects = activeEffects;
         }
     }
@@ -830,14 +892,12 @@ function revertModifyResource(engine, target, effect) {
 
 function revertSetStat(engine, target, effect, isLeavingPlay) {
     if (effect.stat === 'health') {
-        // If a delta was recorded, restore it dynamically
         if (effect.delta !== undefined) {
-            target.health -= effect.delta; // Subtracting a negative delta restores health
+            target.health -= effect.delta;
             if (target.maxHealth !== undefined && target.maxHealth !== null) {
                 target.health = Math.min(target.health, target.maxHealth);
             }
         } else {
-            // Fallback for older engine logs
             target.health = Math.min(target.health, effect.originalValue);
         }
     } else if (effect.stat === 'line') {
@@ -850,7 +910,7 @@ function revertSetStat(engine, target, effect, isLeavingPlay) {
 }
 
 function revertLineChange(engine, target, effect, isLeavingPlay) {
-    let remainingEffect = findRemainingSetStatEffect(target, effect);
+    const remainingEffect = findRemainingSetStatEffect(target, effect);
     const defaultLine = target.defaultLine || 'mid';
     const dest = remainingEffect ? remainingEffect.amount : (effect.originalValue || defaultLine);
 
@@ -860,7 +920,9 @@ function revertLineChange(engine, target, effect, isLeavingPlay) {
             const loc = findEntityLocation(engine, target);
             if (loc && loc.playerId && loc.zone !== dest && loc.zone !== 'sideline' && loc.zone !== 'attachment') {
                 moveEntity(engine, target, loc.playerId, dest);
-                engine.state.history_log.push({ text: `🔄 '${target.name}' returned to ${dest} line.`, depth: Math.max(0, engine._logDepth || 0) });
+                if (!engine.state?.simulation) {
+                    engine.state.history_log.push({ text: `🔄 '${target.name}' returned to ${dest} line.`, depth: Math.max(0, engine._logDepth || 0) });
+                }
             }
         }
     }
@@ -878,7 +940,7 @@ function revertNumericSetStat(target, effect) {
 }
 
 function revertGenericSetStat(target, effect) {
-    let remainingEffect = findRemainingSetStatEffect(target, effect);
+    const remainingEffect = findRemainingSetStatEffect(target, effect);
     const oldVal = target[effect.stat];
     target[effect.stat] = remainingEffect ? remainingEffect.amount : effect.originalValue;
 
@@ -894,8 +956,11 @@ function revertGenericSetStat(target, effect) {
 
 function findRemainingSetStatEffect(target, effect) {
     if (!target.activeEffects) return null;
-    const others = target.activeEffects.filter(e => e.type === 'SET_STAT' && e.stat === effect.stat && e.id !== effect.id);
-    return others.length > 0 ? others[others.length - 1] : null;
+    for (let i = target.activeEffects.length - 1; i >= 0; i--) {
+        const e = target.activeEffects[i];
+        if (e.type === 'SET_STAT' && e.stat === effect.stat && e.id !== effect.id) return e;
+    }
+    return null;
 }
 
 function revertGrantAbility(target, effect) {
@@ -954,34 +1019,51 @@ function revertControlChange(engine, target, effect) {
     if (loc && effect.originalOwnerId && loc.playerId !== effect.originalOwnerId) {
         moveEntity(engine, target, effect.originalOwnerId, loc.zone);
         target.ownerId = effect.originalOwnerId;
-        engine.state.history_log.push({ text: `🔄 '${target.name}' returned to its original owner.`, depth: Math.max(0, engine._logDepth || 0) });
+        if (!engine.state?.simulation) {
+            engine.state.history_log.push({ text: `🔄 '${target.name}' returned to its original owner.`, depth: Math.max(0, engine._logDepth || 0) });
+        }
     }
 }
 
 function revertTransform(engine, target, effect) {
     const TransformActionClass = ACTION_REGISTRY['TRANSFORM'];
     if (TransformActionClass && effect.originalCardId) {
-        engine.state.history_log.push({ text: `🔄 '${target.name}' reverted to its original form.`, depth: Math.max(0, engine._logDepth || 0) });
+        if (!engine.state?.simulation) {
+            engine.state.history_log.push({ text: `🔄 '${target.name}' reverted to its original form.`, depth: Math.max(0, engine._logDepth || 0) });
+        }
         new TransformActionClass({ target: target, cardId: effect.originalCardId, duration: 'INSTANT' }).run(engine);
     }
 }
 
 export function sweepTurnEffects(engine, endingPlayerId) {
-    // Nest end-of-turn cleanses & line returns one level underneath "Ended turn"
     const prevLogDepth = engine._logDepth || 0;
     engine._logDepth = prevLogDepth + 1;
     try {
-        for (const pId of ['player1', 'player2']) {
-            const p = engine.state.players[pId];
-            for (const line in p.lines) {
-                if (p.lines[line]) {
-                    [...p.lines[line]].forEach(u => cleanseRecursive(engine, u, endingPlayerId));
+        for (let pi = 0; pi < DEFAULT_PLAYERS.length; pi++) {
+            const p = engine.state.players[DEFAULT_PLAYERS[pi]];
+            if (!p) continue;
+            if (p.lines) {
+                for (let li = 0; li < LINES.length; li++) {
+                    const arr = p.lines[LINES[li]];
+                    if (!arr || arr.length === 0) continue;
+                    const copy = arr.slice();
+                    for (let i = 0; i < copy.length; i++) {
+                        cleanseRecursive(engine, copy[i], endingPlayerId);
+                    }
                 }
             }
-            [...p.hand].forEach(u => cleanseRecursive(engine, u, endingPlayerId));
+            if (p.hand && p.hand.length > 0) {
+                const handCopy = p.hand.slice();
+                for (let i = 0; i < handCopy.length; i++) {
+                    cleanseRecursive(engine, handCopy[i], endingPlayerId);
+                }
+            }
         }
-        if (engine.state.equator) {
-            engine.state.equator.forEach(u => cleanseRecursive(engine, u, endingPlayerId));
+        if (engine.state.equator && engine.state.equator.length > 0) {
+            const eqCopy = engine.state.equator.slice();
+            for (let i = 0; i < eqCopy.length; i++) {
+                cleanseRecursive(engine, eqCopy[i], endingPlayerId);
+            }
         }
     } finally {
         engine._logDepth = prevLogDepth;
@@ -992,8 +1074,23 @@ function cleanseRecursive(engine, ent, endingPlayerId) {
     if (!ent) return;
 
     if (ent.attachments && ent.attachments.length > 0) {
-        [...ent.attachments].forEach(att => cleanseRecursive(engine, att, endingPlayerId));
+        const atts = ent.attachments.slice();
+        for (let i = 0; i < atts.length; i++) {
+            cleanseRecursive(engine, atts[i], endingPlayerId);
+        }
     }
+
+    const effects = ent.activeEffects;
+    if (!effects || effects.length === 0) return;
+
+    let hasExpiring = false;
+    for (let i = 0; i < effects.length; i++) {
+        if (effects[i]?.expiresAt === endingPlayerId) {
+            hasExpiring = true;
+            break;
+        }
+    }
+    if (!hasExpiring) return;
 
     const CleanseAction = ACTION_REGISTRY['CLEANSE'];
     if (CleanseAction) new CleanseAction({ target: ent, endingPlayerId }).run(engine);

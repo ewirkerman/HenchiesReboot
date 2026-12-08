@@ -16,10 +16,26 @@ import {
 } from './state_utils.js';
 
 export const AI_PROFILES = {
-  AGGRO: { hpWeight: 25, boardWeight: 3, handWeight: 1, equatorWeight: 2, resourceWeight: 3 },
-  CONTROL: { hpWeight: 5, boardWeight: 15, handWeight: 8, equatorWeight: 6, resourceWeight: 10 },
-  BALANCED: { hpWeight: 10, boardWeight: 6, handWeight: 4, equatorWeight: 4, resourceWeight: 6 }
+  AGGRO: { hpWeight: 25, oppHpWeight: 25, selfHpWeight: 8, boardWeight: 3, handWeight: 1, equatorWeight: 2, resourceWeight: 3 },
+  CONTROL: { hpWeight: 5, oppHpWeight: 5, selfHpWeight: 10, boardWeight: 15, handWeight: 8, equatorWeight: 6, resourceWeight: 10 },
+  BALANCED: { hpWeight: 10, oppHpWeight: 10, selfHpWeight: 10, boardWeight: 6, handWeight: 4, equatorWeight: 4, resourceWeight: 6 }
 };
+
+function getProfileHpWeights(profile) {
+  const oppHpWeight = profile?.oppHpWeight ?? profile?.hpWeight ?? 0;
+  const selfHpWeight = profile?.selfHpWeight ?? profile?.hpWeight ?? 0;
+  // Continuous higher valuation per HP once at or below 8 HP so all profiles
+  // (including CONTROL and BALANCED) prioritize survival in lethal / burn range.
+  const dangerSelfHpWeight = selfHpWeight * 2;
+  return { oppHpWeight, selfHpWeight, dangerSelfHpWeight };
+}
+
+function scoreSelfHealth(hp, baseWeight, dangerWeight) {
+  const safeHp = Math.max(0, hp);
+  const lowBand = Math.min(safeHp, 8);
+  const highBand = Math.max(0, safeHp - 8);
+  return (lowBand * dangerWeight) + (highBand * baseWeight);
+}
 
 const BAD_PASSIVE_FLAGS = new Set([
   'BLOCK_ACT',
@@ -45,6 +61,28 @@ const PLAY_ONLY_TRIGGERS = new Set([
   'WOULD_PLAY',
   'WOULD_BE_PLAYED',
   'WOULD_PLAY_OPTIONAL'
+]);
+
+const ENTRY_ONLY_PERSONAL_TRIGGERS = new Set([
+  'FIELD',
+  'BE_FIELDED',
+  'ON_FIELD',
+  'ON_BE_FIELDED',
+  'WOULD_FIELD',
+  'WOULD_BE_FIELDED',
+  'MODIFY_FIELD',
+  'MODIFY_BE_FIELDED',
+  'BE_SUMMONED',
+  'ON_BE_SUMMONED',
+  'WOULD_BE_SUMMONED',
+  'MODIFY_BE_SUMMONED'
+]);
+
+const ATTACK_SELF_BUFF_TRIGGERS = new Set([
+  'ATTACK',
+  'WOULD_ATTACK',
+  'MODIFY_ATTACK',
+  'ON_ATTACK'
 ]);
 
 const DEFAULT_PLAY_TRIGGERS = new Set([
@@ -105,7 +143,6 @@ const GOOD_ACTION_TYPES = new Set([
   'SUMMON',
   'DRAW_CARD',
   'HARVEST',
-  'CLEANSE',
   'ATTACH',
   'BLOCK_TARGETING'
 ]);
@@ -226,8 +263,13 @@ export function computeTotalMissingResources(currentMaxResByTribe, targetResourc
 // Temporary Effect Filtering (Zero Static Value Without Discounting Base Stats)
 // ============================================================================
 
+const TEMPORARY_DURATION_STRINGS = new Set(['BRIEF', 'TEMPORARY', 'ACTION']);
+
 export function isTemporaryEffect(ef) {
   if (!ef || typeof ef !== 'object') return false;
+  if (typeof ef.duration === 'string' && TEMPORARY_DURATION_STRINGS.has(ef.duration.toUpperCase())) {
+    return true;
+  }
   if (
     ef.temporary === true ||
     ef.isTemporary === true ||
@@ -257,6 +299,7 @@ export function isTemporaryAbility(unit, ability) {
     for (const ef of list) {
       if (!isTemporaryEffect(ef)) continue;
       if (
+        (ability.instanceId && ef.grantedAbilityInstanceId === ability.instanceId) ||
         (ability.abilityId &&
           (ef.grantedAbilityId === ability.abilityId ||
             ef.grantedAbility?.abilityId === ability.abilityId)) ||
@@ -269,8 +312,30 @@ export function isTemporaryAbility(unit, ability) {
   return false;
 }
 
+function isTemporarySummon(unit) {
+  const effects = unit?.activeEffects;
+  if (!Array.isArray(effects) || effects.length === 0) return false;
+  for (let i = 0; i < effects.length; i++) {
+    const ef = effects[i];
+    if (ef && ef.type === 'SUMMON' && isTemporaryEffect(ef)) return true;
+  }
+  return false;
+}
+
+function isBriefSummon(unit, activePlayerId = null) {
+  const effects = unit?.activeEffects;
+  if (!Array.isArray(effects) || effects.length === 0) return false;
+  for (let i = 0; i < effects.length; i++) {
+    const ef = effects[i];
+    if (!ef || ef.type !== 'SUMMON') continue;
+    if (typeof ef.duration === 'string' && ef.duration.toUpperCase() === 'BRIEF') return true;
+    if (activePlayerId && ef.expiresAt === activePlayerId && isTemporaryEffect(ef)) return true;
+  }
+  return false;
+}
+
 function getTemporaryStatDeltas(unit) {
-  const deltas = { strength: 0, power: 0, health: 0 };
+  const deltas = { strength: 0, power: 0, health: 0, armor: 0 };
   if (!unit || typeof unit !== 'object') return deltas;
 
   if (typeof unit.tempStrength === 'number' && Number.isFinite(unit.tempStrength)) {
@@ -282,6 +347,9 @@ function getTemporaryStatDeltas(unit) {
   if (typeof unit.tempHealth === 'number' && Number.isFinite(unit.tempHealth)) {
     deltas.health += unit.tempHealth;
   }
+  if (typeof unit.tempArmor === 'number' && Number.isFinite(unit.tempArmor)) {
+    deltas.armor += unit.tempArmor;
+  }
 
   const seen = new Set();
   const addStatDelta = (statKey, amount) => {
@@ -290,6 +358,7 @@ function getTemporaryStatDeltas(unit) {
     if (key === 'strength' || key === 'attack' || key === 'str') deltas.strength += amount;
     else if (key === 'power' || key === 'pwr') deltas.power += amount;
     else if (key === 'health' || key === 'hp' || key === 'maxhealth') deltas.health += amount;
+    else if (key === 'armor') deltas.armor += amount;
   };
 
   const lists = [unit.activeEffects, unit.statusEffects, unit.modifiers];
@@ -301,7 +370,15 @@ function getTemporaryStatDeltas(unit) {
       if (!isTemporaryEffect(ef) || ef.applied === false) continue;
 
       if (typeof ef.stat === 'string') {
-        addStatDelta(ef.stat, ef.amount ?? ef.value ?? ef.delta);
+        const statDelta =
+          ef.delta !== undefined
+            ? ef.delta
+            : (ef.type === 'SET_STAT' &&
+              typeof ef.originalValue === 'number' &&
+              typeof ef.amount === 'number'
+              ? ef.amount - ef.originalValue
+              : (ef.amount ?? ef.value));
+        addStatDelta(ef.stat, statDelta);
       }
       for (const modMap of [ef.statMods, ef.mods, ef.deltas]) {
         if (modMap && typeof modMap === 'object') {
@@ -313,6 +390,7 @@ function getTemporaryStatDeltas(unit) {
       addStatDelta('strength', ef.strengthDelta);
       addStatDelta('power', ef.powerDelta);
       addStatDelta('health', ef.healthDelta);
+      addStatDelta('armor', ef.armorDelta);
     }
   }
 
@@ -328,6 +406,27 @@ function getPermanentUnitStats(unit) {
   const rawStrength = Number(unit?.strength) || 0;
   const rawPower = Math.max(0, Number(unit?.power) || 0);
   const rawHealth = Number(unit?.health) || 0;
+  const rawArmor = Math.max(0, Number(unit?.armor) || 0);
+
+  // Fast path: skip temporary-effect Set/array allocations when unit has no temp modifiers
+  if (
+    !unit ||
+    (!unit.tempStrength &&
+      !unit.tempPower &&
+      !unit.tempHealth &&
+      !unit.tempArmor &&
+      !unit.activeEffects?.length &&
+      !unit.statusEffects?.length &&
+      !unit.modifiers?.length)
+  ) {
+    return {
+      strength: Math.max(0, rawStrength),
+      power: rawPower,
+      health: rawHealth > 0 ? Math.max(1, rawHealth) : 0,
+      armor: rawArmor
+    };
+  }
+
   const temp = getTemporaryStatDeltas(unit);
 
   let strength = rawStrength - temp.strength;
@@ -348,20 +447,24 @@ function getPermanentUnitStats(unit) {
   }
   health = rawHealth > 0 ? Math.max(1, health) : Math.max(0, health);
 
-  return { strength, power, health };
+  let armor = rawArmor - temp.armor;
+  if (temp.armor < 0 && typeof unit?.baseArmor === 'number') {
+    armor = Math.min(unit.baseArmor, armor);
+  }
+  armor = Math.max(0, armor);
+
+  return { strength, power, health, armor };
 }
 
 // ============================================================================
 // Action Ordering Priority (Card Plays & Manual Abilities Before Attacks)
-// ============================================================================
-
-function resolveActionAbility(state, action) {
+function resolveActionAbility(state, action, resolveEntity = null) {
   if (!action || typeof action !== 'object') return null;
   if (action.ability && typeof action.ability === 'object') return action.ability;
 
   const sourceId = action.sourceId || action.entityId || action.unitId || action.cardId || getActionEntityId(action);
   if (sourceId) {
-    const source = resolveTargetById(state, sourceId);
+    const source = resolveEntity ? resolveEntity(sourceId) : resolveTargetById(state, sourceId);
     if (Array.isArray(source?.abilities)) {
       const found = source.abilities.find(
         (ab) =>
@@ -389,13 +492,15 @@ function resolveActionAbility(state, action) {
  * ability, or (for `native_play` card plays) any auto-cast default-play abilities
  * on the played card.
  */
-function resolveActionAbilities(state, action) {
-  const direct = resolveActionAbility(state, action);
+function resolveActionAbilities(state, action, resolveEntity = null) {
+  const direct = resolveActionAbility(state, action, resolveEntity);
   if (direct) return [direct];
 
   if (!isCardPlayAction(action)) return [];
   const sourceId = action.sourceId || action.entityId || action.unitId || action.cardId || getActionEntityId(action);
-  const source = sourceId ? resolveTargetById(state, sourceId) : null;
+  const source = sourceId
+    ? (resolveEntity ? resolveEntity(sourceId) : resolveTargetById(state, sourceId))
+    : null;
   if (!Array.isArray(source?.abilities)) return [];
 
   return source.abilities.filter(
@@ -427,8 +532,65 @@ function lookupCatalogAbility(state, abilityId) {
   return state.abilityCatalog[abilityId] || null;
 }
 
-export function abilityIncreasesReadiness(state, action) {
-  const ability = resolveActionAbility(state, action);
+function isSpentEntryAbility(ability) {
+  if (!ability) return false;
+  if (PLAY_ONLY_TRIGGERS.has(ability.trigger)) return true;
+  return ability.triggerScope !== 'GLOBAL' && ENTRY_ONLY_PERSONAL_TRIGGERS.has(ability.trigger);
+}
+
+/**
+ * Extracts unconditional personal `SELF` `+strength` gained when attacking
+ * (e.g. `MODIFY_ATTACK` self-buffs) without hardcoding specific ability IDs.
+ */
+function getSelfAttackStrengthDelta(ability) {
+  if (!ability || typeof ability !== 'object') return 0;
+  if ((ability.triggerScope || 'PERSONAL') !== 'PERSONAL') return 0;
+  if (!ATTACK_SELF_BUFF_TRIGGERS.has(ability.trigger)) return 0;
+  if (ability.activation?.logicTree) return 0;
+  if (!Array.isArray(ability.effects) || ability.effects.length === 0) return 0;
+
+  let total = 0;
+  for (let gi = 0; gi < ability.effects.length; gi++) {
+    const group = ability.effects[gi];
+    if (!group || group.targetMethod !== 'SELF' || group.logicTree) continue;
+    const payloads = group.payloads;
+    if (!Array.isArray(payloads)) continue;
+    for (let pi = 0; pi < payloads.length; pi++) {
+      const p = payloads[pi];
+      if (p && p.type === 'MODIFY_STAT' && p.stat === 'strength' && !p.isCost) {
+        const amt = resolvePayloadAmount(p, ability);
+        if (amt > 0) total += amt;
+      }
+    }
+  }
+  return total;
+}
+
+function isPureSelfAttackStrengthAbility(ability) {
+  if (getSelfAttackStrengthDelta(ability) <= 0) return false;
+  return ability.effects.every(
+    (group) =>
+      group?.targetMethod === 'SELF' &&
+      !group.logicTree &&
+      Array.isArray(group.payloads) &&
+      group.payloads.every((p) => p?.type === 'MODIFY_STAT' && p?.stat === 'strength')
+  );
+}
+
+function getAttackTriggerStrengthBonus(unit, permanentOnly = false) {
+  const abilities = unit?.abilities;
+  if (!Array.isArray(abilities) || abilities.length === 0) return 0;
+  let bonus = 0;
+  for (let i = 0; i < abilities.length; i++) {
+    const ab = abilities[i];
+    if (!ab || (permanentOnly && isTemporaryAbility(unit, ab))) continue;
+    bonus += getSelfAttackStrengthDelta(ab);
+  }
+  return bonus;
+}
+
+export function abilityIncreasesReadiness(state, action, resolveEntity = null) {
+  const ability = resolveActionAbility(state, action, resolveEntity);
   const checkPayloads = (payloads) => {
     if (!Array.isArray(payloads)) return false;
     for (const payload of payloads) {
@@ -452,14 +614,16 @@ export function abilityIncreasesReadiness(state, action) {
   return false;
 }
 
-export function abilityDrawsCard(state, option, actorId = null, defenderId = null) {
+export function abilityDrawsCard(state, option, actorId = null, defenderId = null, resolveEntity = null) {
   const act = option?.action;
   if (!act || act.type === 'PASS') return false;
 
-  const abilities = resolveActionAbilities(state, act);
+  const abilities = resolveActionAbilities(state, act, resolveEntity);
   if (abilities.length === 0) return false;
 
-  const target = option?.targetId ? resolveTargetById(state, option.targetId) : null;
+  const target = option?.targetId
+    ? (resolveEntity ? resolveEntity(option.targetId) : resolveTargetById(state, option.targetId))
+    : null;
   const targetOwner = target ? (target.ownerId || getOwnerId(state, target)) : null;
 
   const hasFriendlyDrawPayload = (payloads, polarity) => {
@@ -513,7 +677,7 @@ function isCardPlayAction(action) {
   );
 }
 
-function isAttackAction(state, action) {
+function isAttackAction(state, action, resolveEntity = null) {
   if (!action) return false;
   const type = String(action.type || '').toUpperCase();
   const actionType = String(action.actionType || '').toUpperCase();
@@ -525,7 +689,7 @@ function isAttackAction(state, action) {
   ) {
     return true;
   }
-  const ability = resolveActionAbility(state, action);
+  const ability = resolveActionAbility(state, action, resolveEntity);
   return Boolean(ability && isAttackAbility(ability));
 }
 
@@ -583,13 +747,92 @@ function inferGroupTargetPolarity(group, ability, target, targetOwner, actorId, 
 }
 
 /**
+ * Evaluates what `CLEANSE` actually removes from `target` (`TEMPORARY` and `BRIEF`
+ * `activeEffects`, including temporary summons and `Blocker` line assignments).
+ */
+function classifyCleanseTarget(state, target) {
+  if (!target) {
+    return { kind: 'GOOD', mag: 1 };
+  }
+
+  const effects = target.activeEffects;
+  if (!Array.isArray(effects) || effects.length === 0) {
+    return { kind: 'NOOP', mag: 1 };
+  }
+
+  let matchingCount = 0;
+  let benefitRemoved = 0;
+  let debuffRemoved = 0;
+
+  for (let i = 0; i < effects.length; i++) {
+    const ef = effects[i];
+    if (!ef || (ef.duration !== 'TEMPORARY' && ef.duration !== 'BRIEF')) continue;
+    matchingCount++;
+
+    if (ef.type === 'SUMMON') {
+      return { kind: 'BAD_HARD', mag: 3 };
+    }
+
+    if (ef.type === 'REBEL' || ef.type === 'DONATE') {
+      if (ef.originalOwnerId && target.ownerId && ef.originalOwnerId !== target.ownerId) {
+        return { kind: 'BAD_HARD', mag: 3 };
+      }
+      continue;
+    }
+
+    if (ef.type === 'MODIFY_STAT' || ef.type === 'UPDATE_ABILITY_LEVEL') {
+      const delta = Number(ef.delta ?? ef.amount ?? 0);
+      if (delta > 0) benefitRemoved += delta;
+      else if (delta < 0) debuffRemoved += Math.abs(delta);
+    } else if (ef.type === 'SET_STAT') {
+      if (ef.stat === 'line') {
+        if (ef.amount === 'bodyguard' || ef.amount === 'taunt') {
+          const isAllyTarget = state?.activePlayerId
+            ? (target.ownerId || getOwnerId(state, target)) === state.activePlayerId
+            : false;
+          if (isAllyTarget) benefitRemoved += 2.5;
+          else debuffRemoved += 2.0;
+        }
+      } else if (typeof ef.amount === 'number' && typeof ef.originalValue === 'number') {
+        if (ef.amount > ef.originalValue) benefitRemoved += (ef.amount - ef.originalValue);
+        else if (ef.amount < ef.originalValue) debuffRemoved += (ef.originalValue - ef.amount);
+      }
+    } else if (ef.type === 'GRANT_ABILITY') {
+      const grantedAb = lookupCatalogAbility(state, ef.grantedAbilityId);
+      if (grantedAb && hasBadPassiveFlag(grantedAb)) debuffRemoved += 2;
+      else benefitRemoved += 2;
+    } else if (ef.type === 'REMOVE_ABILITY') {
+      debuffRemoved += 2;
+    } else if (ef.type === 'TRANSFORM') {
+      benefitRemoved += 1.5;
+    }
+  }
+
+  if (matchingCount === 0) {
+    return { kind: 'NOOP', mag: 1 };
+  }
+
+  const netHarmToTarget = benefitRemoved - debuffRemoved;
+  if (netHarmToTarget > 0) {
+    return { kind: 'BAD_SOFT', mag: Math.max(1, netHarmToTarget) };
+  }
+  if (netHarmToTarget < 0) {
+    return { kind: 'GOOD', mag: Math.max(1, -netHarmToTarget) };
+  }
+  return { kind: 'NOOP', mag: 1 };
+}
+
+/**
  * Classifies an individual `ACTION_MANIFEST` payload into DAMAGE, BAD_HARD, BAD_SOFT,
- * or GOOD along with a numeric magnitude.
+ * GOOD, or NOOP along with a numeric magnitude.
  */
 function classifyPayload(state, payload, ability, target) {
   if (!payload || typeof payload !== 'object' || !payload.type) return null;
 
   const type = payload.type;
+  if (type === 'CLEANSE') {
+    return classifyCleanseTarget(state, target);
+  }
   const amount = resolvePayloadAmount(payload, ability);
   const mag = amount !== 0 ? Math.abs(amount) : 1;
 
@@ -634,6 +877,16 @@ function classifyPayload(state, payload, ability, target) {
     return { kind: 'GOOD', mag: 1 };
   }
 
+  if (type === 'CUSTOM_SCRIPT' && typeof payload.script === 'string') {
+    if (payload.script.includes('UPDATE_ABILITY_LEVEL')) {
+      const xVal = Number(ability?.paramX);
+      if (Number.isFinite(xVal) && xVal < 0) {
+        return { kind: 'BAD_SOFT', mag: Math.abs(xVal) };
+      }
+      return { kind: 'GOOD', mag: (Number.isFinite(xVal) && xVal > 0) ? xVal : 1 };
+    }
+  }
+
   return null;
 }
 
@@ -643,12 +896,13 @@ function classifyPayload(state, payload, ability, target) {
  * - Damaging moves on enemies receive the highest tier so they are used ahead of non-damaging moves.
  * - Bad effects (DEAL_DAMAGE, HIT, KILL, TRASH, BANISH, DISCARD, negative MODIFY_STAT, etc.) on enemies score high.
  * - Good effects (HEAL, positive MODIFY_STAT, RECOVER, REVIVE, SUMMON, DRAW_CARD, etc.) on allies score high.
- * - Cost payloads (`payload.isCost`) and `payload.invertRoles` are respected accurately.
  */
-function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null) {
+function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null, resolveEntity = null) {
   const act = opt?.action;
-  const abilities = resolveActionAbilities(state, act);
-  const target = opt?.targetId ? resolveTargetById(state, opt.targetId) : null;
+  const abilities = resolveActionAbilities(state, act, resolveEntity);
+  const target = opt?.targetId
+    ? (resolveEntity ? resolveEntity(opt.targetId) : resolveTargetById(state, opt.targetId))
+    : null;
   const targetOwner = target ? (target.ownerId || getOwnerId(state, target)) : null;
   const targetIsEnemyAvatar = Boolean(
     target && target.type === 'avatar' && defenderId && targetOwner === defenderId
@@ -657,9 +911,10 @@ function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null
   let score = 0;
   let hasEnemyDamage = false;
   let hasFriendlyDraw = false;
+  let hasFriendlyResourceGain = false;
   let classifiedCount = 0;
 
-  const evalPayloads = (ability, payloads, groupPolarity, groupIsSelf) => {
+  const evalPayloads = (ability, payloads, groupPolarity, groupIsSelf, isFriendlySacrificeAbility) => {
     if (!Array.isArray(payloads)) return;
 
     for (const payload of payloads) {
@@ -667,10 +922,10 @@ function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null
 
       if (payload.type === 'CONDITIONAL') {
         if (payload.nestedGroup?.payloads) {
-          evalPayloads(ability, payload.nestedGroup.payloads, groupPolarity, groupIsSelf);
+          evalPayloads(ability, payload.nestedGroup.payloads, groupPolarity, groupIsSelf, isFriendlySacrificeAbility);
         }
         if (Array.isArray(payload.elsePayloads)) {
-          evalPayloads(ability, payload.elsePayloads, groupPolarity, groupIsSelf);
+          evalPayloads(ability, payload.elsePayloads, groupPolarity, groupIsSelf, isFriendlySacrificeAbility);
         }
         continue;
       }
@@ -685,7 +940,13 @@ function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null
 
         // Cost payloads (e.g. `isCost: true` self-trash or readiness cost) are minor costs, not mis-targeted sabotage
         if (payload.isCost && polarity === 'ALLY') {
-          score -= 20;
+          if (!isSelf && target && isTemporarySummon(target)) {
+            score += 90;
+          } else if (!isSelf && target && isSacrificeUnit(target)) {
+            score += 40;
+          } else {
+            score -= 20;
+          }
         } else if (cls.kind === 'DAMAGE') {
           if (polarity === 'ENEMY') {
             hasEnemyDamage = true;
@@ -703,7 +964,13 @@ function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null
           if (polarity === 'ENEMY') {
             score += 240 + (cls.mag * 20);
           } else if (polarity === 'ALLY') {
-            score -= isSelf ? 50 : 240;
+            if (!isSelf && isFriendlySacrificeAbility && target) {
+              if (isTemporarySummon(target)) score += 140;
+              else if (isSacrificeUnit(target)) score += 85;
+              else score -= 45;
+            } else {
+              score -= isSelf ? 50 : 240;
+            }
           } else {
             score += 50;
           }
@@ -715,6 +982,8 @@ function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null
           } else {
             score += 30;
           }
+        } else if (cls.kind === 'NOOP') {
+          score -= 180;
         } else if (cls.kind === 'GOOD') {
           // SUMMON respects `zoneOwner` if specified
           const effectivePolarity = (payload.type === 'SUMMON' && payload.zoneOwner)
@@ -726,6 +995,8 @@ function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null
             if (payload.type === 'DRAW_CARD') {
               hasFriendlyDraw = true;
               score += 60;
+            } else if (payload.type === 'MODIFY_RESOURCE' || payload.type === 'HARVEST') {
+              hasFriendlyResourceGain = true;
             }
           } else if (effectivePolarity === 'ENEMY') {
             score -= 160 + (cls.mag * 15);
@@ -742,13 +1013,22 @@ function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null
       // Recurse into SUMMON's nestedGroup (applies to the newly summoned unit)
       if (payload.type === 'SUMMON' && payload.nestedGroup?.payloads) {
         const summonPolarity = String(payload.zoneOwner || '').toUpperCase() === 'ENEMY' ? 'ENEMY' : 'ALLY';
-        evalPayloads(ability, payload.nestedGroup.payloads, summonPolarity, false);
+        evalPayloads(ability, payload.nestedGroup.payloads, summonPolarity, false, isFriendlySacrificeAbility);
       }
     }
   };
 
   for (const ability of abilities) {
     if (!Array.isArray(ability?.effects) || ability.effects.length === 0) continue;
+    const actAlign = ability?.activation?.quickTargeting?.alignment;
+    const isFriendlySacrificeAbility = Boolean(
+      ability?.activation?.method === 'PLAYER_CHOICE' &&
+      Array.isArray(actAlign) &&
+      actAlign.length > 0 &&
+      actAlign.includes('FRIENDLY') &&
+      !actAlign.includes('ENEMY') &&
+      !actAlign.includes('ANY')
+    );
     for (const group of ability.effects) {
       if (!Array.isArray(group?.payloads) || group.payloads.length === 0) continue;
       const { polarity, isSelf } = inferGroupTargetPolarity(
@@ -759,7 +1039,7 @@ function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null
         actorId,
         defenderId
       );
-      evalPayloads(ability, group.payloads, polarity, isSelf);
+      evalPayloads(ability, group.payloads, polarity, isSelf, isFriendlySacrificeAbility);
     }
   }
 
@@ -774,7 +1054,7 @@ function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null
     score += 300;
   }
 
-  return { score, hasEnemyDamage, hasFriendlyDraw };
+  return { score, hasEnemyDamage, hasFriendlyDraw, hasFriendlyResourceGain };
 }
 
 /**
@@ -782,13 +1062,12 @@ function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType = null
  * - Prioritizes friendly `DRAW_CARD` actions first so new options are revealed before committing plays.
  * - Prioritizes card plays and manual abilities ahead of attacks so synergies/buffs sequence first.
  * - For manual abilities that do NOT increase readiness, prefers targets with `readiness >= 1`.
- * - For manual abilities that DO increase readiness, prefers exhausted/stunned targets (`readiness < 1`).
  */
-export function scoreActionPriority(state, option, actorId = null, opponentId = null) {
+export function scoreActionPriority(state, option, actorId = null, opponentId = null, resolveEntity = null) {
   const act = option?.action;
   if (!act || act.type === 'PASS') return -100;
 
-  if (abilityDrawsCard(state, option, actorId, opponentId)) {
+  if (abilityDrawsCard(state, option, actorId, opponentId, resolveEntity)) {
     return 45;
   }
 
@@ -796,16 +1075,18 @@ export function scoreActionPriority(state, option, actorId = null, opponentId = 
     return 30;
   }
 
-  if (isAttackAction(state, act)) {
+  if (isAttackAction(state, act, resolveEntity)) {
     return 10;
   }
 
   // Non-play, non-attack manual ability
   let score = 25;
-  const target = option?.targetId ? resolveTargetById(state, option.targetId) : null;
+  const target = option?.targetId
+    ? (resolveEntity ? resolveEntity(option.targetId) : resolveTargetById(state, option.targetId))
+    : null;
   if (target && target.type !== 'avatar') {
     const targetReadiness = getUnitReadiness(target);
-    const increasesReadiness = abilityIncreasesReadiness(state, act);
+    const increasesReadiness = abilityIncreasesReadiness(state, act, resolveEntity);
     const targetOwner = target.ownerId || getOwnerId(state, target);
     const isFriendlyTarget = !actorId || targetOwner === actorId;
 
@@ -945,7 +1226,7 @@ export function countNonPlayAbilities(unit) {
       !isTemporaryAbility(unit, ab) &&
       ab.abilityId !== 'native_attack' &&
       ab.abilityId !== 'native_play' &&
-      !PLAY_ONLY_TRIGGERS.has(ab.trigger) &&
+      !isSpentEntryAbility(ab) &&
       !hasBadPassiveFlag(ab) &&
       !isPureFlagWrapper(ab)
     ) {
@@ -966,6 +1247,77 @@ function hasSelfDestructEffect(ability) {
       Array.isArray(group.payloads) &&
       group.payloads.some((p) => SELF_DESTRUCT_PAYLOADS.has(p?.type))
   );
+}
+
+/**
+ * Identifies disposable Sacrifice / self-destruct fodder (e.g., Pet Rock, Spark)
+ * that generally does not require card draw to replace.
+ */
+function isSacrificeUnit(unit) {
+  if (!Array.isArray(unit?.abilities)) return false;
+  for (let i = 0; i < unit.abilities.length; i++) {
+    const ab = unit.abilities[i];
+    if (ab && typeof ab === 'object' && !isTemporaryAbility(unit, ab) && hasSelfDestructEffect(ab)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Recovers an ability's permanent `paramX` level by stripping any temporary
+ * `UPDATE_ABILITY_LEVEL` active effects so 1-turn upgrades aren't farmed right before passing.
+ */
+function getPermanentAbilityParamX(unit, ability) {
+  const rawX = Number(ability?.paramX);
+  if (!Number.isFinite(rawX) || rawX <= 0) return 0;
+
+  let tempDelta = 0;
+  const effects = unit?.activeEffects;
+  if (Array.isArray(effects) && effects.length > 0) {
+    for (let i = 0; i < effects.length; i++) {
+      const ef = effects[i];
+      if (!ef || ef.type !== 'UPDATE_ABILITY_LEVEL' || !isTemporaryEffect(ef)) continue;
+      const matchesAbility =
+        (ef.abilityInstanceId && ability.instanceId && ef.abilityInstanceId === ability.instanceId) ||
+        (ef.abilityId && ability.abilityId && ef.abilityId === ability.abilityId);
+      if (!matchesAbility) continue;
+      const delta = Number(ef.delta ?? ef.amount ?? 0);
+      if (Number.isFinite(delta)) tempDelta += delta;
+    }
+  }
+
+  return Math.max(0, rawX - tempDelta);
+}
+
+/**
+ * Scores non-play abilities while discounting self-destruct (`Sacrifice`) abilities,
+ * skipping spent personal field-entry triggers and pure self-attack strength modifiers
+ * (which are accounted for directly in unit offense), and rewarding permanent `paramX` scaling.
+ */
+function scoreNonPlayAbilities(unit) {
+  if (!Array.isArray(unit?.abilities)) return 0;
+  let score = 0;
+  for (let i = 0; i < unit.abilities.length; i++) {
+    const ab = unit.abilities[i];
+    if (
+      !ab ||
+      isTemporaryAbility(unit, ab) ||
+      ab.abilityId === 'native_attack' ||
+      ab.abilityId === 'native_play' ||
+      isSpentEntryAbility(ab) ||
+      isPureSelfAttackStrengthAbility(ab) ||
+      hasBadPassiveFlag(ab) ||
+      isPureFlagWrapper(ab)
+    ) {
+      continue;
+    }
+    const baseVal = hasSelfDestructEffect(ab) ? 0.35 : 2.0;
+    const permX = getPermanentAbilityParamX(unit, ab);
+    const permXBonus = permX > 0 ? Math.min(2.5, Math.sqrt(permX) * 0.8) : 0;
+    score += baseVal + permXBonus;
+  }
+  return score;
 }
 
 /**
@@ -994,60 +1346,99 @@ function hasInnateBacklineEngine(unit) {
   });
 }
 
-function hasAttackOrTapAbility(unit, effectiveStrength) {
-  if (effectiveStrength > 0) return true;
-  if (!unit.abilities) return false;
-  return unit.abilities.some(
-    (ab) =>
-      !isTemporaryAbility(unit, ab) &&
-      (ab.abilityId === 'native_attack' ||
-        (!hasBadPassiveFlag(ab) &&
-          ((ab.activation && ab.activation.method !== 'NONE' && ab.activation.method !== 'PASSIVE') ||
-            ab.trigger === 'ACTIVATE' ||
-            ab.trigger === 'MANUAL')))
+function canUnitAttack(unit) {
+  if (!unit) return false;
+  if (unit.strength !== null && unit.strength !== undefined) return true;
+  return Boolean(
+    Array.isArray(unit.abilities) &&
+    unit.abilities.some((ab) => ab && typeof ab === 'object' && isAttackAbility(ab))
   );
 }
 
-function canUnitAttack(unit) {
-  if (unit.strength !== undefined && unit.strength !== null) return true;
-  if (!unit.abilities) return false;
-  return unit.abilities.some(
-    (ab) => !isTemporaryAbility(unit, ab) && (ab.abilityId === 'native_attack' || isAttackAbility(ab))
-  );
+function hasAttackOrTapAbility(unit, activeStrength = 0) {
+  if (!unit) return false;
+  if (activeStrength > 0) return true;
+  if (!Array.isArray(unit.abilities)) return false;
+
+  return unit.abilities.some((ab) => {
+    if (!ab || typeof ab !== 'object' || isTemporaryAbility(unit, ab)) return false;
+    if (ab.abilityId === 'native_play') return false;
+    if (ab.abilityId === 'native_attack') return activeStrength > 0;
+    if (hasBadPassiveFlag(ab) || isPureFlagWrapper(ab) || hasSelfDestructEffect(ab)) return false;
+
+    const trigger = String(ab.trigger || '').toUpperCase();
+    if (trigger !== 'MANUAL' && trigger !== 'ACTIVATE') return false;
+    const cost = ab.cost;
+    if (cost?.freeAction || cost?.requiresNoReadiness) return false;
+    return !cost?.readinessCost || cost.readinessCost !== 'NONE';
+  });
 }
 
 function getEntityPower(state, player, entity) {
-  const permPower = getPermanentUnitStats(entity).power;
-  const playerPower = entity?.type === 'avatar' ? (Number(player?.power) || 0) : 0;
-  const statePower = entity?.type === 'avatar' && state?.powerByPlayer?.[entity.ownerId]
-    ? (Number(state.powerByPlayer[entity.ownerId]) || 0)
-    : 0;
-  return Math.max(0, permPower + playerPower + statePower);
+  if (entity) {
+    return getPermanentUnitStats(entity).power;
+  }
+  if (typeof player?.power === 'number' && Number.isFinite(player.power)) {
+    return Math.max(0, player.power);
+  }
+  return 0;
 }
 
-function scoreBoardSide(state, player, isOpponent, boardWeight, avatarHp, details, collectDetails) {
+function scoreBoardSide(state, player, ownerId, isOpponent, boardWeight, avatarHp, details, collectDetails) {
   let total = 0;
   const mult = (boardWeight || 0) * (isOpponent ? -1 : 1);
 
   forEachBoardUnit(player, (unit, lineName) => {
+    if (isTemporarySummon(unit)) return;
+
     const permStats = getPermanentUnitStats(unit);
-    const effectiveStrength = hasEngineFlag(state, unit, 'BLOCK_ATTACK') ? 0 : permStats.strength;
-    const numAbils = countNonPlayAbilities(unit);
+    const hasBlockAttack = hasEngineFlag(state, unit, 'BLOCK_ATTACK');
+    const hasBlockTargetAvatar =
+      hasEngineFlag(state, unit, 'BLOCK_TARGET_AVATAR') ||
+      hasEngineFlag(state, unit, 'BLOCK_AVATAR_TARGET');
+    const unitCanAttack = !hasBlockAttack && canUnitAttack(unit);
+    const attackTriggerStr = unitCanAttack ? getAttackTriggerStrengthBonus(unit, true) : 0;
+    const activeStrength = unitCanAttack ? (permStats.strength + attackTriggerStr) : 0;
+    const canRetaliate =
+      !unitCanAttack &&
+      unit.strength !== null &&
+      unit.strength !== undefined &&
+      !hasEngineFlag(state, unit, 'BLOCK_RETALIATE');
+    const retaliationStrength = canRetaliate ? permStats.strength * 0.4 : 0;
+
+    const isSacrificeFodder = isSacrificeUnit(unit);
     const readiness = getUnitReadiness(unit);
     const rawPower = permStats.power;
-    const rawOffense = effectiveStrength + rawPower;
-    const abilityBonus = (numAbils * 2) + scoreUnitPassiveFlags(unit, effectiveStrength);
+    const rawOffense = activeStrength + rawPower;
+    const concentrationBonus = (!hasBlockTargetAvatar && activeStrength > 1)
+      ? Math.min(8, ((activeStrength - 1) * 0.6) + (Math.max(0, activeStrength - 2) * 0.2))
+      : 0;
+    const offenseVal = rawOffense + concentrationBonus + retaliationStrength;
+
+    const nonPlayAbilScore = scoreNonPlayAbilities(unit);
+    const abilityBonus = nonPlayAbilScore + scoreUnitPassiveFlags(unit, activeStrength);
+    const isPurePassiveFodder = isSacrificeFodder && activeStrength === 0 && nonPlayAbilScore <= 0.5;
+
+    let attachmentBonus = 0;
+    if (Array.isArray(unit.attachments) && unit.attachments.length > 0) {
+      for (let ai = 0; ai < unit.attachments.length; ai++) {
+        const att = unit.attachments[ai];
+        if (!att || att.type === 'debuff') continue;
+        const attOwner = att.ownerId || ownerId;
+        if (attOwner === ownerId) attachmentBonus += 0.5;
+      }
+    }
 
     let kpMod = 0;
-    if (hasAttackOrTapAbility(unit, effectiveStrength)) {
+    if (hasAttackOrTapAbility(unit, activeStrength)) {
       if (readiness > 0) {
         kpMod = 0.5;
       } else if (readiness === 0) {
         kpMod = -1.0;
       } else {
         const stunTurns = Math.min(3, -readiness);
-        const stunOffensePenalty = !isOpponent && effectiveStrength > 0
-          ? effectiveStrength * ((boardWeight || 0) * 0.25)
+        const stunOffensePenalty = !isOpponent && activeStrength > 0
+          ? activeStrength * ((boardWeight || 0) * 0.25)
           : 0;
         kpMod = -1.0 - (stunTurns * (1.0 + stunOffensePenalty));
       }
@@ -1056,7 +1447,7 @@ function scoreBoardSide(state, player, isOpponent, boardWeight, avatarHp, detail
     let positionPenalty = 0;
     if (!isOpponent && (lineName === 'bodyguard' || lineName === 'taunt')) {
       const isFragileEngine =
-        effectiveStrength <= 2 &&
+        activeStrength <= 2 &&
         permStats.health <= 3 &&
         hasInnateBacklineEngine(unit);
       if (isFragileEngine) {
@@ -1066,11 +1457,13 @@ function scoreBoardSide(state, player, isOpponent, boardWeight, avatarHp, detail
     }
 
     const healthVal = permStats.health;
-    const healthMultiplier = 1.25;
-    const aliveBonus = 2.5;
+    const healthMultiplier = isPurePassiveFodder ? 0.65 : 1.25;
+    const armorBonus = permStats.armor * (isPurePassiveFodder ? 0.5 : 0.9);
+    const aliveBonus = isPurePassiveFodder ? 0.25 : (isSacrificeFodder ? 0.5 : 2.5);
+    const minBodyStats = isSacrificeFodder ? 0.5 : 1.25;
     const baseBodyStats = Math.max(
-      1.25,
-      rawOffense + abilityBonus + (healthVal * healthMultiplier) + aliveBonus
+      minBodyStats,
+      offenseVal + abilityBonus + (healthVal * healthMultiplier) + armorBonus + attachmentBonus + aliveBonus
     );
     const stats = isOpponent
       ? baseBodyStats
@@ -1078,17 +1471,20 @@ function scoreBoardSide(state, player, isOpponent, boardWeight, avatarHp, detail
 
     let finalScore = (stats * mult) + kpMod;
     if (!isOpponent && mult > 0) {
-      finalScore = Math.max(boardWeight || 1.0, finalScore);
+      const minAllyFloor = isSacrificeFodder ? (boardWeight || 1.0) * 0.4 : (boardWeight || 1.0);
+      finalScore = Math.max(minAllyFloor, finalScore);
     }
 
     if (collectDetails) {
       const uKey = unit.instanceId || unit.id;
       details.unitScores[uKey] = finalScore;
-      details.unitLabels[uKey] = `${isOpponent ? 'Enemy' : 'Ally'} ${unit.name} (S:${effectiveStrength}|P:${rawPower}|H:${healthVal}|R:${readiness})`;
+      details.unitLabels[uKey] = `${isOpponent ? 'Enemy' : 'Ally'} ${unit.name} (S:${activeStrength}|P:${rawPower}|H:${healthVal}|A:${permStats.armor}|R:${readiness})`;
       details.unitBreakdown[uKey] = {
-        Offense: rawOffense * mult,
+        Offense: offenseVal * mult,
         Abilities: abilityBonus * mult,
         Health: (healthVal * healthMultiplier) * mult,
+        Armor: armorBonus * mult,
+        Attachments: attachmentBonus * mult,
         Readiness: kpMod,
         Position: positionPenalty * mult,
         AliveBonus: aliveBonus * mult
@@ -1104,10 +1500,12 @@ function scoreBoardSide(state, player, isOpponent, boardWeight, avatarHp, detail
 function getActiveThreat(state, player) {
   let threat = 0;
   forEachBoardUnit(player, (unit) => {
+    if (isTemporarySummon(unit)) return;
     if (!hasEngineFlag(state, unit, 'BLOCK_ATTACK') && canUnitAttack(unit)) {
       if (getUnitReadiness(unit) >= 0) {
         const permStats = getPermanentUnitStats(unit);
-        const atk = permStats.strength + permStats.power;
+        const atkBonus = getAttackTriggerStrengthBonus(unit, true);
+        const atk = permStats.strength + atkBonus + permStats.power;
         const avatarScale = hasEngineFlag(state, unit, 'BLOCK_TARGET_AVATAR') ? 0.4 : 1.0;
         threat += atk * avatarScale;
       }
@@ -1116,13 +1514,15 @@ function getActiveThreat(state, player) {
   return threat;
 }
 
-function getBodyguardHP(player) {
+function getBodyguardHP(player, endingPlayerId = null) {
   const bodyguards = player?.lines?.bodyguard;
   if (!Array.isArray(bodyguards)) return 0;
 
   let hp = 0;
   for (const unit of bodyguards) {
-    if (unit.type !== 'avatar') hp += getPermanentUnitStats(unit).health;
+    if (unit.type !== 'avatar' && !isBriefSummon(unit, endingPlayerId)) {
+      hp += getPermanentUnitStats(unit).health;
+    }
   }
   return hp;
 }
@@ -1147,6 +1547,7 @@ export function computeUnblockedNextTurnDamage(state, attackerPlayerId, defender
   let blockableDamage = 0;
 
   forEachBoardUnit(attacker, (unit) => {
+    if (isBriefSummon(unit, state.activePlayerId)) return;
     if (
       hasEngineFlag(state, unit, 'BLOCK_ATTACK') ||
       hasEngineFlag(state, unit, 'BLOCK_TARGET_AVATAR') ||
@@ -1159,7 +1560,8 @@ export function computeUnblockedNextTurnDamage(state, attackerPlayerId, defender
     if (nextTurnReadiness < 1) return;
 
     const permStats = getPermanentUnitStats(unit);
-    const atk = permStats.strength + permStats.power;
+    const atkBonus = getAttackTriggerStrengthBonus(unit, true);
+    const atk = permStats.strength + atkBonus + permStats.power;
     if (atk <= 0) return;
 
     if (hasEngineFlag(state, unit, 'IGNORE_BATTLELINES')) {
@@ -1169,59 +1571,52 @@ export function computeUnblockedNextTurnDamage(state, attackerPlayerId, defender
     }
   });
 
-  const defBodyguardHp = defAvatarTaunting ? 0 : getBodyguardHP(defender);
+  const defBodyguardHp = defAvatarTaunting ? 0 : getBodyguardHP(defender, state.activePlayerId);
   const unblockedDamage = directDamage + Math.max(0, blockableDamage - defBodyguardHp);
   return { unblockedDamage, defenderHealth };
 }
 
 function scoreBodyguardDefense(bgHp, avatarHp, incomingThreat, hpWeight) {
-  if (bgHp <= 0) return 0;
+  if (bgHp <= 0 || incomingThreat <= 0) return 0;
   const weight = hpWeight || 0;
+  if (weight <= 0) return 0;
 
-  // Against 0 incoming board threat, only grant a small capped cushion so the AI
-  // does not stall by endlessly moving attackers into bodyguard.
-  if (incomingThreat <= 0) {
-    const speculativeMult = (avatarHp > 0 && avatarHp <= 6) ? 0.15 : 0.05;
-    return Math.min(bgHp, 2) * (weight * speculativeMult);
-  }
+  // When healthy and facing light chip damage, return 0 and let FULL_FACE MIN
+  // decide whether spending readiness/bodyguard is actually worthwhile.
+  if (avatarHp > 12 && incomingThreat < 4) return 0;
 
-  let blockMultiplier = 0.15 + Math.min(0.25, incomingThreat * 0.03);
+  let blockMultiplier = 0.15 + Math.min(0.15, Math.max(0, incomingThreat - 3) * 0.03);
   if (avatarHp > 0 && avatarHp <= 12) {
-    blockMultiplier = Math.max(blockMultiplier, incomingThreat >= 2 ? 0.55 : 0.35);
+    blockMultiplier = Math.max(blockMultiplier, incomingThreat >= 3 ? 0.5 : 0.35);
   }
   if (avatarHp > 0 && avatarHp <= 6) {
     blockMultiplier = Math.max(
       blockMultiplier,
-      incomingThreat >= avatarHp ? 1.8 : 1.1
+      incomingThreat >= avatarHp ? 1.8 : 1.0
     );
   }
 
-  // Reward bodyguard HP up to incomingThreat + 1 at full value, with minimal
-  // diminishing credit for excess HP beyond what is needed to absorb the threat.
-  const usefulHp = Math.min(bgHp, incomingThreat + 1);
-  const excessHp = Math.min(2, Math.max(0, bgHp - usefulHp));
-  return (usefulHp * (weight * blockMultiplier)) + (excessHp * (weight * 0.05));
+  // Only reward bodyguard HP up to actual incoming threat (no excess over-blocking credit).
+  const usefulHp = Math.min(bgHp, incomingThreat);
+  return usefulHp * (weight * blockMultiplier);
 }
 
-function scoreEquatorControl(state, playerId, opponentId, equatorWeight) {
-  if (!state.equator) return 0;
-  let equatorDiff = 0;
-  for (const item of state.equator) {
-    const owner = item.ownerId || getOwnerId(state, item);
-    if (owner === playerId) equatorDiff += 1;
-    else if (owner === opponentId) equatorDiff -= 1;
-  }
-  return equatorDiff * (equatorWeight || 0);
+/**
+ * In FAIR mode, assumes up to 2.5 points of unseen threat when the opponent holds
+ * cards or can draw next turn so low-HP Avatars respect hidden burn/haste lethal.
+ * UNFAIR mode returns 0 because MIN simulates the opponent's actual hand and topdeck.
+ */
+function getFairHiddenThreat(state, opponent) {
+  if (state?._aiUnfair || !opponent) return 0;
+  const unseenCards = (opponent.hand?.length || 0) + ((opponent.deck?.length || 0) > 0 ? 1 : 0);
+  return unseenCards > 0 ? Math.min(2.5, unseenCards) : 0;
 }
 
 function scoreResources(neededByTribe, maxResByTribe) {
   let resScore = 0;
-  const allTribes = new Set([
-    ...Object.keys(maxResByTribe),
-    ...Object.keys(neededByTribe)
-  ]);
 
-  for (const tribe of allTribes) {
+  for (const tribe in maxResByTribe) {
+    if (!Object.prototype.hasOwnProperty.call(maxResByTribe, tribe)) continue;
     const avail = maxResByTribe[tribe] || 0;
     const needed = neededByTribe[tribe] || 0;
 
@@ -1231,6 +1626,13 @@ function scoreResources(neededByTribe, maxResByTribe) {
       resScore += (needed * 1.5) + ((avail - needed) * 0.3);
     }
   }
+
+  for (const tribe in neededByTribe) {
+    if (!Object.prototype.hasOwnProperty.call(neededByTribe, tribe)) continue;
+    if (Object.prototype.hasOwnProperty.call(maxResByTribe, tribe)) continue;
+    // avail is 0 and needed >= 0, so avail <= needed -> +0
+  }
+
   return resScore;
 }
 
@@ -1264,7 +1666,6 @@ export function evaluateStateWithProfile(state, playerId, profile, collectDetail
       handAdvantage: 0,
       boardAdvantage: 0,
       threatAndDefense: 0,
-      equatorControl: 0,
       resourceAdvantage: 0,
       unitScores: {},
       unitLabels: {},
@@ -1275,13 +1676,14 @@ export function evaluateStateWithProfile(state, playerId, profile, collectDetail
       handAdvantage: 0,
       boardAdvantage: 0,
       threatAndDefense: 0,
-      equatorControl: 0,
       resourceAdvantage: 0
     };
 
-  const hpWeight = profile.hpWeight || 0;
+  const { oppHpWeight, selfHpWeight, dangerSelfHpWeight } = getProfileHpWeights(profile);
   const boardWeight = profile.boardWeight || 0;
-  details.hpDiff = (pHealth - oHealth) * hpWeight;
+  details.hpDiff =
+    scoreSelfHealth(pHealth, selfHpWeight, dangerSelfHpWeight) -
+    (oHealth * oppHpWeight);
 
   const pMaxResByTribe = getPlayerMaxResByTribe(player);
   const oMaxResByTribe = getPlayerMaxResByTribe(opponent);
@@ -1299,38 +1701,45 @@ export function evaluateStateWithProfile(state, playerId, profile, collectDetail
   const avatarPowerDiff = (pAvatarPower - oAvatarPower) * (boardWeight * 1.25);
 
   details.boardAdvantage =
-    scoreBoardSide(state, player, false, boardWeight, pHealth, details, collectDetails) +
-    scoreBoardSide(state, opponent, true, boardWeight, oHealth, details, collectDetails) +
+    scoreBoardSide(state, player, playerId, false, boardWeight, pHealth, details, collectDetails) +
+    scoreBoardSide(state, opponent, opponentId, true, boardWeight, oHealth, details, collectDetails) +
     avatarPowerDiff;
 
   const pThreat = getActiveThreat(state, player);
   const oThreat = getActiveThreat(state, opponent);
-  const pBgHP = getBodyguardHP(player);
-  const oBgHP = getBodyguardHP(opponent);
+  const pBgHP = getBodyguardHP(player, state.activePlayerId);
+  const oBgHP = getBodyguardHP(opponent, state.activePlayerId);
 
   // Continuous low-HP crack-back pressure shared identically across MAX, oppDepth 0, and oppDepth >= 1
   const { unblockedDamage: pUnblockedNext } = computeUnblockedNextTurnDamage(state, playerId, opponentId);
   const projectedOppHp = oHealth - pUnblockedNext;
   const pCrackBackPressure = (pUnblockedNext > 0 && projectedOppHp <= 6)
-    ? pUnblockedNext * (hpWeight * 0.35)
+    ? pUnblockedNext * (oppHpWeight * 0.35)
+    : 0;
+
+  const effectiveSelfDefenseWeight = (pHealth > 0 && pHealth <= 8) ? dangerSelfHpWeight : selfHpWeight;
+  const fairHiddenThreat = getFairHiddenThreat(state, opponent);
+  const effectiveIncomingThreat = oThreat + fairHiddenThreat;
+  const lowHpTauntExposure = (pAvatarTaunting && pHealth > 0 && pHealth <= 6 && effectiveIncomingThreat > 0)
+    ? -(Math.min(pHealth, effectiveIncomingThreat) * effectiveSelfDefenseWeight * 0.4)
     : 0;
 
   details.threatAndDefense =
-    -(oThreat * (hpWeight * 0.5)) +
-    (pThreat * (hpWeight * 0.2)) +
+    -(oThreat * (effectiveSelfDefenseWeight * 0.5)) +
+    (pThreat * (oppHpWeight * 0.2)) +
     pCrackBackPressure +
-    scoreBodyguardDefense(pAvatarTaunting ? 0 : pBgHP, pHealth, oThreat, hpWeight) -
-    scoreBodyguardDefense(oAvatarTaunting ? 0 : oBgHP, oHealth, pThreat, hpWeight);
-
-  details.equatorControl = scoreEquatorControl(state, playerId, opponentId, profile.equatorWeight);
+    scoreBodyguardDefense(pAvatarTaunting ? 0 : pBgHP, pHealth, effectiveIncomingThreat, effectiveSelfDefenseWeight) +
+    lowHpTauntExposure -
+    scoreBodyguardDefense(oAvatarTaunting ? 0 : oBgHP, oHealth, pThreat, oppHpWeight);
 
   const useHandOnlyCurve = Boolean(options.sacrificeEval || state.turnPhase === 'SACRIFICE_DECISION');
+  const cachedCurves = !useHandOnlyCurve ? state._curveNeedsByPlayer : null;
   const pNeededByTribe = useHandOnlyCurve
     ? getMaxCostsFromHandCosts(pHandCosts)
-    : computePlayerCurveNeeds(state, player, playerId);
+    : (cachedCurves?.[playerId] || computePlayerCurveNeeds(state, player, playerId));
   const oNeededByTribe = useHandOnlyCurve
     ? getMaxCostsFromHandCosts(oHandCosts)
-    : computePlayerCurveNeeds(state, opponent, opponentId);
+    : (cachedCurves?.[opponentId] || computePlayerCurveNeeds(state, opponent, opponentId));
 
   details.resourceAdvantage =
     (scoreResources(pNeededByTribe, pMaxResByTribe) - scoreResources(oNeededByTribe, oMaxResByTribe)) *
@@ -1375,23 +1784,52 @@ export function evaluateCrackBackScore(minState, rawScore, playerId, opponentId)
   return rawScore;
 }
 
-export function evaluateMinRolloutScore(state, previousState, rawScore, playerId, opponentId, profile, rolloutType) {
+/**
+ * Captures the scalar defender/pressure metrics needed by `evaluateMinRolloutScore`
+ * prior to an in-place MIN step mutation, avoiding full state clones per step.
+ */
+export function captureMinRolloutPreSnapshot(state, playerId, opponentId, rolloutType) {
+  if (rolloutType !== 'FULL_FACE') return null;
+  const { avatar, isTaunting } = getAvatarInfo(state, playerId);
+  return {
+    avatarHealth: avatar?.health || 0,
+    wasTaunting: isTaunting,
+    bodyguardHp: isTaunting ? 0 : getBodyguardHP(state.players?.[playerId]),
+    pressure: computeUnblockedNextTurnDamage(state, opponentId, playerId).unblockedDamage
+  };
+}
+
+export function evaluateMinRolloutScore(state, previousStateOrSnap, rawScore, playerId, opponentId, profile, rolloutType) {
   if (rolloutType !== 'FULL_FACE' || rawScore <= -90000 || rawScore >= 90000) {
     return rawScore;
   }
 
-  const { avatar: previousAvatar, isTaunting: wasTaunting } = getAvatarInfo(previousState, playerId);
+  let prevAvatarHp;
+  let wasTaunting;
+  let prevBodyguardHp;
+  let previousPressure;
+
+  if (previousStateOrSnap && typeof previousStateOrSnap.avatarHealth === 'number') {
+    prevAvatarHp = previousStateOrSnap.avatarHealth;
+    wasTaunting = previousStateOrSnap.wasTaunting;
+    prevBodyguardHp = previousStateOrSnap.bodyguardHp;
+    previousPressure = previousStateOrSnap.pressure;
+  } else {
+    const { avatar: previousAvatar, isTaunting: prevTaunt } = getAvatarInfo(previousStateOrSnap, playerId);
+    prevAvatarHp = previousAvatar?.health || 0;
+    wasTaunting = prevTaunt;
+    prevBodyguardHp = prevTaunt ? 0 : getBodyguardHP(previousStateOrSnap?.players?.[playerId]);
+    previousPressure = computeUnblockedNextTurnDamage(
+      previousStateOrSnap,
+      opponentId,
+      playerId
+    ).unblockedDamage;
+  }
+
   const { avatar: avatar, isTaunting } = getAvatarInfo(state, playerId);
-  const avatarDamage = Math.max(0, (previousAvatar?.health || 0) - (avatar?.health || 0));
-  const bodyguardDamage = Math.max(
-    0,
-    getBodyguardHP(previousState.players?.[playerId]) - getBodyguardHP(state.players?.[playerId])
-  );
-  const previousPressure = computeUnblockedNextTurnDamage(
-    previousState,
-    opponentId,
-    playerId
-  ).unblockedDamage;
+  const avatarDamage = Math.max(0, prevAvatarHp - (avatar?.health || 0));
+  const currentBodyguardHp = isTaunting ? 0 : getBodyguardHP(state.players?.[playerId]);
+  const bodyguardDamage = Math.max(0, prevBodyguardHp - currentBodyguardHp);
   const currentPressure = computeUnblockedNextTurnDamage(
     state,
     opponentId,
@@ -1399,7 +1837,8 @@ export function evaluateMinRolloutScore(state, previousState, rawScore, playerId
   ).unblockedDamage;
   const newPressure = Math.max(0, currentPressure - previousPressure);
   const lethalPressure = avatar?.health > 0 && currentPressure >= avatar.health;
-  const hpWeight = profile.hpWeight || 0;
+  const { selfHpWeight, dangerSelfHpWeight } = getProfileHpWeights(profile);
+  const hpWeight = (avatar?.health > 0 && avatar.health <= 8) ? dangerSelfHpWeight : selfHpWeight;
 
   return rawScore -
     (avatarDamage * hpWeight * 0.5) -
@@ -1434,10 +1873,12 @@ function getCombatSpeed(state, entity) {
 
 function estimateUnitStaticValue(unit) {
   if (!unit) return 0;
-  const str = (unit.strength || 0) + (unit.power || 0);
-  const hp = unit.health || 0;
-  const abils = countNonPlayAbilities(unit);
-  return (str * 2.0) + (hp * 1.2) + (abils * 2.5) + 3.0;
+  const atkBonus = canUnitAttack(unit) ? getAttackTriggerStrengthBonus(unit, false) : 0;
+  const str = (unit.strength || 0) + atkBonus + (unit.power || 0);
+  const hp = (unit.health || 0) + ((unit.armor || 0) * 0.6);
+  const abilScore = scoreNonPlayAbilities(unit) * 1.25;
+  const basePresence = isSacrificeUnit(unit) ? 1.0 : 3.0;
+  return (str * 2.0) + (hp * 1.2) + abilScore + basePresence;
 }
 
 function computeBoardLethalContext(state, actorId, defenderId) {
@@ -1450,11 +1891,9 @@ function computeBoardLethalContext(state, actorId, defenderId) {
   const actorPlayer = state?.players?.[actorId];
   const actorAvatar = actorAvatarLive || (!actorPlayer?.setupComplete ? actorPlayer?.unplayedAvatar : null);
   const actorAvatarHp = actorAvatar?.health || 0;
-  const incomingAvatarDamage = computeUnblockedNextTurnDamage(
-    state,
-    defenderId,
-    actorId
-  ).unblockedDamage;
+  const incomingAvatarDamage =
+    computeUnblockedNextTurnDamage(state, defenderId, actorId).unblockedDamage +
+    getFairHiddenThreat(state, defPlayer);
 
   let defBodyguardHp = 0;
   const defender = state?.players?.[defenderId];
@@ -1465,34 +1904,66 @@ function computeBoardLethalContext(state, actorId, defenderId) {
   }
 
   let actorReadyDamage = 0;
+  let actorReadyAvatarDamage = 0;
+  let actorReadyTimidDamage = 0;
   const actor = state?.players?.[actorId];
   if (actor) {
     forEachBoardUnit(actor, (unit) => {
-      if (hasEngineFlag(state, unit, 'BLOCK_ATTACK')) return;
+      if (hasEngineFlag(state, unit, 'BLOCK_ATTACK') || !canUnitAttack(unit)) return;
       if (getUnitReadiness(unit) < 1) return;
-      const str = unit.strength || 0;
-      if (str > 0) actorReadyDamage += str;
+      const str = (unit.strength || 0) + getAttackTriggerStrengthBonus(unit, false);
+      if (str <= 0) return;
+      actorReadyDamage += str;
+      if (hasEngineFlag(state, unit, 'BLOCK_TARGET_AVATAR') || hasEngineFlag(state, unit, 'BLOCK_AVATAR_TARGET')) {
+        actorReadyTimidDamage += str;
+      } else {
+        actorReadyAvatarDamage += str;
+      }
     });
   }
 
-  const lethalInSight = defAvatarHp > 0 && actorReadyDamage >= (defAvatarHp + defBodyguardHp);
+  // Check whether total playable hand cost exceeds current available resources
+  // so burst resource generators (e.g. Fission) are prioritized when they unlock plays.
+  let actorNeedsExtraResources = false;
+  if (actor?.hand?.length > 0 && actor.resources) {
+    const handTotals = {};
+    for (let i = 0; i < actor.hand.length; i++) {
+      const cardCosts = getCardCostByTribe(state, actor, actor.hand[i]);
+      for (const tribe in cardCosts) {
+        handTotals[tribe] = (handTotals[tribe] || 0) + cardCosts[tribe];
+      }
+    }
+    for (const tribe in handTotals) {
+      const curr = actor.resources[tribe]?.current || 0;
+      if (handTotals[tribe] > curr) {
+        actorNeedsExtraResources = true;
+        break;
+      }
+    }
+  }
+
+  const remainingBodyguardHp = Math.max(0, defBodyguardHp - actorReadyTimidDamage);
+  const lethalInSight = defAvatarHp > 0 && actorReadyAvatarDamage >= (defAvatarHp + remainingBodyguardHp);
   return {
     defAvatarId,
     defAvatarHp,
+    defTaunting,
     lethalInSight,
+    actorReadyDamage,
     actorAvatarHp,
-    incomingAvatarDamage
+    incomingAvatarDamage,
+    actorNeedsExtraResources
   };
 }
-
-function isBlockerAction(state, opt) {
+function isBlockerAction(state, opt, resolveEntity = null) {
   const act = opt?.action;
   if (!act || act.type !== 'ENTITY_ACTION') return false;
 
   const label = `${act.abilityName || ''} ${act.abilityId || ''}`.toLowerCase();
   if (/(^|[^a-z])blocker([^a-z]|$)/.test(label)) return true;
 
-  const entity = resolveTargetById(state, getActionEntityId(act));
+  const entityId = getActionEntityId(act);
+  const entity = resolveEntity ? resolveEntity(entityId) : resolveTargetById(state, entityId);
   return Boolean(entity?.abilities?.some((ability) => {
     if (act.abilityInstanceId &&
       ability.instanceId &&
@@ -1508,10 +1979,15 @@ function isBlockerAction(state, opt) {
   }));
 }
 
-function scoreBlockerPriority(state, opt, ctx, rolloutType) {
+function scoreBlockerPriority(state, opt, ctx, rolloutType, resolveEntity = null) {
   const avatarHp = Math.max(0, ctx.actorAvatarHp || 0);
   const incomingDamage = Math.max(0, ctx.incomingAvatarDamage || 0);
-  const target = opt?.targetId ? resolveTargetById(state, opt.targetId) : null;
+  const target = opt?.targetId
+    ? (resolveEntity ? resolveEntity(opt.targetId) : resolveTargetById(state, opt.targetId))
+    : null;
+  if (target && isBriefSummon(target, state?.activePlayerId)) {
+    return -2000;
+  }
   const targetHp = target?.health || 0;
   const targetStrength = (target?.strength || 0) + (target?.power || 0);
   const targetReadiness = getUnitReadiness(target);
@@ -1547,26 +2023,29 @@ export function scoreActionStatic(state, opt, ctx, rolloutType = null, actorId =
   const act = opt?.action;
   if (!act) return -1000;
 
-  if (isBlockerAction(state, opt)) {
-    return scoreBlockerPriority(state, opt, ctx, rolloutType);
+  const resolveEntity = ctx?.resolveEntity || ((id) => (id ? resolveTargetById(state, id) : null));
+
+  if (isBlockerAction(state, opt, resolveEntity)) {
+    return scoreBlockerPriority(state, opt, ctx, rolloutType, resolveEntity);
   }
 
-  const target = opt.targetId ? resolveTargetById(state, opt.targetId) : null;
+  const target = opt.targetId ? resolveEntity(opt.targetId) : null;
   const targetOwner = target ? (target.ownerId || getOwnerId(state, target)) : null;
   const targetIsAvatar = target?.type === 'avatar' ||
     (ctx.defAvatarId && opt.targetId === ctx.defAvatarId);
-  const targetIsProtector = opt.targetLine === 'bodyguard' || opt.targetLine === 'taunt';
+  const targetIsProtector = opt.targetLine === 'taunt' ||
+    (opt.targetLine === 'bodyguard' && !ctx.defTaunting);
   const isFaceRollout = rolloutType === 'FULL_FACE';
   const isControlRollout = rolloutType === 'FULL_CONTROL';
 
   const isAttack = act.actionType === 'ATTACK' || act.abilityId === 'native_attack';
   if (!isAttack) {
-    const actionPriority = scoreActionPriority(state, opt, actorId, defenderId);
-    const effectEval = scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType);
+    const actionPriority = scoreActionPriority(state, opt, actorId, defenderId, resolveEntity);
+    const effectEval = scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType, resolveEntity);
 
     if (rolloutType) {
       if (target) {
-        const source = resolveTargetById(state, getActionEntityId(act));
+        const source = resolveEntity(getActionEntityId(act));
         const sourceValue = estimateUnitStaticValue(source);
         if (targetOwner === defenderId) {
           if (targetIsAvatar) {
@@ -1599,9 +2078,12 @@ export function scoreActionStatic(state, opt, ctx, rolloutType = null, actorId =
     // non-lethal attacks, while demoting low-impact utility abilities (e.g. Taunt/Sculpt)
     // below profitable attacks so they don't crowd out combat in the search tree.
     const isCardPlay = isCardPlayAction(act);
+    const isUsefulResourceBurst =
+      effectEval.hasFriendlyResourceGain && Boolean(ctx.actorNeedsExtraResources);
     const isHighImpactAbility =
       effectEval.hasFriendlyDraw ||
       effectEval.hasEnemyDamage ||
+      isUsefulResourceBurst ||
       effectEval.score > 60;
 
     if (ctx.lethalInSight && !effectEval.hasEnemyDamage) {
@@ -1609,7 +2091,7 @@ export function scoreActionStatic(state, opt, ctx, rolloutType = null, actorId =
       return baseLethalUtility + (actionPriority * 5) + (effectEval.score * 0.5);
     }
 
-    if (isCardPlay || effectEval.hasFriendlyDraw || effectEval.hasEnemyDamage) {
+    if (isCardPlay || effectEval.hasFriendlyDraw || effectEval.hasEnemyDamage || isUsefulResourceBurst) {
       return 1500 +
         (actionPriority * 20) +
         (effectEval.score * 0.5) +
@@ -1623,11 +2105,12 @@ export function scoreActionStatic(state, opt, ctx, rolloutType = null, actorId =
     return 180 + (actionPriority * 4) + (effectEval.score * 0.5);
   }
 
-  const attacker = resolveTargetById(state, getActionEntityId(act));
-  const defender = opt.targetId ? resolveTargetById(state, opt.targetId) : null;
+  const attacker = resolveEntity(getActionEntityId(act));
+  const defender = opt.targetId ? resolveEntity(opt.targetId) : null;
   if (!attacker || !defender) return 50;
 
-  const atkRaw = attacker.strength !== null && attacker.strength !== undefined ? attacker.strength : 0;
+  const atkBase = attacker.strength !== null && attacker.strength !== undefined ? attacker.strength : 0;
+  const atkRaw = atkBase + getAttackTriggerStrengthBonus(attacker, false);
   const defBlockRetaliate = hasEngineFlag(state, defender, 'BLOCK_RETALIATE');
   const defRaw = (!defBlockRetaliate && defender.strength !== null && defender.strength !== undefined)
     ? defender.strength
@@ -1662,20 +2145,23 @@ export function scoreActionStatic(state, opt, ctx, rolloutType = null, actorId =
     return score;
   }
 
-  let defDies = defHp > 0 && atkDmg >= defHp;
-  let atkDies = atkHp > 0 && defDmg >= atkHp;
+  let defDies = atkDmg >= defHp;
+  let atkDies = !defBlockRetaliate && defDmg >= atkHp;
   if (atkSpeed > defSpeed && defDies) atkDies = false;
   else if (defSpeed > atkSpeed && atkDies) defDies = false;
 
-  if (atkDmg <= 0 && !atkHasTrigger) {
+  if (atkDmg <= 0 && !atkHasTrigger && !defDies) {
     return -250 - (atkDies ? atkVal * 10 : 0);
   }
 
   const defVal = estimateUnitStaticValue(defender);
-  const isProtector = opt.targetLine === 'bodyguard' || opt.targetLine === 'taunt';
+  const isProtector = opt.targetLine === 'taunt' ||
+    (opt.targetLine === 'bodyguard' && !ctx.defTaunting);
   const protectorBonus = isProtector
     ? (isFaceRollout ? 700 : (ctx.lethalInSight ? 1800 : 50))
     : 0;
+  const canFinishThisTurn = atkDmg > 0 && (ctx.actorReadyDamage || 0) >= defHp;
+  const isWounded = (defender.maxHealth || 0) > 0 && defHp < defender.maxHealth;
 
   let score;
   if (defDies && !atkDies) {
@@ -1685,10 +2171,20 @@ export function scoreActionStatic(state, opt, ctx, rolloutType = null, actorId =
     // Trade: trade-ups rank high, even trades medium, trade-downs lower
     score = 260 + ((defVal - atkVal) * 12) + protectorBonus;
   } else if (!defDies && !atkDies) {
-    // Safe chip damage
-    score = 70 + (atkDmg * 8) + (isProtector ? (ctx.lethalInSight ? 1600 : 45) : 0);
+    // Safe chip damage: prefer focus-firing targets killable this turn or already wounded
+    score = 70 + (atkDmg * 8) +
+      (canFinishThisTurn ? 50 : 0) +
+      (isWounded ? 70 : 0) +
+      (isProtector ? (ctx.lethalInSight ? 1600 : 45) : 0);
+  } else if (canFinishThisTurn) {
+    // Multi-hit investment: evaluate amortized trade efficiency across hits needed to kill
+    const hitsNeeded = Math.max(2, Math.ceil(defHp / atkDmg));
+    const amortizedTrade = (defVal / hitsNeeded) - atkVal;
+    score = (isWounded ? 140 : 40) +
+      (amortizedTrade * 10) +
+      (isProtector ? (ctx.lethalInSight ? 1400 : 120) : 0);
   } else {
-    // Suicidal non-lethal chip
+    // Suicidal non-lethal chip with insufficient board damage to finish
     score = -120 - (atkVal * 10) + (atkDmg * 5) + (isProtector && ctx.lethalInSight ? 1400 : 0);
   }
 
@@ -1719,11 +2215,23 @@ function getOptionDeterministicTieKey(opt) {
 export function orderActionsForPop(state, options, actorId, defenderId, rolloutType = null) {
   if (!Array.isArray(options)) return options;
 
+  const entityCache = new Map();
+  const resolveEntity = (id) => {
+    if (!id) return null;
+    let cached = entityCache.get(id);
+    if (cached === undefined) {
+      cached = resolveTargetById(state, id) || null;
+      entityCache.set(id, cached);
+    }
+    return cached;
+  };
+
   if (rolloutType === 'FULL_FACE' || rolloutType === 'FULL_CONTROL') {
-    options = options.filter((opt) => !isBlockerAction(state, opt));
+    options = options.filter((opt) => !isBlockerAction(state, opt, resolveEntity));
   }
   if (options.length <= 1) return options;
   const ctx = computeBoardLethalContext(state, actorId, defenderId);
+  ctx.resolveEntity = resolveEntity;
   const scored = options.map((opt) => ({
     opt,
     score: scoreActionStatic(state, opt, ctx, rolloutType, actorId, defenderId),

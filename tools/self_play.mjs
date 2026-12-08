@@ -549,8 +549,8 @@ function runSingleGame(gameIndex, args, catalogs, preloadedDecks = {}) {
   // Suppress noisy console.trace('Emitting TURN_STARTING') inside flow.js during headless runs
   const origTrace = console.trace;
   const origInfo = console.info;
-  console.trace = () => {};
-  console.info = () => {};
+  console.trace = () => { };
+  console.info = () => { };
 
   const lines = [];
   const anomalies = [];
@@ -565,7 +565,7 @@ function runSingleGame(gameIndex, args, catalogs, preloadedDecks = {}) {
 
   // Track each player's end-of-turn MIN prediction to compare against actual opponent turn
   const pendingPrediction = { player1: null, player2: null };
-  let lastTurnActualMoves = { player1: [], player2: [] };
+  const lastTurnActualMoves = { player1: [], player2: [] };
 
   try {
     startTurn(state, new GameEngine(state));
@@ -796,7 +796,7 @@ function runGamesInWorkerPool(args, catalogs, preloadedDecks, workerCount) {
 
     const shutdownAll = () => {
       for (const w of workers) {
-        try { w.terminate(); } catch {}
+        try { w.terminate(); } catch { }
       }
     };
 

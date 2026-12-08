@@ -748,7 +748,7 @@ export function reconstructStateFromLog(data) {
         Object.defineProperty(baseState, 'tribeCatalog', { value: ClientState.customTribesList, enumerable: false, configurable: true });
 
         ClientState.localReplayStates = [cloneGameState(baseState)];
-        let liveState = cloneGameState(baseState);
+        const liveState = cloneGameState(baseState);
         liveState.isReconstructing = true;
 
         ClientState.lastSafeUndoIndex = 0;

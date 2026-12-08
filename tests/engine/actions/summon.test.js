@@ -105,6 +105,14 @@ describe('SummonAction', () => {
             expect(engine.state.history_log.length).toBe(3);
         });
 
+        it('should not summon when the amount is zero', () => {
+            const action = new SummonAction({ cardId: 'card_1', amount: 0 });
+            action.execute(engine);
+
+            expect(engine.state.players.player1.lines.back).toHaveLength(0);
+            expect(engine.state.history_log).toHaveLength(0);
+        });
+
         it('should emit fielded events for each summoned instance', () => {
             const emit = jest.spyOn(engine, 'emit');
             const eventContext = { abilityId: 'ability_1' };

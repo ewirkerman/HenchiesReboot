@@ -1,13 +1,22 @@
 import { Action, ACTION_REGISTRY } from './core.js';
-import { findEntityLocation, hasEngineFlag, markHiddenInformationReveal, moveEntity, normalizeEntityCooldownGroups } from '../utils.js';
+import {
+    cloneEntityFast,
+    findEntityLocation,
+    hasEngineFlag,
+    markHiddenInformationReveal,
+    moveEntity,
+    normalizeEntityCooldownGroups
+} from '../utils.js';
+import { resolveTargetById } from '../targeting.js';
 import { SetStatAction } from './set_stat.js';
 
 export class PlayAction extends Action {
     execute(engine) {
-        const instance = JSON.parse(JSON.stringify(this.payload.target));
+        const instance = cloneEntityFast(this.payload.target, null);
+        instance._cowPile = false;
         instance.maxHealth = instance.maxHealth || instance.health || 1;
         if (instance.health === undefined || instance.health <= 0) instance.health = instance.maxHealth;
-        instance.readiness = ['artifact', 'boon'].includes(instance.type) ? 1 : 0;
+        instance.readiness = (instance.type === 'artifact' || instance.type === 'boon') ? 1 : 0;
         if (hasEngineFlag(engine.state, instance, 'PLAY_EXHAUSTS')) instance.readiness = -1;
         instance.armor = 0;
         normalizeEntityCooldownGroups(instance);
@@ -48,52 +57,44 @@ export class PlayAction extends Action {
             }
         }
 
-        // Emit a clean, structured history entry (no raw [instanceId=...] in player-facing text)
-        const depth = this.getLogDepth(engine);
-        const actor = ownerId === 'player1' ? 'PLAYER1' : (ownerId === 'player2' ? 'PLAYER2' : 'SYSTEM');
-        const actorName = engine.state.players?.[ownerId]?.name || (ownerId === 'player1' ? 'Player 1' : 'Opponent');
-        const turn = engine.state.turnNumber ?? engine.state.turn ?? 1;
-        const zoneSummary = instance.type === 'unit' ? `played to ${destZone} line` : 'played';
-        const costBadge = typeof instance.cost === 'number' ? `${instance.cost} Cost` : '';
+        if (!engine.state?.simulation) {
+            // Emit a clean, structured history entry (no raw [instanceId=...] in player-facing text)
+            const depth = this.getLogDepth(engine);
+            const actor = ownerId === 'player1' ? 'PLAYER1' : (ownerId === 'player2' ? 'PLAYER2' : 'SYSTEM');
+            const actorName = engine.state.players?.[ownerId]?.name || (ownerId === 'player1' ? 'Player 1' : 'Opponent');
+            const turn = engine.state.turnNumber ?? engine.state.turn ?? 1;
+            const zoneSummary = instance.type === 'unit' ? `played to ${destZone} line` : 'played';
+            const costBadge = typeof instance.cost === 'number' ? `${instance.cost} Cost` : '';
 
-        engine.state.history_log.push({
-            text: `🃏 ${actorName} ${zoneSummary} ${instance.name}.`,
-            depth,
-            turn,
-            actor,
-            actorName,
-            type: 'PLAY_CARD',
-            sourceCard: {
-                instanceId: instance.instanceId,
-                id: instance.id,
-                cardId: instance.cardId,
-                name: instance.name,
-                type: instance.type,
-                tribe: instance.tribe
-            },
-            summary: zoneSummary,
-            badge: costBadge,
-            badgeTone: 'neutral',
-            isSubEvent: depth > 0
-        });
+            engine.state.history_log.push({
+                text: `🃏 ${actorName} ${zoneSummary} ${instance.name}.`,
+                depth,
+                turn,
+                actor,
+                actorName,
+                type: 'PLAY_CARD',
+                sourceCard: {
+                    instanceId: instance.instanceId,
+                    id: instance.id,
+                    cardId: instance.cardId,
+                    name: instance.name,
+                    type: instance.type,
+                    tribe: instance.tribe
+                },
+                summary: zoneSummary,
+                badge: costBadge,
+                badgeTone: 'neutral',
+                isSubEvent: depth > 0
+            });
+        }
 
         const ctx = this.payload.eventContext || {};
         if (ctx.chosenAbilityId) {
             const ability = instance.abilities?.find(a => a.abilityId === ctx.chosenAbilityId);
             if (ability && ability.trigger === 'PLAY_OPTIONAL') {
-                let targetEntity = null;
-                if (ctx.abilityTargetId) {
-                    const p1 = engine.state.players.player1;
-                    const p2 = engine.state.players.player2;
-                    const allEntities = [
-                        ...Object.values(p1.lines).flat(),
-                        ...Object.values(p2.lines).flat(),
-                        ...(engine.state.equator || []),
-                        ...p1.hand, ...p1.deck, ...p1.discard, ...p1.banish,
-                        ...p2.hand, ...p2.deck, ...p2.discard, ...p2.banish
-                    ].filter(Boolean);
-                    targetEntity = allEntities.find(e => e.id === ctx.abilityTargetId || e.instanceId === ctx.abilityTargetId);
-                }
+                const targetEntity = ctx.abilityTargetId
+                    ? resolveTargetById(engine.state, ctx.abilityTargetId)
+                    : null;
                 engine.processingDepth++;
                 engine.executeAbility(ability, instance, { target: targetEntity, eventContext: ctx }, ownerId);
                 engine.processingDepth--;

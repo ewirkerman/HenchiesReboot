@@ -4,33 +4,32 @@ import { findEntityLocation } from '../utils.js';
 export class CleanseAction extends Action {
     execute(engine) {
         const { target, endingPlayerId } = this.payload;
-        if (!target || !target.activeEffects || target.activeEffects.length === 0) {
+        const effects = target?.activeEffects;
+        if (!effects || effects.length === 0) {
             this.skipHistoryLog();
             return;
         }
 
-        const historyStart = engine.state.history_log?.length ?? 0;
+        const isSim = Boolean(engine.state?.simulation);
+        const historyStart = isSim ? 0 : (engine.state.history_log?.length ?? 0);
         let cleansedCount = 0;
 
-        for (let i = target.activeEffects.length - 1; i >= 0; i--) {
-            const eff = target.activeEffects[i];
-            let shouldRemove = false;
-
-            if (endingPlayerId) {
-                if (eff.expiresAt === endingPlayerId) shouldRemove = true;
-            } else {
-                if (['TEMPORARY', 'BRIEF'].includes(eff.duration)) shouldRemove = true;
-            }
+        for (let i = effects.length - 1; i >= 0; i--) {
+            const eff = effects[i];
+            if (!eff) continue;
+            const shouldRemove = endingPlayerId
+                ? eff.expiresAt === endingPlayerId
+                : (eff.duration === 'TEMPORARY' || eff.duration === 'BRIEF');
 
             if (shouldRemove) {
-                target.activeEffects.splice(i, 1);
+                effects.splice(i, 1);
                 revertEffect(engine, target, eff);
                 cleansedCount++;
             }
         }
 
-        // Do not emit a history entry if nothing was actually cleansed
-        if (cleansedCount === 0) {
+        // Do not emit a history entry if nothing was actually cleansed or during simulations
+        if (cleansedCount === 0 || isSim) {
             this.skipHistoryLog();
             return;
         }
@@ -45,11 +44,17 @@ export class CleanseAction extends Action {
         }
 
         const depth = this.getLogDepth(engine);
-        const loc = findEntityLocation(engine, target);
         const actingId = endingPlayerId || this.payload.actingPlayerId || this.payload.source?.ownerId || engine.state.activePlayerId;
         const actor = actingId === 'player1' ? 'PLAYER1' : (actingId === 'player2' ? 'PLAYER2' : 'SYSTEM');
         const actorName = engine.state.players?.[actingId]?.name || (actingId === 'player1' ? 'Player 1' : 'Opponent');
-        const targetOwnerId = loc?.playerId || target.ownerId || actingId;
+
+        // Only fall back to findEntityLocation if target lacks an ownerId
+        let targetOwnerId = target.ownerId || this.payload._preRunTargetOwner;
+        if (!targetOwnerId) {
+            const loc = findEntityLocation(engine, target);
+            targetOwnerId = loc?.playerId || actingId;
+        }
+
         const subjectActor = targetOwnerId === 'player1' ? 'PLAYER1' : (targetOwnerId === 'player2' ? 'PLAYER2' : null);
         const turn = engine.state.turnNumber ?? engine.state.turn ?? 1;
         const isEndOfTurn = Boolean(endingPlayerId);

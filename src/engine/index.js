@@ -20,23 +20,34 @@ export const ALL_ENGINE_UTILS = Object.freeze({
 const {
     log,
     warn,
-    hasEngineFlag,
     getOwnerId,
-    getAvatar,
-    resolveResourceKey,
     LINES,
     evaluatePayment,
-    canAffordCost,
-    payCost,
-    getAttackCost,
-    moveEntity,
     isUndoable,
     acquireTargets,
     resolveTargetById,
     checkReadinessAffordability,
     getReadinessFloor,
-    updateAbilityLevel
+    getAttackCost,
+    getCatalogAbilityMap,
+    getCatalogTribeMap
 } = ALL_ENGINE_UTILS;
+
+const DEFAULT_PLAYER_IDS = ['player1', 'player2'];
+const PILE_NAMES = ['hand', 'deck', 'discard', 'banish'];
+const FIELD_ZONE_UPPER_SET = new Set([
+    'FRONT', 'MID', 'BACK', 'SHELTERED', 'SIDELINE', 'TAUNT', 'BODYGUARD', 'AVATAR'
+]);
+const NATIVE_ATTACK_EFFECTS = Object.freeze([
+    Object.freeze({
+        targetMethod: 'EVENT_TARGET',
+        payloads: Object.freeze([Object.freeze({ type: 'ATTACK' })])
+    })
+]);
+
+const EVENT_META_CACHE = new Map();
+const UPPER_TRIGGER_CACHE = new Map();
+const COMPILED_SCRIPT_CACHE = new Map();
 
 const readOnlyProxyCache = new WeakMap();
 const readOnlyMutatingArrayMethods = new Set([
@@ -78,7 +89,7 @@ function createReadOnlyProxy(obj) {
 
             return val;
         },
-        set(target, prop, value) {
+        set(target, prop) {
             console.warn(`[Sandbox] Blocked mutation attempt on property: ${String(prop)}`);
             return true;
         },
@@ -92,11 +103,97 @@ function createReadOnlyProxy(obj) {
     return proxy;
 }
 
-function isZoneMovementEvent(eventType) {
-    const eventName = String(eventType).replace(/^(WOULD|MODIFY|ON)_/, '');
-    return Object.entries(ACTION_MANIFEST).some(([action, manifest]) =>
-        manifest.endZone && (action === eventName || manifest.passiveType === eventName)
-    );
+/**
+ * Computes and caches static manifest & lifecycle flags per `eventType` once,
+ * eliminating per-emit `Object.values`/`Object.entries` allocations and linear scans.
+ */
+function getEventMeta(eventType) {
+    let meta = EVENT_META_CACHE.get(eventType);
+    if (meta) return meta;
+
+    const str = String(eventType);
+    const cleanEvt = str.toUpperCase();
+    const isUninterruptibleLifecycleEvent = str === 'GAME_STARTING';
+    const hasLifecyclePrefix =
+        str.startsWith('WOULD_') ||
+        str.startsWith('MODIFY_') ||
+        str.startsWith('ON_');
+    const isPhaseEvent = str.includes('TURN_') || isUninterruptibleLifecycleEvent;
+    const isCombatEnded = str.includes('COMBAT_ENDED');
+
+    let isPassive = false;
+    let passiveType = null;
+    for (const key in ACTION_MANIFEST) {
+        const m = ACTION_MANIFEST[key];
+        if (m?.passiveType && (str === m.passiveType || str.endsWith(`_${m.passiveType}`))) {
+            isPassive = true;
+            passiveType = m.passiveType;
+            break;
+        }
+    }
+    if (!isPassive) {
+        for (const key in EVENT_MANIFEST) {
+            const m = EVENT_MANIFEST[key];
+            if (m?.passiveType && (str === m.passiveType || str.endsWith(`_${m.passiveType}`))) {
+                isPassive = true;
+                passiveType = m.passiveType;
+                break;
+            }
+        }
+    }
+
+    let isEventRoot = Boolean(ACTION_MANIFEST[str] || EVENT_MANIFEST[str]);
+    if (!isEventRoot) {
+        for (const key in ACTION_MANIFEST) {
+            if (ACTION_MANIFEST[key]?.passiveType === str) {
+                isEventRoot = true;
+                break;
+            }
+        }
+    }
+    if (!isEventRoot) {
+        for (const key in EVENT_MANIFEST) {
+            if (EVENT_MANIFEST[key]?.passiveType === str) {
+                isEventRoot = true;
+                break;
+            }
+        }
+    }
+
+    const strippedName = str.replace(/^(WOULD|MODIFY|ON)_/, '');
+    let isZoneMovement = false;
+    for (const action in ACTION_MANIFEST) {
+        const m = ACTION_MANIFEST[action];
+        if (m?.endZone && (action === strippedName || m.passiveType === strippedName)) {
+            isZoneMovement = true;
+            break;
+        }
+    }
+
+    meta = {
+        cleanEvt,
+        isPassive,
+        passiveType,
+        isUninterruptibleLifecycleEvent,
+        canEmitWould: !isUninterruptibleLifecycleEvent && !hasLifecyclePrefix,
+        wouldEvent: (!isUninterruptibleLifecycleEvent && !hasLifecyclePrefix) ? `WOULD_${str}` : null,
+        isEventRoot,
+        modifyEvent: isEventRoot ? `MODIFY_${str}` : null,
+        isZoneMovement,
+        isPhaseEvent,
+        isCombatEnded
+    };
+    EVENT_META_CACHE.set(eventType, meta);
+    return meta;
+}
+
+function getUpperTrigger(trigger) {
+    let upper = UPPER_TRIGGER_CACHE.get(trigger);
+    if (upper === undefined) {
+        upper = String(trigger).toUpperCase();
+        UPPER_TRIGGER_CACHE.set(trigger, upper);
+    }
+    return upper;
 }
 
 function describeEntity(entity) {
@@ -116,39 +213,43 @@ export class GameEngine {
         this.debugConfig = this.state.debugConfig || { enableNearMisses: true };
         this.ACTION_REGISTRY = ACTION_REGISTRY;
 
-        // 1. Mount full utility suite under engine.utils (e.g., engine.utils.isEntityOnBoard)
-        this.utils = { ...ALL_ENGINE_UTILS };
-
-        // 2. Also mount utilities directly onto engine for direct access (e.g., engine.isEntityOnBoard, engine.moveEntity)
-        Object.assign(this, ALL_ENGINE_UTILS);
+        // Share frozen utility bundle directly; prototype holds direct-access methods
+        this.utils = ALL_ENGINE_UTILS;
     }
 
     _isWatched(abilityId, entityId) {
-        if (!this.debugConfig) return false;
+        if (!this.debugConfig || this.debugConfig.suppressAll) return false;
         if (this.debugConfig.watchAbilities?.includes(abilityId)) return true;
         if (this.debugConfig.watchEntities?.includes(entityId)) return true;
         return false;
     }
 
     _logNearMiss(ability, entity, reason) {
+        if (this.state?.isReconstructing) return;
         const aName = ability.name || ability.abilityId || 'Unnamed';
         const eName = entity.name || entity.instanceId || 'Entity';
         log(this.state, `[DEBUG] 🔍 '${aName}' on '${eName}' matched event, but failed: ${reason}`);
     }
 
     emit(eventType, payload) {
+        const silent = Boolean(this.state?.isReconstructing);
+
         // Reset turn-scoped attack states on turn boundaries
         if (eventType === 'TURN_STARTING' || eventType === 'TURN_STARTED') {
-            for (const pId of ['player1', 'player2']) {
-                const player = this.state.players?.[pId];
-                if (player?.lines) {
-                    for (const line of LINES) {
-                        player.lines[line]?.forEach(u => {
-                            u.attackedThisTurn = false;
-                            if (u.attachments) {
-                                u.attachments.forEach(att => { att.attackedThisTurn = false; });
+            for (let pi = 0; pi < DEFAULT_PLAYER_IDS.length; pi++) {
+                const player = this.state.players?.[DEFAULT_PLAYER_IDS[pi]];
+                if (!player?.lines) continue;
+                for (let li = 0; li < LINES.length; li++) {
+                    const units = player.lines[LINES[li]];
+                    if (!units) continue;
+                    for (let ui = 0; ui < units.length; ui++) {
+                        const u = units[ui];
+                        u.attackedThisTurn = false;
+                        if (u.attachments) {
+                            for (let ai = 0; ai < u.attachments.length; ai++) {
+                                u.attachments[ai].attackedThisTurn = false;
                             }
-                        });
+                        }
                     }
                 }
             }
@@ -157,50 +258,88 @@ export class GameEngine {
         // Track attack occurrence on the source entity and its attachments
         if ((eventType === 'ATTACK' || eventType === 'ON_ATTACK') && payload?.source) {
             payload.source.attackedThisTurn = true;
-            if (payload.source.attachments) {
-                payload.source.attachments.forEach(att => { att.attackedThisTurn = true; });
+            const atts = payload.source.attachments;
+            if (atts) {
+                for (let i = 0; i < atts.length; i++) {
+                    atts[i].attackedThisTurn = true;
+                }
             }
         }
 
-        let isPassiveLog = false;
-        let matchedPassiveType = null;
-        for (const manifest of [...Object.values(ACTION_MANIFEST), ...Object.values(EVENT_MANIFEST)]) {
-            if (manifest.passiveType && (eventType === manifest.passiveType || eventType.endsWith(`_${manifest.passiveType}`))) {
-                isPassiveLog = true;
-                matchedPassiveType = manifest.passiveType;
-                break;
+        const meta = getEventMeta(eventType);
+
+        if (!silent && meta.isPassive) {
+            log(this.state, `[EVENT BUS] 🛡️ Routing passive event=${eventType} type=${meta.passiveType} source=${describeEntity(payload?.source)} target=${describeEntity(payload?.target)}`);
+        }
+
+        // Fast silent path for payload-driven gameplay events: scan board lines once for
+        // GLOBAL/HOST listeners and reuse across WOULD_*, MODIFY_*, and * unless a trigger fires.
+        if (silent && payload && !meta.isPhaseEvent && this.debugConfig?.suppressAll) {
+            let listeners = undefined;
+
+            const runFastStage = (stageEvent, stageMeta) => {
+                const srcId = payload.source?.instanceId || null;
+                const tgtId = (payload.target?.instanceId && payload.target.instanceId !== srcId)
+                    ? payload.target.instanceId
+                    : null;
+                if (listeners === undefined) {
+                    listeners = this._collectBoardNonPersonalListeners(srcId, tgtId);
+                }
+                const count = this._queueTriggersWithListeners(stageEvent, stageMeta, payload, srcId, tgtId, listeners);
+                if (count > 0) {
+                    listeners = undefined; // Board or payload targets may change during stack resolution
+                    return this.processStack(count, stageEvent);
+                }
+                return false;
+            };
+
+            if (meta.canEmitWould) {
+                const interceptCancelled = runFastStage(meta.wouldEvent, getEventMeta(meta.wouldEvent));
+                if (interceptCancelled || payload.cancelled) {
+                    payload.cancelled = true;
+                    return { cancelled: true };
+                }
             }
+
+            if (meta.isEventRoot) {
+                const modifyCancelled = runFastStage(meta.modifyEvent, getEventMeta(meta.modifyEvent));
+                if (modifyCancelled || payload.cancelled) {
+                    payload.cancelled = true;
+                    return { cancelled: true };
+                }
+            }
+
+            const rootCancelled = runFastStage(eventType, meta);
+            const isCancelled = !meta.isUninterruptibleLifecycleEvent && (rootCancelled || !!payload.cancelled);
+            if (isCancelled) payload.cancelled = true;
+            return { cancelled: isCancelled };
         }
 
-        if (isPassiveLog) {
-            log(this.state, `[EVENT BUS] 🛡️ Routing passive event=${eventType} type=${matchedPassiveType} source=${describeEntity(payload?.source)} target=${describeEntity(payload?.target)}`);
-        }
-
-        const isUninterruptibleLifecycleEvent = eventType === 'GAME_STARTING';
-        if (!isUninterruptibleLifecycleEvent && !eventType.startsWith('WOULD_') && !eventType.startsWith('MODIFY_') && !eventType.startsWith('ON_')) {
-            const wouldEvent = `WOULD_${eventType}`;
+        if (meta.canEmitWould) {
+            const wouldEvent = meta.wouldEvent;
             const addedTriggers = this.queueTriggers(wouldEvent, payload);
 
             let interceptCancelled = false;
             if (addedTriggers > 0) {
-                log(this.state, `[EVENT BUS] ⚡ Stack resolved immediately for ${wouldEvent} due to interceptors.`);
+                if (!silent) {
+                    log(this.state, `[EVENT BUS] ⚡ Stack resolved immediately for ${wouldEvent} due to interceptors.`);
+                }
                 interceptCancelled = this.processStack(addedTriggers, wouldEvent);
             }
             if (interceptCancelled || (payload && payload.cancelled)) {
-                log(this.state, `[EVENT BUS] 🛑 Event ${eventType} was CANCELLED.`);
+                if (!silent) log(this.state, `[EVENT BUS] 🛑 Event ${eventType} was CANCELLED.`);
                 if (payload) payload.cancelled = true;
                 return { cancelled: true };
             }
         }
 
-        const isEventRoot = [...Object.entries(ACTION_MANIFEST), ...Object.entries(EVENT_MANIFEST)].some(([eventName, manifest]) => (
-            eventName === eventType || manifest.passiveType === eventType
-        ));
-        if (isEventRoot) {
-            const modifyEvent = `MODIFY_${eventType}`;
+        if (meta.isEventRoot) {
+            const modifyEvent = meta.modifyEvent;
             const modifyTriggers = this.queueTriggers(modifyEvent, payload);
             if (modifyTriggers > 0) {
-                log(this.state, `[EVENT BUS] ⚡ Stack resolved immediately for ${modifyEvent}.`);
+                if (!silent) {
+                    log(this.state, `[EVENT BUS] ⚡ Stack resolved immediately for ${modifyEvent}.`);
+                }
                 const modifyCancelled = this.processStack(modifyTriggers, modifyEvent);
                 if (modifyCancelled || (payload && payload.cancelled)) {
                     if (payload) payload.cancelled = true;
@@ -213,68 +352,253 @@ export class GameEngine {
         let rootEventCancelled = false;
 
         if (addedTriggers > 0) {
-            log(this.state, `[EVENT BUS] ⚡ Stack resolved immediately for ${eventType}.`);
+            if (!silent) {
+                log(this.state, `[EVENT BUS] ⚡ Stack resolved immediately for ${eventType}.`);
+            }
             rootEventCancelled = this.processStack(addedTriggers, eventType);
         }
 
-        const isCancelled = !isUninterruptibleLifecycleEvent && (rootEventCancelled || !!(payload && payload.cancelled));
+        const isCancelled = !meta.isUninterruptibleLifecycleEvent && (rootEventCancelled || !!(payload && payload.cancelled));
         if (isCancelled && payload) payload.cancelled = true;
-        if (isCancelled) log(this.state, `[EVENT BUS] 🛑 Event ${eventType} was CANCELLED.`);
+        if (!silent && isCancelled) log(this.state, `[EVENT BUS] 🛑 Event ${eventType} was CANCELLED.`);
 
         return { cancelled: isCancelled };
     }
 
-    queueTriggers(eventType, payload) {
-        const triggers = [];
-        const checkedEntities = new Set();
-
-        if (payload) {
-            if (payload.source) this._evaluateTriggerMatch(payload.source, payload.source.ownerId || getOwnerId(this.state, payload.source), eventType, payload, checkedEntities, triggers);
-            if (payload.target) this._evaluateTriggerMatch(payload.target, payload.target.ownerId || getOwnerId(this.state, payload.target), eventType, payload, checkedEntities, triggers);
+    _hasMatchingBoardListenerScope(ent, allowHost) {
+        const abilities = ent?.abilities;
+        if (!abilities || abilities.length === 0) return false;
+        for (let i = 0; i < abilities.length; i++) {
+            const scope = abilities[i]?.triggerScope;
+            if (!scope || scope === 'PERSONAL') continue;
+            if (scope === 'HOST') {
+                if (allowHost) return true;
+            } else {
+                return true;
+            }
         }
+        return false;
+    }
 
-        for (const pId of ['player1', 'player2']) {
-            const player = this.state.players[pId];
-            for (const line of LINES) {
-                if (!player.lines[line]) continue;
-                for (const unit of player.lines[line]) {
-                    this._evaluateTriggerMatch(unit, pId, eventType, payload, checkedEntities, triggers);
-                    if (unit.attachments) {
-                        unit.attachments.forEach(att => this._evaluateTriggerMatch(att, pId, eventType, payload, checkedEntities, triggers));
+    _collectBoardNonPersonalListeners(checkedSourceId, checkedTargetId) {
+        let listeners = null;
+
+        for (let pi = 0; pi < DEFAULT_PLAYER_IDS.length; pi++) {
+            const pId = DEFAULT_PLAYER_IDS[pi];
+            const lines = this.state.players[pId]?.lines;
+            if (!lines) continue;
+
+            for (let li = 0; li < LINES.length; li++) {
+                const units = lines[LINES[li]];
+                if (!units || units.length === 0) continue;
+
+                for (let ui = 0; ui < units.length; ui++) {
+                    const unit = units[ui];
+                    const uid = unit?.instanceId;
+                    if (uid && uid !== checkedSourceId && uid !== checkedTargetId) {
+                        if (this._hasMatchingBoardListenerScope(unit, false)) {
+                            if (!listeners) listeners = [];
+                            listeners.push(unit, pId);
+                        }
+                    }
+                    const atts = unit?.attachments;
+                    if (atts && atts.length > 0) {
+                        const hostIsEventParticipant = Boolean(
+                            uid && (uid === checkedSourceId || uid === checkedTargetId)
+                        );
+                        for (let ai = 0; ai < atts.length; ai++) {
+                            const att = atts[ai];
+                            const aid = att?.instanceId;
+                            if (aid && aid !== checkedSourceId && aid !== checkedTargetId) {
+                                if (this._hasMatchingBoardListenerScope(att, hostIsEventParticipant)) {
+                                    if (!listeners) listeners = [];
+                                    listeners.push(att, pId);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        if (this.state.equator) {
-            for (const item of this.state.equator) {
-                this._evaluateTriggerMatch(item, item.ownerId || this.state.activePlayerId, eventType, payload, checkedEntities, triggers);
+        const equator = this.state.equator;
+        if (equator && equator.length > 0) {
+            const activePlayerId = this.state.activePlayerId;
+            for (let i = 0; i < equator.length; i++) {
+                const item = equator[i];
+                const iid = item?.instanceId;
+                if (iid && iid !== checkedSourceId && iid !== checkedTargetId) {
+                    if (this._hasMatchingBoardListenerScope(item, false)) {
+                        if (!listeners) listeners = [];
+                        listeners.push(item, item.ownerId || activePlayerId);
+                    }
+                }
             }
         }
 
-        if (triggers.length === 0) return 0;
-
-        triggers.sort((a, b) => {
-            if (a.owner === this.state.activePlayerId && b.owner !== this.state.activePlayerId) return -1;
-            if (a.owner !== this.state.activePlayerId && b.owner === this.state.activePlayerId) return 1;
-            return 0;
-        });
-
-        let addedCount = 0;
-        triggers.reverse().forEach(t => {
-            this.stack.push(t);
-            addedCount++;
-        });
-
-        return addedCount;
+        return listeners;
     }
 
-    _triggerMatchesEvent(trigger, eventType, ownerId, payload) {
-        if (!trigger || !eventType) return false;
+    _queueTriggersWithListeners(eventType, meta, payload, checkedSourceId, checkedTargetId, listeners) {
+        let triggers = null;
 
-        const cleanTrig = String(trigger).toUpperCase();
-        const cleanEvt = String(eventType).toUpperCase();
+        if (checkedSourceId) {
+            const src = payload.source;
+            triggers = this._evaluateTriggerMatch(
+                src,
+                src.ownerId || getOwnerId(this.state, src),
+                eventType,
+                meta,
+                payload,
+                triggers
+            );
+        }
+        if (checkedTargetId) {
+            const tgt = payload.target;
+            triggers = this._evaluateTriggerMatch(
+                tgt,
+                tgt.ownerId || getOwnerId(this.state, tgt),
+                eventType,
+                meta,
+                payload,
+                triggers
+            );
+        }
 
+        if (listeners) {
+            for (let i = 0; i < listeners.length; i += 2) {
+                triggers = this._evaluateTriggerMatch(
+                    listeners[i],
+                    listeners[i + 1],
+                    eventType,
+                    meta,
+                    payload,
+                    triggers
+                );
+            }
+        }
+
+        if (!triggers || triggers.length === 0) return 0;
+
+        if (triggers.length > 1) {
+            const activePlayerId = this.state.activePlayerId;
+            triggers.sort((a, b) => {
+                if (a.owner === activePlayerId && b.owner !== activePlayerId) return -1;
+                if (a.owner !== activePlayerId && b.owner === activePlayerId) return 1;
+                return 0;
+            });
+        }
+
+        for (let i = triggers.length - 1; i >= 0; i--) {
+            this.stack.push(triggers[i]);
+        }
+
+        return triggers.length;
+    }
+
+    queueTriggers(eventType, payload) {
+        const meta = getEventMeta(eventType);
+        let triggers = null;
+        let checkedSourceId = null;
+        let checkedTargetId = null;
+
+        if (payload) {
+            const src = payload.source;
+            if (src && src.instanceId) {
+                checkedSourceId = src.instanceId;
+                triggers = this._evaluateTriggerMatch(
+                    src,
+                    src.ownerId || getOwnerId(this.state, src),
+                    eventType,
+                    meta,
+                    payload,
+                    triggers
+                );
+            }
+            const tgt = payload.target;
+            if (tgt && tgt.instanceId && tgt.instanceId !== checkedSourceId) {
+                checkedTargetId = tgt.instanceId;
+                triggers = this._evaluateTriggerMatch(
+                    tgt,
+                    tgt.ownerId || getOwnerId(this.state, tgt),
+                    eventType,
+                    meta,
+                    payload,
+                    triggers
+                );
+            }
+        }
+
+        for (let pi = 0; pi < DEFAULT_PLAYER_IDS.length; pi++) {
+            const pId = DEFAULT_PLAYER_IDS[pi];
+            const player = this.state.players[pId];
+            if (!player?.lines) continue;
+
+            for (let li = 0; li < LINES.length; li++) {
+                const units = player.lines[LINES[li]];
+                if (!units || units.length === 0) continue;
+
+                for (let ui = 0; ui < units.length; ui++) {
+                    const unit = units[ui];
+                    const uid = unit?.instanceId;
+                    if (uid && uid !== checkedSourceId && uid !== checkedTargetId) {
+                        triggers = this._evaluateTriggerMatch(unit, pId, eventType, meta, payload, triggers);
+                    }
+                    const atts = unit?.attachments;
+                    if (atts && atts.length > 0) {
+                        for (let ai = 0; ai < atts.length; ai++) {
+                            const att = atts[ai];
+                            const aid = att?.instanceId;
+                            if (aid && aid !== checkedSourceId && aid !== checkedTargetId) {
+                                triggers = this._evaluateTriggerMatch(att, pId, eventType, meta, payload, triggers);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const equator = this.state.equator;
+        if (equator && equator.length > 0) {
+            for (let i = 0; i < equator.length; i++) {
+                const item = equator[i];
+                const iid = item?.instanceId;
+                if (iid && iid !== checkedSourceId && iid !== checkedTargetId) {
+                    triggers = this._evaluateTriggerMatch(
+                        item,
+                        item.ownerId || this.state.activePlayerId,
+                        eventType,
+                        meta,
+                        payload,
+                        triggers
+                    );
+                }
+            }
+        }
+
+        if (!triggers || triggers.length === 0) return 0;
+
+        if (triggers.length > 1) {
+            const activePlayerId = this.state.activePlayerId;
+            triggers.sort((a, b) => {
+                if (a.owner === activePlayerId && b.owner !== activePlayerId) return -1;
+                if (a.owner !== activePlayerId && b.owner === activePlayerId) return 1;
+                return 0;
+            });
+        }
+
+        for (let i = triggers.length - 1; i >= 0; i--) {
+            this.stack.push(triggers[i]);
+        }
+
+        return triggers.length;
+    }
+
+    _triggerMatchesEvent(trigger, cleanEvt, ownerId, payload) {
+        if (!trigger) return false;
+        if (trigger === cleanEvt) return true;
+
+        const cleanTrig = getUpperTrigger(trigger);
         if (cleanTrig === cleanEvt) return true;
 
         if ((cleanTrig === 'COMBAT_ENDED' && cleanEvt === 'ON_COMBAT_ENDED') ||
@@ -285,41 +609,69 @@ export class GameEngine {
         if (!payload?.playerId) return false;
 
         if (cleanTrig.startsWith('OWN_TURN_')) {
-            return cleanTrig.replace('OWN_', '') === cleanEvt && payload.playerId === ownerId;
+            return cleanTrig.slice(4) === cleanEvt && payload.playerId === ownerId;
         }
         if (cleanTrig.startsWith('OPP_TURN_')) {
-            return cleanTrig.replace('OPP_', '') === cleanEvt && payload.playerId !== ownerId;
+            return cleanTrig.slice(4) === cleanEvt && payload.playerId !== ownerId;
         }
 
         return false;
     }
 
-    _evaluateTriggerMatch(ent, ownerId, eventType, payload, checkedEntities, triggers) {
-        if (!ent || !ent.instanceId || checkedEntities.has(ent.instanceId)) return;
-        checkedEntities.add(ent.instanceId);
+    _evaluateTriggerMatch(ent, ownerId, eventType, meta, payload, triggers) {
+        // Backwards-compatibility if called directly by external code with 6-arg legacy signature
+        if (meta instanceof Set) {
+            const checkedEntities = meta;
+            const legacyPayload = payload;
+            const legacyTriggers = triggers;
+            if (!ent || !ent.instanceId || checkedEntities.has(ent.instanceId)) return legacyTriggers;
+            checkedEntities.add(ent.instanceId);
+            this._evaluateTriggerMatch(ent, ownerId, eventType, getEventMeta(eventType), legacyPayload, legacyTriggers);
+            return legacyTriggers;
+        }
 
-        let abilitiesToCheck = ent.abilities || [];
+        if (!ent || !ent.instanceId) return triggers;
+
+        let abilitiesToCheck = ent.abilities;
         if (payload) {
-            if (payload.source && payload.source.instanceId === ent.instanceId && payload._lkiSourceAbilities) {
+            if (payload._lkiSourceAbilities && payload.source?.instanceId === ent.instanceId) {
                 abilitiesToCheck = payload._lkiSourceAbilities;
-            }
-            if (payload.target && payload.target.instanceId === ent.instanceId && payload._lkiTargetAbilities) {
+            } else if (payload._lkiTargetAbilities && payload.target?.instanceId === ent.instanceId) {
                 abilitiesToCheck = payload._lkiTargetAbilities;
             }
         }
 
-        if (!abilitiesToCheck || abilitiesToCheck.length === 0) return;
+        if (!abilitiesToCheck || abilitiesToCheck.length === 0) return triggers;
 
-        const isCombatEnded = eventType.includes('COMBAT_ENDED');
+        const cleanEvt = meta.cleanEvt;
+        const isCombatEnded = meta.isCombatEnded;
+        const isPhaseEvent = meta.isPhaseEvent;
+        const isPassive = meta.isPassive;
+        const suppressDebug = Boolean(this.debugConfig?.suppressAll || this.state?.isReconstructing);
 
-        for (const ability of abilitiesToCheck) {
-            const allTriggers = [ability.trigger, ...(ability.additionalTriggers || [])];
+        for (let i = 0; i < abilitiesToCheck.length; i++) {
+            const ability = abilitiesToCheck[i];
+            if (!ability) continue;
 
-            const matchedTrigger = allTriggers.find(trigger => this._triggerMatchesEvent(trigger, eventType, ownerId, payload));
+            // Fast path: check primary trigger without allocating `[trigger, ...additionalTriggers]`
+            let matchedTrigger = null;
+            if (this._triggerMatchesEvent(ability.trigger, cleanEvt, ownerId, payload)) {
+                matchedTrigger = ability.trigger;
+            } else if (ability.additionalTriggers && ability.additionalTriggers.length > 0) {
+                for (let ti = 0; ti < ability.additionalTriggers.length; ti++) {
+                    const extra = ability.additionalTriggers[ti];
+                    if (this._triggerMatchesEvent(extra, cleanEvt, ownerId, payload)) {
+                        matchedTrigger = extra;
+                        break;
+                    }
+                }
+            }
             if (!matchedTrigger) continue;
 
-            const isWatched = this._isWatched(ability.abilityId, ent.instanceId);
-            const shouldLog = (this.debugConfig?.enableNearMisses || isWatched) && !this.debugConfig?.suppressAll;
+            const shouldLog = !suppressDebug && (
+                this.debugConfig?.enableNearMisses ||
+                this._isWatched(ability.abilityId, ent.instanceId)
+            );
 
             if (this.activeChainAbilities.has(ability.instanceId)) {
                 if (shouldLog) this._logNearMiss(ability, ent, 'Active chain loop prevented execution');
@@ -332,39 +684,28 @@ export class GameEngine {
 
             if (
                 scope === 'GLOBAL' &&
-                isZoneMovementEvent(eventType) &&
+                meta.isZoneMovement &&
                 payload?.target?.instanceId === ent.instanceId
             ) {
                 if (shouldLog) this._logNearMiss(ability, ent, 'Global listener cannot trigger from its own zone-movement event');
                 continue;
             }
 
-            let isPassive = false;
-            let isPhaseEvent = eventType.includes('TURN_') || eventType === 'GAME_STARTING';
-            let foundPassiveType = null;
-
-            for (const manifest of [
-                ...Object.values(ACTION_MANIFEST),
-                ...Object.values(EVENT_MANIFEST)
-            ]) {
-                if (manifest.passiveType && (eventType === manifest.passiveType || eventType.endsWith(`_${manifest.passiveType}`))) {
-                    isPassive = true;
-                    foundPassiveType = manifest.passiveType;
-                    break;
-                }
-            }
-
-            let eventEntity = null;
-            if (payload && !isPhaseEvent) {
-                eventEntity = isPassive ? payload.target : payload.source;
-            }
+            const eventEntity = (payload && !isPhaseEvent)
+                ? (isPassive ? payload.target : payload.source)
+                : null;
 
             if (eventType === 'ON_BE_PLAYED' && (ent.type === 'spell' || ent.type === 'boon')) {
-                const playAbilities = abilitiesToCheck.filter(a =>
-                    a.trigger === 'ON_BE_PLAYED' || a.additionalTriggers?.includes('ON_BE_PLAYED')
-                );
+                let playAbilityCount = 0;
+                for (let pi = 0; pi < abilitiesToCheck.length; pi++) {
+                    const a = abilitiesToCheck[pi];
+                    if (a && (a.trigger === 'ON_BE_PLAYED' || a.additionalTriggers?.includes('ON_BE_PLAYED'))) {
+                        playAbilityCount++;
+                        if (playAbilityCount > 1) break;
+                    }
+                }
 
-                if (playAbilities.length > 1 && payload?.eventContext?.chosenAbilityId !== ability.abilityId) {
+                if (playAbilityCount > 1 && payload?.eventContext?.chosenAbilityId !== ability.abilityId) {
                     if (shouldLog) this._logNearMiss(ability, ent, `Ability was not the selected option for this spell/boon.`);
                     continue;
                 }
@@ -373,9 +714,10 @@ export class GameEngine {
             if (payload) {
                 if (scope === 'PERSONAL') {
                     if (isPhaseEvent) {
-                        if (matchedTrigger?.startsWith('OWN_TURN_')) {
+                        const upperMatched = getUpperTrigger(matchedTrigger);
+                        if (upperMatched.startsWith('OWN_TURN_')) {
                             if (payload.playerId !== ownerId) { isValid = false; rejectReason = 'Not own turn'; }
-                        } else if (matchedTrigger?.startsWith('OPP_TURN_')) {
+                        } else if (upperMatched.startsWith('OPP_TURN_')) {
                             if (payload.playerId === ownerId) { isValid = false; rejectReason = 'Not opponent turn'; }
                         } else if (payload.playerId && payload.playerId !== ownerId) {
                             isValid = false; rejectReason = 'Player ID mismatch for turn event';
@@ -390,7 +732,9 @@ export class GameEngine {
                     } else {
                         if (!eventEntity || eventEntity.instanceId !== ent.instanceId) {
                             isValid = false;
-                            rejectReason = `Personal scope mismatch (Event Entity: ${eventEntity?.name || eventEntity?.instanceId || 'None'})`;
+                            if (shouldLog) {
+                                rejectReason = `Personal scope mismatch (Event Entity: ${eventEntity?.name || eventEntity?.instanceId || 'None'})`;
+                            }
                         }
                     }
                 } else if (scope === 'GLOBAL') {
@@ -401,9 +745,18 @@ export class GameEngine {
                         } else {
                             const qt = ability.activation?.quickTargeting;
                             const pool = this.findEntitiesInScope(qt, ownerId, true);
-                            if (!pool.some(p => p.instanceId === eventEntity?.instanceId)) {
+                            let inScope = false;
+                            for (let si = 0; si < pool.length; si++) {
+                                if (pool[si].instanceId === eventEntity.instanceId) {
+                                    inScope = true;
+                                    break;
+                                }
+                            }
+                            if (!inScope) {
                                 isValid = false;
-                                rejectReason = `Event entity '${eventEntity.name}' not in Global QuickTargeting scope`;
+                                if (shouldLog) {
+                                    rejectReason = `Event entity '${eventEntity.name}' not in Global QuickTargeting scope`;
+                                }
                             }
                         }
                     }
@@ -412,7 +765,9 @@ export class GameEngine {
                         const loc = findEntityLocation(this, ent);
                         if (!loc || loc.zone !== 'attachment' || !loc.host || !eventEntity || eventEntity.instanceId !== loc.host.instanceId) {
                             isValid = false;
-                            rejectReason = `Host scope mismatch (Host: ${loc?.host?.name}, Event Entity: ${eventEntity?.name})`;
+                            if (shouldLog) {
+                                rejectReason = `Host scope mismatch (Host: ${loc?.host?.name}, Event Entity: ${eventEntity?.name})`;
+                            }
                         }
                     }
                 }
@@ -420,7 +775,7 @@ export class GameEngine {
 
             // Orient payload so self is source and opponent is target for COMBAT_ENDED
             let triggerPayload = payload;
-            if (isCombatEnded && payload) {
+            if (isValid && isCombatEnded && payload) {
                 const isTarget = payload.target && payload.target.instanceId === ent.instanceId;
                 if (isTarget) {
                     triggerPayload = {
@@ -445,7 +800,6 @@ export class GameEngine {
                     if (triggerPayload.target?.instanceId === evalEntity.instanceId) evalLKI = triggerPayload._lkiTargetAbilities;
                 }
 
-                // Explicitly pass ability.paramX to evaluateLogicTree
                 if (!this.evaluateLogicTree(ability.activation.logicTree, evalEntity, ent, triggerPayload, evalLKI, ability.paramX)) {
                     isValid = false;
                     rejectReason = 'LogicTree evaluated to false';
@@ -457,12 +811,16 @@ export class GameEngine {
                 continue;
             }
 
-            const eId = ent.instanceId || ent.id || 'none';
-            const sideLabel = isPassive ? `[Passive/Target Side: ${foundPassiveType}]` : `[Active/Source Side]`;
-            log(this.state, `    ↳ 🎯 Triggered '${ability.name}' abilityId=${ability.abilityId || 'unknown'} abilityInstanceId=${ability.instanceId || 'none'} on=${describeEntity(ent)} scope=${scope} event=${eventType} eventSource=${describeEntity(payload?.source)} eventTarget=${describeEntity(payload?.target)} eventEntity=${describeEntity(eventEntity)} ${sideLabel}`);
+            if (!this.state?.isReconstructing) {
+                const sideLabel = isPassive ? `[Passive/Target Side: ${meta.passiveType}]` : `[Active/Source Side]`;
+                log(this.state, `    ↳ 🎯 Triggered '${ability.name}' abilityId=${ability.abilityId || 'unknown'} abilityInstanceId=${ability.instanceId || 'none'} on=${describeEntity(ent)} scope=${scope} event=${eventType} eventSource=${describeEntity(payload?.source)} eventTarget=${describeEntity(payload?.target)} eventEntity=${describeEntity(eventEntity)} ${sideLabel}`);
+            }
 
+            if (!triggers) triggers = [];
             triggers.push({ owner: ownerId || this.state.activePlayerId, source: ent, ability, payload: triggerPayload });
         }
+
+        return triggers;
     }
 
     processStack(count, originatingEvent = null) {
@@ -472,13 +830,16 @@ export class GameEngine {
         this.processingDepth = (this.processingDepth || 0) + depthDelta;
         let rootEventCancelled = false;
         const isUninterruptibleLifecycleEvent = originatingEvent === 'GAME_STARTING';
+        const silent = Boolean(this.state?.isReconstructing);
 
         while (count > 0 && this.stack.length > 0) {
             const frame = this.stack.pop();
             count--;
 
             if (!isUninterruptibleLifecycleEvent && frame.payload && (frame.payload.cancelled || frame.payload.eventContext?.cancelled)) {
-                log(this.state, `[Engine] Skipping trigger '${frame.ability.name}' because event cancelled.`);
+                if (!silent) {
+                    log(this.state, `[Engine] Skipping trigger '${frame.ability.name}' because event cancelled.`);
+                }
                 rootEventCancelled = true;
                 continue;
             }
@@ -491,6 +852,7 @@ export class GameEngine {
             if (livePayload?.eventContext && rootEventCancelled) {
                 livePayload.eventContext.cancelled = true;
                 livePayload.cancelled = true;
+                this.activeChainAbilities.delete(frame.ability.instanceId);
                 continue;
             }
 
@@ -512,11 +874,25 @@ export class GameEngine {
     }
 
     executeAbility(ability, source, eventPayload, ownerId, originatingEvent = null) {
+        const silent = Boolean(this.state?.isReconstructing);
+        const isSim = Boolean(this.state?.simulation);
+
+        if (isSim && source?._cowPile) {
+            const loc = findEntityLocation(this, source);
+            const fresh = EngineUtils.cloneEntityFast(source, null);
+            fresh._cowPile = false;
+            if (loc && loc.array) loc.array[loc.index] = fresh;
+            source = fresh;
+        }
+
         if (ability === 'native_attack' || ability?.abilityId === 'native_attack') {
             if (source) {
                 source.attackedThisTurn = true;
-                if (source.attachments) {
-                    source.attachments.forEach(att => { att.attackedThisTurn = true; });
+                const atts = source.attachments;
+                if (atts) {
+                    for (let i = 0; i < atts.length; i++) {
+                        atts[i].attackedThisTurn = true;
+                    }
                 }
             }
             ability = {
@@ -525,14 +901,19 @@ export class GameEngine {
                 name: 'Attack',
                 trigger: 'MANUAL',
                 cost: getAttackCost(this.state, source),
-                effects: [{ targetMethod: 'EVENT_TARGET', payloads: [{ type: 'ATTACK' }] }]
+                effects: NATIVE_ATTACK_EFFECTS
             };
         }
 
-        log(this.state, `  ▶ [ABILITY] '${ability.name}' abilityId=${ability.abilityId || 'unknown'} abilityInstanceId=${ability.instanceId || 'none'} from=${describeEntity(source)} trigger=${ability.trigger || 'unknown'} eventSource=${describeEntity(eventPayload?.source)} eventTarget=${describeEntity(eventPayload?.target)}`);
+        if (!silent) {
+            log(this.state, `  ▶ [ABILITY] '${ability.name}' abilityId=${ability.abilityId || 'unknown'} abilityInstanceId=${ability.instanceId || 'none'} from=${describeEntity(source)} trigger=${ability.trigger || 'unknown'} eventSource=${describeEntity(eventPayload?.source)} eventTarget=${describeEntity(eventPayload?.target)}`);
+        }
+
         try {
             if (!ability.effects || !Array.isArray(ability.effects)) {
-                warn(this.state, `[Engine] Ability '${ability.name}' has no effects array. Skipping.`);
+                if (!silent) {
+                    warn(this.state, `[Engine] Ability '${ability.name}' has no effects array. Skipping.`);
+                }
                 return;
             }
 
@@ -543,46 +924,47 @@ export class GameEngine {
                 return;
             }
 
-            // Log structured activation metadata only after trigger limits, readiness, and resource costs pass
             const prevLogDepth = this._logDepth || 0;
             const logsAbilityFrame = ability.abilityId !== 'native_attack';
             if (logsAbilityFrame) {
-                const depth = prevLogDepth;
-                const eventTag = originatingEvent || ability.trigger || 'unknown';
-                const isTurnStarting = eventTag === 'TURN_STARTING';
-                const isAutoUpkeep = isTurnStarting || eventTag === 'GAME_STARTING';
-                const isManual = eventTag === 'MANUAL' || ability.trigger === 'MANUAL';
-                const actor = ownerId === 'player1' ? 'PLAYER1' : (ownerId === 'player2' ? 'PLAYER2' : 'SYSTEM');
-                const actorName = this.state.players?.[ownerId]?.name || (ownerId === 'player1' ? 'Player 1' : 'Opponent');
-                const turn = this.state.turnNumber ?? this.state.turn ?? 1;
-                const costLabel = paymentResult.costLabel || '';
+                if (!isSim) {
+                    const depth = prevLogDepth;
+                    const eventTag = originatingEvent || ability.trigger || 'unknown';
+                    const isTurnStarting = eventTag === 'TURN_STARTING';
+                    const isAutoUpkeep = isTurnStarting || eventTag === 'GAME_STARTING';
+                    const isManual = eventTag === 'MANUAL' || ability.trigger === 'MANUAL';
+                    const actor = ownerId === 'player1' ? 'PLAYER1' : (ownerId === 'player2' ? 'PLAYER2' : 'SYSTEM');
+                    const actorName = this.state.players?.[ownerId]?.name || (ownerId === 'player1' ? 'Player 1' : 'Opponent');
+                    const turn = this.state.turnNumber ?? this.state.turn ?? 1;
+                    const costLabel = paymentResult.costLabel || '';
 
-                this.state.history_log.push({
-                    text: `✨ ${source.name || 'Entity'} ${isManual ? 'used' : 'triggered'} '${ability.name}'${costLabel ? ` (${costLabel})` : ''}.`,
-                    depth,
-                    turn,
-                    actor,
-                    actorName,
-                    type: 'ABILITY',
-                    sourceCard: {
-                        instanceId: source.instanceId,
-                        id: source.id,
-                        cardId: source.cardId,
-                        name: source.name || 'Entity',
-                        type: source.type,
-                        tribe: source.tribe
-                    },
-                    abilityId: ability.abilityId,
-                    abilityName: ability.name,
-                    triggerEvent: eventTag,
-                    summary: isManual ? 'used' : 'triggered',
-                    badge: costLabel,
-                    badgeTone: 'neutral',
-                    costPaid: paymentResult.costPaid,
-                    isSubEvent: depth > 0 && !isAutoUpkeep,
-                    isUpkeep: isAutoUpkeep,
-                    _isTurnStartTrigger: isTurnStarting
-                });
+                    this.state.history_log.push({
+                        text: `✨ ${source.name || 'Entity'} ${isManual ? 'used' : 'triggered'} '${ability.name}'${costLabel ? ` (${costLabel})` : ''}.`,
+                        depth,
+                        turn,
+                        actor,
+                        actorName,
+                        type: 'ABILITY',
+                        sourceCard: {
+                            instanceId: source.instanceId,
+                            id: source.id,
+                            cardId: source.cardId,
+                            name: source.name || 'Entity',
+                            type: source.type,
+                            tribe: source.tribe
+                        },
+                        abilityId: ability.abilityId,
+                        abilityName: ability.name,
+                        triggerEvent: eventTag,
+                        summary: isManual ? 'used' : 'triggered',
+                        badge: costLabel,
+                        badgeTone: 'neutral',
+                        costPaid: paymentResult.costPaid,
+                        isSubEvent: depth > 0 && !isAutoUpkeep,
+                        isUpkeep: isAutoUpkeep,
+                        _isTurnStartTrigger: isTurnStarting
+                    });
+                }
                 this._logDepth = prevLogDepth + 1;
             }
 
@@ -607,9 +989,13 @@ export class GameEngine {
 
     _formatTribeLabel(tribeKey) {
         if (!tribeKey) return '';
-        const match = this.state.tribeCatalog?.find(
-            tc => tc.id?.toLowerCase() === String(tribeKey).toLowerCase() || tc.name?.toLowerCase() === String(tribeKey).toLowerCase()
-        );
+        const tribeMap = this.state.tribeCatalog ? getCatalogTribeMap(this.state.tribeCatalog) : null;
+        const lower = String(tribeKey).toLowerCase();
+        const match = tribeMap
+            ? tribeMap.get(lower)
+            : this.state.tribeCatalog?.find(
+                tc => tc.id?.toLowerCase() === lower || tc.name?.toLowerCase() === lower
+            );
         if (match?.name) return match.name;
         return String(tribeKey)
             .replace(/^tribe_/i, '')
@@ -621,11 +1007,15 @@ export class GameEngine {
     _checkAndPayCost(ability, source, ownerId, eventPayload) {
         const abilityKey = ability.instanceId;
         const limit = ability.triggerLimit || 'UNLIMITED';
+        const isSim = Boolean(this.state?.simulation);
 
         const previousUses = this.state.abilityUses?.[abilityKey] || 0;
 
-        const isWatched = this._isWatched(ability.abilityId, source.instanceId);
-        const shouldLog = (this.debugConfig?.enableNearMisses || isWatched) && !this.debugConfig?.suppressAll;
+        const suppressDebug = Boolean(this.debugConfig?.suppressAll || this.state?.isReconstructing);
+        const shouldLog = !suppressDebug && (
+            this.debugConfig?.enableNearMisses ||
+            this._isWatched(ability.abilityId, source.instanceId)
+        );
 
         if (limit === 'ONCE_PER_ROUND' && previousUses >= 1) {
             if (shouldLog) this._logNearMiss(ability, source, `Limit reached (${limit})`);
@@ -639,14 +1029,18 @@ export class GameEngine {
         const p = this.state.players[ownerId];
         const cost = ability.cost || {};
 
-        let currentReadiness = Number(source.readiness);
-        if (isNaN(currentReadiness)) currentReadiness = 0;
-
-        const loc = findEntityLocation(this, source);
-        const isHandAct = ability.passiveFlags?.includes('ACTIVATE_FROM_HAND') && loc && ['hand', 'discard', 'deck'].includes(loc.zone);
+        // Short-circuit ACTIVATE_FROM_HAND before scanning all zones via findEntityLocation
+        let isHandAct = false;
+        if (ability.passiveFlags && ability.passiveFlags.includes('ACTIVATE_FROM_HAND')) {
+            const loc = findEntityLocation(this, source);
+            isHandAct = Boolean(loc && (loc.zone === 'hand' || loc.zone === 'discard' || loc.zone === 'deck'));
+        }
 
         if (ability.trigger === 'MANUAL' && !checkReadinessAffordability(this.state, source, cost, abilityKey, isHandAct)) {
-            if (shouldLog) this._logNearMiss(ability, source, `Insufficient readiness (${currentReadiness})`);
+            if (shouldLog) {
+                const currentReadiness = Number.isNaN(Number(source.readiness)) ? 0 : Number(source.readiness);
+                this._logNearMiss(ability, source, `Insufficient readiness (${currentReadiness})`);
+            }
             return false;
         }
 
@@ -656,7 +1050,7 @@ export class GameEngine {
         const payment = evaluatePayment(this.state, p, source, cost, escalateAmount, false);
         if (!payment.success) {
             if (shouldLog) this._logNearMiss(ability, source, `Could not afford trigger cost`);
-            if (ability.trigger !== 'MANUAL') {
+            if (!isSim && ability.trigger !== 'MANUAL') {
                 const depth = this._logDepth || 0;
                 const actor = ownerId === 'player1' ? 'PLAYER1' : (ownerId === 'player2' ? 'PLAYER2' : 'SYSTEM');
                 const actorName = this.state.players?.[ownerId]?.name || (ownerId === 'player1' ? 'Player 1' : 'Opponent');
@@ -708,7 +1102,20 @@ export class GameEngine {
             source.readiness = Math.max(getReadinessFloor(this.state, source), source.readiness);
         }
 
-        payCost(this.state, p, source, cost, escalateAmount, false);
+        // Apply already-evaluated payment directly instead of re-running evaluatePayment via payCost
+        if (payment.carnieDeduct > 0 && p.resources['Carnie']) {
+            p.resources['Carnie'].current -= payment.carnieDeduct;
+        }
+        if (payment.tribeDeduct > 0 && p.resources[payment.entityTribe]) {
+            p.resources[payment.entityTribe].current -= payment.tribeDeduct;
+        }
+        if (payment.pCost > 0 && source) {
+            source.power -= payment.pCost;
+        }
+
+        if (isSim) {
+            return { success: true, costLabel: '', costPaid: null };
+        }
 
         const tribeLabel = this._formatTribeLabel(payment.entityTribe);
         const costParts = [];
@@ -761,7 +1168,7 @@ export class GameEngine {
             if (canTargetEnemy && zones.some(zone => ['HAND', 'DECK'].includes(String(zone).toUpperCase()))) return null;
 
             const playersToCheck = alignments.length === 0 || alignments.includes('ANY')
-                ? ['player1', 'player2']
+                ? DEFAULT_PLAYER_IDS
                 : [
                     ...(alignments.includes('FRIENDLY') ? [callingPlayerId] : []),
                     ...(alignments.includes('ENEMY') ? [callingPlayerId === 'player1' ? 'player2' : 'player1'] : [])
@@ -771,7 +1178,7 @@ export class GameEngine {
                 const player = this.state.players?.[playerId];
                 if (!player) return true;
                 if (zoneNames.includes('field') && !player.lines) return true;
-                return ['hand', 'deck', 'discard', 'banish'].some(zone => zoneNames.includes(zone) && !Array.isArray(player[zone]));
+                return PILE_NAMES.some(zone => zoneNames.includes(zone) && !Array.isArray(player[zone]));
             })) return null;
 
             const candidates = this.findEntitiesInScope(group.quickTargeting, callingPlayerId, false);
@@ -779,7 +1186,7 @@ export class GameEngine {
                 return candidates.filter(candidate =>
                     this.evaluateLogicTree(group.logicTree, candidate, source, eventPayload, null, ability.paramX)
                 ).length;
-            } catch (error) {
+            } catch {
                 return null;
             }
         };
@@ -787,15 +1194,28 @@ export class GameEngine {
         return isUndoable(this.state, ability, { getDrawTargetPool, getRandomTargetCount });
     }
 
-    _resolvePayloads(ability, source, eventPayload, ownerId, lockedTargets, originatingEvent) {
-        ability.effects.forEach((group, index) => {
-            if (!group || !Array.isArray(group.payloads) || group.payloads.length === 0) return;
+    _resolvePayloads(ability, source, eventPayload, ownerId, lockedTargets) {
+        const effects = ability.effects;
+        for (let index = 0; index < effects.length; index++) {
+            const group = effects[index];
+            if (!group || !Array.isArray(group.payloads) || group.payloads.length === 0) continue;
 
             let targets = lockedTargets[index] || [];
 
             if (group.targetMethod?.startsWith('AUTO_')) {
-                let pool = this.findEntitiesInScope(group.quickTargeting, ownerId, false);
-                pool = pool.filter(ent => this.evaluateLogicTree(group.logicTree, ent, source, eventPayload, null, ability.paramX));
+                const rawPool = this.findEntitiesInScope(group.quickTargeting, ownerId, false);
+                let pool;
+                if (group.logicTree) {
+                    pool = [];
+                    for (let i = 0; i < rawPool.length; i++) {
+                        const ent = rawPool[i];
+                        if (this.evaluateLogicTree(group.logicTree, ent, source, eventPayload, null, ability.paramX)) {
+                            pool.push(ent);
+                        }
+                    }
+                } else {
+                    pool = rawPool;
+                }
 
                 let targetCount = group.targetCountIsX
                     ? (ability.paramX !== undefined && ability.paramX !== null ? ability.paramX : (eventPayload?.paramX ?? 1))
@@ -807,7 +1227,7 @@ export class GameEngine {
                 else if (group.targetMethod === 'AUTO_RANDOM') {
                     if (pool.length > 1) {
                         this.state._irreversibleActionOccurred = true;
-                        targets = prandomShuffle(this.state, [...pool]).slice(0, targetCount);
+                        targets = prandomShuffle(this.state, pool.slice()).slice(0, targetCount);
                     } else {
                         targets = pool.slice(0, targetCount);
                     }
@@ -816,20 +1236,24 @@ export class GameEngine {
                 else if (group.targetMethod === 'AUTO_LAST') targets = targetCount === 0 ? [] : pool.slice(-targetCount);
             }
 
-            for (const payload of group.payloads) {
+            for (let pi = 0; pi < group.payloads.length; pi++) {
+                const payload = group.payloads[pi];
                 if (payload.type === 'ATTACK' && source) {
                     source.attackedThisTurn = true;
-                    if (source.attachments) {
-                        source.attachments.forEach(att => { att.attackedThisTurn = true; });
+                    const atts = source.attachments;
+                    if (atts) {
+                        for (let ai = 0; ai < atts.length; ai++) {
+                            atts[ai].attackedThisTurn = true;
+                        }
                     }
                 }
 
                 const ActionClass = ACTION_REGISTRY[payload.type];
                 if (ActionClass) {
-                    for (const target of targets) {
-                        let currentTarget = target;
+                    for (let ti = 0; ti < targets.length; ti++) {
+                        let currentTarget = targets[ti];
 
-                        if (['ATTACH', 'ATTACH_TO'].includes(payload.type) && currentTarget.instanceId === source.instanceId) {
+                        if ((payload.type === 'ATTACH' || payload.type === 'ATTACH_TO') && currentTarget.instanceId === source.instanceId) {
                             if (eventPayload?.abilityTargetId) {
                                 const altTarget = resolveTargetById(this.state, eventPayload.abilityTargetId);
                                 if (altTarget) currentTarget = altTarget;
@@ -840,9 +1264,11 @@ export class GameEngine {
                         const actionPayload = { ...payload };
 
                         if (payload.invertRoles) {
-                            actionPayload.source = currentTarget; actionPayload.target = source;
+                            actionPayload.source = currentTarget;
+                            actionPayload.target = source;
                         } else {
-                            actionPayload.source = source; actionPayload.target = currentTarget;
+                            actionPayload.source = source;
+                            actionPayload.target = currentTarget;
                         }
 
                         actionPayload.actingPlayerId = ownerId;
@@ -857,54 +1283,78 @@ export class GameEngine {
                     }
                 }
             }
-        });
+        }
     }
 
     findEntitiesInScope(qt, callingPlayerId, includeAttachments = false) {
         const pool = [];
         const oppId = callingPlayerId === 'player1' ? 'player2' : 'player1';
 
-        let alignments = qt?.alignment || [];
-        if (alignments.length === 0) alignments = ['FRIENDLY', 'ENEMY'];
+        const alignments = qt?.alignment;
+        const checkFriendly = !alignments || alignments.length === 0 || alignments.includes('FRIENDLY') || alignments.includes('ANY');
+        const checkEnemy = !alignments || alignments.length === 0 || alignments.includes('ENEMY') || alignments.includes('ANY');
 
         const zones = qt?.zones || ['FIELD'];
-        const types = qt?.entityType || [];
+        const types = qt?.entityType;
 
-        const playersToCheck = [];
-        if (alignments.includes('FRIENDLY')) playersToCheck.push(callingPlayerId);
-        if (alignments.includes('ENEMY')) playersToCheck.push(oppId);
+        const includeField = zones.includes('FIELD');
+        const includeEquator = includeField || zones.includes('EQUATOR');
+        const includeHand = zones.includes('HAND');
+        const includeDeck = zones.includes('DECK');
+        const includeDiscard = zones.includes('DISCARD');
+        const includeBanish = zones.includes('BANISH');
 
-        playersToCheck.forEach(pId => {
+        const collectForPlayer = (pId) => {
             const p = this.state.players[pId];
-            if (zones.includes('FIELD')) {
-                for (const line of LINES) {
-                    if (p.lines[line]) {
-                        pool.push(...p.lines[line]);
-                        if (includeAttachments) {
-                            p.lines[line].forEach(u => { if (u.attachments) pool.push(...u.attachments); });
+            if (!p) return;
+
+            if (includeField && p.lines) {
+                for (let li = 0; li < LINES.length; li++) {
+                    const units = p.lines[LINES[li]];
+                    if (!units || units.length === 0) continue;
+                    for (let ui = 0; ui < units.length; ui++) {
+                        const u = units[ui];
+                        pool.push(u);
+                        if (includeAttachments && u.attachments && u.attachments.length > 0) {
+                            for (let ai = 0; ai < u.attachments.length; ai++) {
+                                pool.push(u.attachments[ai]);
+                            }
                         }
                     }
                 }
             }
-            if (zones.includes('FIELD') || zones.includes('EQUATOR')) {
-                if (this.state.equator) {
-                    this.state.equator.forEach(item => {
-                        const itemOwner = getOwnerId(this.state, item);
-                        if (itemOwner === pId) {
-                            pool.push(item);
-                        }
-                    });
+
+            if (includeEquator && this.state.equator && this.state.equator.length > 0) {
+                for (let ei = 0; ei < this.state.equator.length; ei++) {
+                    const item = this.state.equator[ei];
+                    if ((item.ownerId || getOwnerId(this.state, item)) === pId) {
+                        pool.push(item);
+                    }
                 }
             }
-            ['hand', 'deck', 'discard', 'banish'].forEach(z => {
-                if (zones.includes(z.toUpperCase())) {
-                    pool.push(...(z === 'deck' ? [...p[z]].reverse() : p[z]));
-                }
-            });
-        });
 
-        return pool.filter(ent => {
-            if (!types || types.length === 0) return true;
+            if (includeHand && p.hand) {
+                for (let i = 0; i < p.hand.length; i++) pool.push(p.hand[i]);
+            }
+            if (includeDeck && p.deck) {
+                for (let i = p.deck.length - 1; i >= 0; i--) pool.push(p.deck[i]);
+            }
+            if (includeDiscard && p.discard) {
+                for (let i = 0; i < p.discard.length; i++) pool.push(p.discard[i]);
+            }
+            if (includeBanish && p.banish) {
+                for (let i = 0; i < p.banish.length; i++) pool.push(p.banish[i]);
+            }
+        };
+
+        if (checkFriendly) collectForPlayer(callingPlayerId);
+        if (checkEnemy) collectForPlayer(oppId);
+
+        if (!types || types.length === 0) return pool;
+
+        const filtered = [];
+        for (let i = 0; i < pool.length; i++) {
+            const ent = pool[i];
             let entType = 'UNIT';
             if (ent.type === 'avatar') entType = 'AVATAR';
             else if (ent.type === 'equipment') entType = 'EQUIPMENT';
@@ -913,39 +1363,56 @@ export class GameEngine {
             else if (ent.type === 'boon') entType = 'BOON';
             else if (ent.type === 'buff') entType = 'BUFF';
             else if (ent.type === 'debuff') entType = 'DEBUFF';
-            return types.includes(entType);
-        });
+            if (types.includes(entType)) filtered.push(ent);
+        }
+        return filtered;
     }
 
     evaluateLogicTree(node, entity, source, eventPayload, lkiAbilities = null, paramX = null) {
         if (!node) return true;
 
-        // Resolve paramX with fallback chain: passed paramX -> source entity ability slot -> payload paramX
+        // Resolve paramX with fallback chain: passed paramX -> payload paramX -> source entity ability slot
         let resolvedParamX = paramX;
         if (resolvedParamX === null || resolvedParamX === undefined) {
             resolvedParamX = eventPayload?.paramX ?? eventPayload?.eventContext?.paramX ?? null;
         }
         if ((resolvedParamX === null || resolvedParamX === undefined) && source?.abilities) {
             const currentAbId = eventPayload?.sourceAbilityId || eventPayload?.eventContext?.abilityId;
-            const matchedAb = currentAbId
-                ? source.abilities.find(a => a.abilityId === currentAbId || a.id === currentAbId)
-                : source.abilities.find(a => a.paramX !== null && a.paramX !== undefined);
+            let matchedAb = null;
+            for (let i = 0; i < source.abilities.length; i++) {
+                const a = source.abilities[i];
+                if (currentAbId ? (a.abilityId === currentAbId || a.id === currentAbId) : (a.paramX !== null && a.paramX !== undefined)) {
+                    matchedAb = a;
+                    break;
+                }
+            }
             if (matchedAb && matchedAb.paramX !== undefined && matchedAb.paramX !== null) {
                 resolvedParamX = matchedAb.paramX;
             }
         }
 
         if (node.type === 'group') {
-            if (!node.children || node.children.length === 0) return true;
+            const children = node.children;
+            if (!children || children.length === 0) return true;
             if (node.logicalOperator === 'OR') {
-                return node.children.some(child => this.evaluateLogicTree(child, entity, source, eventPayload, lkiAbilities, resolvedParamX));
+                for (let i = 0; i < children.length; i++) {
+                    if (this.evaluateLogicTree(children[i], entity, source, eventPayload, lkiAbilities, resolvedParamX)) {
+                        return true;
+                    }
+                }
+                return false;
             } else {
-                return node.children.every(child => this.evaluateLogicTree(child, entity, source, eventPayload, lkiAbilities, resolvedParamX));
+                for (let i = 0; i < children.length; i++) {
+                    if (!this.evaluateLogicTree(children[i], entity, source, eventPayload, lkiAbilities, resolvedParamX)) {
+                        return false;
+                    }
+                }
+                return true;
             }
         } else if (node.type === 'condition') {
             const context = node.context || 'EVAL_TARGET';
             let targetEnt = entity;
-            let checkAttr = node.attribute;
+            const checkAttr = node.attribute;
             const getNumericConditionValue = () => {
                 if (node.valueIsX === true) {
                     if (resolvedParamX === null || resolvedParamX === undefined) return null;
@@ -958,13 +1425,17 @@ export class GameEngine {
             if (context === 'EVENT') {
                 if (checkAttr === 'eventAbility') {
                     const searchVal = String(node.value).toLowerCase();
-                    let abId = eventPayload?.grantedAbilityId || eventPayload?.sourceAbilityId || eventPayload?.abilityId || eventPayload?.eventContext?.abilityId;
+                    const abId = eventPayload?.grantedAbilityId || eventPayload?.sourceAbilityId || eventPayload?.abilityId || eventPayload?.eventContext?.abilityId;
 
                     let foundMatch = false;
                     if (abId) {
-                        if (abId.toLowerCase() === searchVal) foundMatch = true;
-                        else {
-                            const catAb = this.state.abilityCatalog?.find(ca => ca.abilityId === abId || ca.name?.toLowerCase() === abId.toLowerCase());
+                        const lowerAbId = abId.toLowerCase();
+                        if (lowerAbId === searchVal) foundMatch = true;
+                        else if (this.state.abilityCatalog) {
+                            const catIndex = getCatalogAbilityMap(this.state.abilityCatalog);
+                            const catAb = catIndex
+                                ? (catIndex.byId.get(abId) || catIndex.byLowerName.get(lowerAbId))
+                                : this.state.abilityCatalog.find(ca => ca.abilityId === abId || ca.name?.toLowerCase() === lowerAbId);
                             if (catAb && catAb.name?.toLowerCase() === searchVal) foundMatch = true;
                         }
                     }
@@ -972,8 +1443,8 @@ export class GameEngine {
                 }
 
                 if (checkAttr === 'isCombat') {
-                    let eventVal = (eventPayload?.isCombat || eventPayload?.eventContext?.isCombat) ? 'true' : 'false';
-                    const cmp = eventVal.toLowerCase() === String(node.value).toLowerCase();
+                    const eventVal = (eventPayload?.isCombat || eventPayload?.eventContext?.isCombat) ? 'true' : 'false';
+                    const cmp = eventVal === String(node.value).toLowerCase();
                     return node.operator === '==' ? cmp : !cmp;
                 }
 
@@ -1016,17 +1487,20 @@ export class GameEngine {
             }
 
             if (checkAttr === 'tribe') {
+                const tribeMap = this.state.tribeCatalog ? getCatalogTribeMap(this.state.tribeCatalog) : null;
                 const resolveTribeId = (val) => {
                     if (!val) return 'Generic';
                     const s = String(val).toLowerCase();
-                    if (this.state.tribeCatalog) {
+                    if (tribeMap) {
+                        const match = tribeMap.get(s);
+                        if (match) return match.id;
+                    } else if (this.state.tribeCatalog) {
                         const match = this.state.tribeCatalog.find(tc => tc.id.toLowerCase() === s || tc.name.toLowerCase() === s);
                         if (match) return match.id;
                     }
-                    if (s.startsWith('tribe_')) return s;
-                    return `tribe_${s}`;
+                    return s.startsWith('tribe_') ? s : `tribe_${s}`;
                 };
-                let tribeVal = resolveTribeId(targetEnt.tribe);
+                const tribeVal = resolveTribeId(targetEnt.tribe);
                 const compareVal = resolveTribeId(node.value);
                 return node.operator === '==' ? tribeVal === compareVal : tribeVal !== compareVal;
             }
@@ -1059,7 +1533,7 @@ export class GameEngine {
             else if (checkAttr === 'zone') {
                 const loc = findEntityLocation(this, targetEnt);
                 entVal = loc ? loc.zone.toUpperCase() : 'UNKNOWN';
-                if (['FRONT', 'MID', 'BACK', 'SHELTERED', 'SIDELINE', 'TAUNT', 'BODYGUARD', 'AVATAR'].includes(entVal)) {
+                if (FIELD_ZONE_UPPER_SET.has(entVal)) {
                     entVal = 'FIELD';
                 }
             }
@@ -1071,16 +1545,23 @@ export class GameEngine {
             else if (checkAttr === 'hasAbility') {
                 const searchVal = String(node.value).toLowerCase();
                 const abs = lkiAbilities || targetEnt.abilities || [];
-                const hasAb = abs.some(a => {
+                const catIndex = this.state.abilityCatalog ? getCatalogAbilityMap(this.state.abilityCatalog) : null;
+                let hasAb = false;
+                for (let i = 0; i < abs.length; i++) {
+                    const a = abs[i];
                     if (typeof a === 'string') {
-                        if (a.toLowerCase() === searchVal) return true;
-                        const catAb = this.state.abilityCatalog?.find(ca => ca.abilityId === a);
-                        return catAb && catAb.name && catAb.name.toLowerCase() === searchVal;
+                        if (a.toLowerCase() === searchVal) { hasAb = true; break; }
+                        const catAb = catIndex
+                            ? catIndex.byId.get(a)
+                            : this.state.abilityCatalog?.find(ca => ca.abilityId === a);
+                        if (catAb && catAb.name && catAb.name.toLowerCase() === searchVal) { hasAb = true; break; }
+                    } else if (a.abilityId === node.value || (a.name && a.name.toLowerCase() === searchVal)) {
+                        hasAb = true;
+                        break;
                     }
-                    return a.abilityId === node.value || (a.name && a.name.toLowerCase() === searchVal);
-                });
+                }
 
-                const hasEffect = targetEnt.activeEffects?.some(e =>
+                const hasEffect = !hasAb && targetEnt.activeEffects?.some(e =>
                     e.type === 'GRANT_ABILITY' &&
                     (e.grantedAbilityId === node.value ||
                         (e.grantedAbilityId && e.grantedAbilityId.toLowerCase() === searchVal))
@@ -1091,7 +1572,13 @@ export class GameEngine {
             }
             else if (checkAttr === 'customScript') {
                 try {
-                    const cleanScript = String(node.value).replace(/\\\[/g, '[').replace(/\\\]/g, ']').replace(/\\_/g, '_');
+                    const rawScript = String(node.value);
+                    let fn = COMPILED_SCRIPT_CACHE.get(rawScript);
+                    if (!fn) {
+                        const cleanScript = rawScript.replace(/\\\[/g, '[').replace(/\\\]/g, ']').replace(/\\_/g, '_');
+                        fn = new Function('target', 'source', 'manualTarget', 'state', 'eventPayload', 'engine', 'paramX', '"use strict";\n' + cleanScript);
+                        COMPILED_SCRIPT_CACHE.set(rawScript, fn);
+                    }
 
                     let manualTarget = null;
                     const tunneledTargetId = eventPayload?.abilityTargetId || eventPayload?.eventContext?.abilityTargetId;
@@ -1107,15 +1594,12 @@ export class GameEngine {
                     EngineUtils.syncAttachmentHost(this.state, source);
                     EngineUtils.syncAttachmentHost(this.state, manualTarget);
 
-                    // Create read-only proxies on the fly to protect data without structuredClone penalty
                     const safeState = createReadOnlyProxy(this.state);
                     const safeTarget = createReadOnlyProxy(targetEnt);
                     const safeSource = createReadOnlyProxy(source);
                     const safeManualTarget = createReadOnlyProxy(manualTarget);
                     const safeEventPayload = createReadOnlyProxy(eventPayload);
                     const safeEngine = createReadOnlyProxy(this);
-
-                    const fn = new Function('target', 'source', 'manualTarget', 'state', 'eventPayload', 'engine', 'paramX', '"use strict";\n' + cleanScript);
 
                     const result = fn(safeTarget, safeSource, safeManualTarget, safeState, safeEventPayload, safeEngine, resolvedParamX);
 
@@ -1151,6 +1635,14 @@ export class GameEngine {
             }
         }
         return true;
+    }
+}
+
+// Mount ALL_ENGINE_UTILS onto GameEngine.prototype once at module load instead of
+// copying ~30 properties onto `this` on every `new GameEngine(state)` instantiation.
+for (const [key, val] of Object.entries(ALL_ENGINE_UTILS)) {
+    if (!(key in GameEngine.prototype)) {
+        GameEngine.prototype[key] = val;
     }
 }
 

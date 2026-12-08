@@ -13,6 +13,52 @@ export const TRAITS = [];
 export const LINES = ['taunt', 'bodyguard', 'avatar', 'front', 'mid', 'back', 'sheltered', 'sideline'];
 export const FIELD_ZONES = ['front', 'mid', 'back', 'sheltered', 'sideline', 'taunt', 'bodyguard', 'avatar', 'equator'];
 
+const TRACKED_COOLDOWN_TYPES = new Set(['unit', 'avatar', 'equipment', 'artifact']);
+const PILES = ['hand', 'deck', 'discard', 'banish'];
+const DEFAULT_PLAYERS = ['player1', 'player2'];
+const LINES_ZONES_SET = new Set(LINES);
+const BOARD_ZONES_SET = new Set([...LINES, 'equator']);
+const PILES_ZONES_SET = new Set(PILES);
+const ALL_ZONES_SET = new Set([...LINES, ...PILES, 'equator']);
+
+const ABILITY_CATALOG_CACHE = new WeakMap();
+const TRIBE_CATALOG_CACHE = new WeakMap();
+const IGNORE_FLAG_CACHE = new Map();
+
+export function getCatalogAbilityMap(abilityCatalog) {
+    if (!Array.isArray(abilityCatalog)) return null;
+    let entry = ABILITY_CATALOG_CACHE.get(abilityCatalog);
+    if (!entry) {
+        const byId = new Map();
+        const byLowerName = new Map();
+        for (let i = 0; i < abilityCatalog.length; i++) {
+            const ab = abilityCatalog[i];
+            if (!ab) continue;
+            if (ab.abilityId) byId.set(ab.abilityId, ab);
+            if (ab.name) byLowerName.set(ab.name.toLowerCase(), ab);
+        }
+        entry = { byId, byLowerName };
+        ABILITY_CATALOG_CACHE.set(abilityCatalog, entry);
+    }
+    return entry;
+}
+
+export function getCatalogTribeMap(tribeCatalog) {
+    if (!Array.isArray(tribeCatalog)) return null;
+    let map = TRIBE_CATALOG_CACHE.get(tribeCatalog);
+    if (!map) {
+        map = new Map();
+        for (let i = 0; i < tribeCatalog.length; i++) {
+            const tc = tribeCatalog[i];
+            if (!tc) continue;
+            if (tc.id) map.set(tc.id.toLowerCase(), tc);
+            if (tc.name) map.set(tc.name.toLowerCase(), tc);
+        }
+        TRIBE_CATALOG_CACHE.set(tribeCatalog, map);
+    }
+    return map;
+}
+
 export function isFieldZone(zone) {
     if (!zone) return false;
     return FIELD_ZONES.includes(String(zone).toLowerCase());
@@ -120,6 +166,8 @@ export function isUndoable(state, ability, context = {}) {
 
 export function getResKey(tribeStr) {
     if (!tribeStr) return 'Generic';
+    if (tribeStr === 'Carnie') return 'Carnie';
+    if (tribeStr === 'Generic') return 'Generic';
     const t = tribeStr.toLowerCase();
     if (t === 'carnie' || t === 'tribe_carnie') return 'Carnie';
     if (t === 'generic' || t === 'tribe_generic') return 'Generic';
@@ -128,15 +176,22 @@ export function getResKey(tribeStr) {
 
 export function resolveResourceKey(state, player, tribeKey) {
     if (!tribeKey) return 'Generic';
-    const t = tribeKey.toLowerCase();
+    if (tribeKey === 'Carnie') return 'Carnie';
+    if (tribeKey === 'Generic') return 'Generic';
 
-    if (player && player.resources) {
-        const baseKey = getResKey(tribeKey);
-        if (baseKey === 'Carnie') return 'Carnie';
-        if (player.resources[baseKey]) return baseKey;
+    const resources = player?.resources;
+    if (resources && Object.prototype.hasOwnProperty.call(resources, tribeKey)) {
+        return tribeKey;
+    }
 
+    const t = String(tribeKey).toLowerCase();
+    if (t === 'carnie' || t === 'tribe_carnie') return 'Carnie';
+    if (t === 'generic' || t === 'tribe_generic') return 'Generic';
+
+    if (resources) {
+        if (Object.prototype.hasOwnProperty.call(resources, t)) return t;
         const tkNorm = t.replace(/^(tribe_)/, '').replace(/[\s_]+/g, '');
-        for (const key in player.resources) {
+        for (const key in resources) {
             const kNorm = key.toLowerCase().replace(/^(tribe_)/, '').replace(/[\s_]+/g, '');
             if (kNorm === tkNorm) {
                 return key;
@@ -145,7 +200,10 @@ export function resolveResourceKey(state, player, tribeKey) {
     }
 
     if (state && state.tribeCatalog) {
-        const match = state.tribeCatalog.find(tc => tc.id.toLowerCase() === t || tc.name.toLowerCase() === t);
+        const tribeMap = getCatalogTribeMap(state.tribeCatalog);
+        const match = tribeMap
+            ? tribeMap.get(t)
+            : state.tribeCatalog.find(tc => tc.id.toLowerCase() === t || tc.name.toLowerCase() === t);
         if (match) {
             if (match.name === 'Carnie') return 'Carnie';
             if (match.name === 'Generic') return 'Generic';
@@ -153,7 +211,7 @@ export function resolveResourceKey(state, player, tribeKey) {
         }
     }
 
-    return getResKey(tribeKey);
+    return tribeKey;
 }
 
 export function log(state, msg) {
@@ -165,41 +223,43 @@ export function warn(state, msg) {
 }
 
 export function hasEngineFlag(state, entity, flagName, consume = false) {
-    if (!entity) return false;
+    const abilities = entity?.abilities;
+    if (!abilities || abilities.length === 0) return false;
 
-    if (flagName.startsWith('BLOCK_')) {
-        const overrideFlag = `IGNORE_${flagName}`;
-        if (hasEngineFlag(state, entity, overrideFlag)) return false;
-    }
+    const catIndex = state?.abilityCatalog ? getCatalogAbilityMap(state.abilityCatalog) : null;
 
-    const checkAbility = (ability, index) => {
-        const abilityKey = ability.instanceId || `${entity.instanceId}_${ability.abilityId}_${index}`;
-        if (ability.passiveFlags && ability.passiveFlags.includes(flagName)) {
-            if (ability.triggerLimit && ability.triggerLimit !== 'UNLIMITED') {
-                const uses = state.abilityUses?.[abilityKey] || 0;
-                if (ability.triggerLimit === 'ONCE_PER_ROUND' && uses >= 1) return false;
-                if (ability.triggerLimit === 'TWICE_PER_ROUND' && uses >= 2) return false;
+    for (let index = 0; index < abilities.length; index++) {
+        const rawAb = abilities[index];
+        const ability = typeof rawAb === 'string'
+            ? (catIndex ? catIndex.byId.get(rawAb) : state?.abilityCatalog?.find(ca => ca.abilityId === rawAb))
+            : rawAb;
+        if (!ability || !ability.passiveFlags || !ability.passiveFlags.includes(flagName)) continue;
 
-                if (consume) {
-                    if (!state.abilityUses) state.abilityUses = {};
-                    state.abilityUses[abilityKey] = uses + 1;
-                }
-            }
-            return true;
+        let abilityKey = null;
+        let uses = 0;
+        const limit = ability.triggerLimit;
+        if (limit && limit !== 'UNLIMITED') {
+            abilityKey = ability.instanceId || `${entity.instanceId}_${ability.abilityId}_${index}`;
+            uses = state.abilityUses?.[abilityKey] || 0;
+            if (limit === 'ONCE_PER_ROUND' && uses >= 1) continue;
+            if (limit === 'TWICE_PER_ROUND' && uses >= 2) continue;
         }
-        return false;
-    };
 
-    if (entity.abilities) {
-        for (let index = 0; index < entity.abilities.length; index++) {
-            const a = entity.abilities[index];
-            if (typeof a === 'string') {
-                const catAb = state.abilityCatalog?.find(ca => ca.abilityId === a);
-                if (catAb && checkAbility(catAb, index)) return true;
-            } else {
-                if (checkAbility(a, index)) return true;
+        // Only check IGNORE_BLOCK_* override once we confirm the entity actually has `flagName`
+        if (flagName.startsWith('BLOCK_')) {
+            let overrideFlag = IGNORE_FLAG_CACHE.get(flagName);
+            if (!overrideFlag) {
+                overrideFlag = `IGNORE_${flagName}`;
+                IGNORE_FLAG_CACHE.set(flagName, overrideFlag);
             }
+            if (hasEngineFlag(state, entity, overrideFlag, false)) return false;
         }
+
+        if (consume && limit && limit !== 'UNLIMITED') {
+            if (!state.abilityUses) state.abilityUses = {};
+            state.abilityUses[abilityKey] = uses + 1;
+        }
+        return true;
     }
 
     return false;
@@ -237,11 +297,30 @@ export function getOwnerId(state, entity) {
 }
 
 export function getAvatar(state, playerId) {
-    const p = state.players[playerId];
-    if (!p) return null;
-    for (const line in p.lines) {
-        const avatar = p.lines[line]?.find(u => u.type === 'avatar');
-        if (avatar) return avatar;
+    const lines = state.players?.[playerId]?.lines;
+    if (!lines) return null;
+
+    // Fast path: check canonical avatar & taunt lines first without closure allocations
+    const avatarLine = lines.avatar;
+    if (avatarLine) {
+        for (let i = 0; i < avatarLine.length; i++) {
+            if (avatarLine[i]?.type === 'avatar') return avatarLine[i];
+        }
+    }
+    const tauntLine = lines.taunt;
+    if (tauntLine) {
+        for (let i = 0; i < tauntLine.length; i++) {
+            if (tauntLine[i]?.type === 'avatar') return tauntLine[i];
+        }
+    }
+
+    for (const line in lines) {
+        if (line === 'avatar' || line === 'taunt') continue;
+        const arr = lines[line];
+        if (!arr) continue;
+        for (let i = 0; i < arr.length; i++) {
+            if (arr[i]?.type === 'avatar') return arr[i];
+        }
     }
     return null;
 }
@@ -252,13 +331,16 @@ export function isAutoCast(ability) {
 
 export function hydrateAbility(abRef, catalogAbs) {
     const abId = typeof abRef === 'string' ? abRef : abRef.abilityId;
-    const match = catalogAbs.find(a =>
-        a.abilityId === abId ||
-        (a.name && a.name.toLowerCase() === String(abId).toLowerCase())
-    );
+    const catIndex = getCatalogAbilityMap(catalogAbs);
+    const match = catIndex
+        ? (catIndex.byId.get(abId) || catIndex.byLowerName.get(String(abId).toLowerCase()))
+        : catalogAbs.find(a =>
+            a.abilityId === abId ||
+            (a.name && a.name.toLowerCase() === String(abId).toLowerCase())
+        );
     if (!match) return null;
 
-    let cloned = JSON.parse(JSON.stringify(match));
+    const cloned = fastCloneValue(match);
     if (typeof abRef === 'object') {
         if (abRef.isSelectable !== undefined) {
             cloned.isSelectable = abRef.isSelectable;
@@ -319,7 +401,7 @@ export function hydrateAbility(abRef, catalogAbs) {
 
 export function instantiateAbility(abRef, catalogAbs, engineState = null) {
     if (typeof abRef === 'object' && abRef.instanceId) {
-        return JSON.parse(JSON.stringify(abRef));
+        return fastCloneValue(abRef);
     }
 
     const hydrated = hydrateAbility(abRef, catalogAbs);
@@ -332,11 +414,11 @@ export function instantiateAbility(abRef, catalogAbs, engineState = null) {
         return fallback;
     }
 
-    const instance = JSON.parse(JSON.stringify(hydrated));
+    // `hydrateAbility` already returns a fresh deep clone; stamp instanceId directly.
     const randStr = engineState ? generateId(engineState, 8) : Math.random().toString(36).substring(2, 11);
-    instance.instanceId = 'ab_inst_' + randStr;
+    hydrated.instanceId = 'ab_inst_' + randStr;
 
-    return instance;
+    return hydrated;
 }
 
 export function updateAbilityLevel(state, target, abilityId, newParamX) {
@@ -370,7 +452,7 @@ export function updateAbilityLevel(state, target, abilityId, newParamX) {
         );
 
         if (liveAbIdx !== -1) {
-            const newAb = JSON.parse(JSON.stringify(target.abilities[liveAbIdx]));
+            const newAb = fastCloneValue(target.abilities[liveAbIdx]);
             newAb.paramX = newParamX;
 
             // Format name cleanly for UI and Logging
@@ -435,7 +517,7 @@ export function isAttackAbility(ability) {
 export function normalizeEntityCooldownGroups(entity) {
     if (!entity || typeof entity !== 'object') return;
 
-    delete entity.maxActs;
+    if ('maxActs' in entity) delete entity.maxActs;
     if (Array.isArray(entity.activeEffects)) {
         entity.activeEffects = entity.activeEffects.filter(effect => effect?.stat !== 'acts' && effect?.stat !== 'maxActs');
     }
@@ -446,13 +528,15 @@ export function normalizeEntityCooldownGroups(entity) {
     const existing = entity.acts;
     const tracksCooldowns = existing !== undefined ||
         (Array.isArray(entity.abilities) && entity.abilities.length > 0) ||
-        ['unit', 'avatar', 'equipment', 'artifact'].includes(entity.type);
+        TRACKED_COOLDOWN_TYPES.has(entity.type);
     if (!tracksCooldowns) return;
 
     const usedGroups = {};
     if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
-        for (const [group, used] of Object.entries(existing)) {
-            if (used) Object.defineProperty(usedGroups, group, { value: true, enumerable: true, writable: true, configurable: true });
+        for (const group in existing) {
+            if (Object.prototype.hasOwnProperty.call(existing, group) && existing[group]) {
+                usedGroups[group] = true;
+            }
         }
     }
     entity.acts = usedGroups;
@@ -474,20 +558,24 @@ export function canReuseAbilityCooldownGroup(state, ability) {
 }
 
 export function markCooldownGroupUsed(entity, group) {
-    normalizeEntityCooldownGroups(entity);
-    Object.defineProperty(entity.acts, group, { value: true, enumerable: true, writable: true, configurable: true });
+    if (!entity || typeof entity !== 'object') return;
+    if (!entity.acts || typeof entity.acts !== 'object' || Array.isArray(entity.acts)) {
+        normalizeEntityCooldownGroups(entity);
+        if (!entity.acts) entity.acts = {};
+    }
+    entity.acts[group] = true;
 }
 
 export function instantiateEntity(cardData, abilityCatalog, engineState = null, ownerId = null) {
     if (!cardData) return null;
 
     if (typeof cardData === 'object' && cardData.instanceId) {
-        const instance = JSON.parse(JSON.stringify(cardData));
+        const instance = cloneEntityFast(cardData, null);
         normalizeEntityCooldownGroups(instance);
         return instance;
     }
 
-    const instance = JSON.parse(JSON.stringify(cardData));
+    const instance = fastCloneValue(cardData);
     const randStr = engineState ? generateId(engineState, 8) : Math.random().toString(36).substring(2, 11);
     const prefix = instance.isToken ? 'sum_' : (instance.type === 'unit' || instance.type === 'avatar' ? 'ent_' : 'item_');
     instance.instanceId = prefix + randStr;
@@ -514,27 +602,196 @@ export function instantiateEntity(cardData, abilityCatalog, engineState = null, 
     return instance;
 }
 
-export function cloneGameState(state) {
-    const clone = JSON.parse(JSON.stringify(state));
-    const entities = queryState(clone, {
-        players: ['player1', 'player2'],
-        zones: ['ALL'],
-        target: () => true,
-        findAll: true
-    });
-    for (const location of entities) normalizeEntityCooldownGroups(location.array[location.index]);
-    for (const player of Object.values(clone.players || {})) {
-        if (player.avatar) normalizeEntityCooldownGroups(player.avatar);
-        if (player.unplayedAvatar) normalizeEntityCooldownGroups(player.unplayedAvatar);
+/**
+ * Fast recursive structural cloner for plain JSON-compatible values.
+ * Avoids JSON.stringify/parse overhead and strips undefined keys to match JSON semantics.
+ */
+export function fastCloneValue(val) {
+    if (val === null || typeof val !== 'object') return val;
+    if (Array.isArray(val)) {
+        const len = val.length;
+        const out = new Array(len);
+        for (let i = 0; i < len; i++) {
+            const item = val[i];
+            out[i] = (item !== null && typeof item === 'object') ? fastCloneValue(item) : item;
+        }
+        return out;
     }
-    for (const item of clone.equator || []) normalizeEntityCooldownGroups(item);
+    const out = {};
+    for (const key in val) {
+        if (!Object.prototype.hasOwnProperty.call(val, key)) continue;
+        const v = val[key];
+        if (v === undefined) continue;
+        out[key] = (v !== null && typeof v === 'object') ? fastCloneValue(v) : v;
+    }
+    return out;
+}
 
-    // Rebuild non-enumerable attachment `.host` references stripped by JSON serialization
-    restoreAttachmentHostReferences(clone);
+/**
+ * Single-pass entity cloner using V8's fast object-spread copy (`{ ...entity }`),
+ * sharing immutable ability objects/cost definitions while cloning only mutable fields
+ * (`acts`, `abilities` array shell, `attachments`, `activeEffects`, `statSources`).
+ */
+export function cloneEntityFast(entity, host = null) {
+    if (entity === null || typeof entity !== 'object') return entity;
 
+    const out = { ...entity };
+    if (out.maxActs !== undefined) delete out.maxActs;
+
+    if (entity.abilities !== undefined && Array.isArray(entity.abilities)) {
+        // Ability definitions are copy-on-write (`updateAbilityLevel` deep-clones on edit;
+        // runtime uses/cooldowns live on `state.abilityUses` and `entity.acts`).
+        out.abilities = entity.abilities.slice();
+    }
+
+    if (entity.attachments !== undefined && Array.isArray(entity.attachments)) {
+        const len = entity.attachments.length;
+        if (len === 0) {
+            out.attachments = [];
+        } else {
+            const clonedAtts = new Array(len);
+            for (let i = 0; i < len; i++) {
+                clonedAtts[i] = cloneEntityFast(entity.attachments[i], out);
+            }
+            out.attachments = clonedAtts;
+        }
+    }
+
+    const acts = entity.acts;
+    if (acts !== undefined) {
+        if (acts && typeof acts === 'object' && !Array.isArray(acts)) {
+            out.acts = { ...acts };
+        } else {
+            out.acts = {};
+        }
+    } else if (
+        (out.abilities !== undefined && Array.isArray(out.abilities) && out.abilities.length > 0) ||
+        TRACKED_COOLDOWN_TYPES.has(out.type)
+    ) {
+        out.acts = {};
+    }
+
+    if (entity.activeEffects !== undefined && Array.isArray(entity.activeEffects)) {
+        const effects = entity.activeEffects;
+        const len = effects.length;
+        if (len === 0) {
+            out.activeEffects = [];
+        } else {
+            const clonedEffects = [];
+            for (let i = 0; i < len; i++) {
+                const ef = effects[i];
+                if (ef?.stat === 'acts' || ef?.stat === 'maxActs') continue;
+                clonedEffects.push(fastCloneValue(ef));
+            }
+            out.activeEffects = clonedEffects;
+        }
+    }
+
+    if (entity.statSources !== undefined && entity.statSources && typeof entity.statSources === 'object') {
+        const clonedSources = fastCloneValue(entity.statSources);
+        delete clonedSources.acts;
+        delete clonedSources.maxActs;
+        out.statSources = clonedSources;
+    }
+
+    if (host) {
+        setAttachmentHost(out, host);
+    }
+
+    return out;
+}
+
+function cloneEntityArrayFast(arr) {
+    if (!Array.isArray(arr)) return arr;
+    const len = arr.length;
+    if (len === 0) return [];
+    const out = new Array(len);
+    for (let i = 0; i < len; i++) {
+        out[i] = cloneEntityFast(arr[i], null);
+    }
+    return out;
+}
+
+function clonePlayerFast(player, isSim = false) {
+    if (player === null || typeof player !== 'object') return player;
+    const out = { ...player };
+
+    if (player.lines && typeof player.lines === 'object') {
+        const lines = player.lines;
+        const clonedLines = {};
+        for (const lineName in lines) {
+            if (!Object.prototype.hasOwnProperty.call(lines, lineName)) continue;
+            clonedLines[lineName] = cloneEntityArrayFast(lines[lineName]);
+        }
+        out.lines = clonedLines;
+    }
+
+    if (Array.isArray(player.hand)) out.hand = cloneEntityArrayFast(player.hand);
+    if (isSim) {
+        // Copy-on-write for idle pile cards during search simulations: shallow-copy
+        // the array shells so shuffling/splicing is isolated and clone individual
+        // pile cards only if an action actually targets or moves them.
+        if (Array.isArray(player.deck)) out.deck = player.deck.slice();
+        if (Array.isArray(player.discard)) out.discard = player.discard.slice();
+        if (Array.isArray(player.banish)) out.banish = player.banish.slice();
+    } else {
+        if (Array.isArray(player.deck)) out.deck = cloneEntityArrayFast(player.deck);
+        if (Array.isArray(player.discard)) out.discard = cloneEntityArrayFast(player.discard);
+        if (Array.isArray(player.banish)) out.banish = cloneEntityArrayFast(player.banish);
+    }
+    if (player.avatar && typeof player.avatar === 'object') out.avatar = cloneEntityFast(player.avatar, null);
+    if (player.unplayedAvatar && typeof player.unplayedAvatar === 'object') {
+        out.unplayedAvatar = cloneEntityFast(player.unplayedAvatar, null);
+    }
+
+    if (player.resources && typeof player.resources === 'object') {
+        const res = player.resources;
+        const clonedRes = {};
+        for (const tribe in res) {
+            if (!Object.prototype.hasOwnProperty.call(res, tribe)) continue;
+            const r = res[tribe];
+            clonedRes[tribe] = (r !== null && typeof r === 'object') ? { ...r } : r;
+        }
+        out.resources = clonedRes;
+    }
+
+    // `startingDeck` is an immutable match-start decklist snapshot; keep by reference.
+    return out;
+}
+
+export function cloneGameState(state) {
+    if (state === null || typeof state !== 'object') return state;
+    const clone = { ...state };
+    const isSim = Boolean(state.simulation);
+
+    if (state.players && typeof state.players === 'object') {
+        const players = state.players;
+        const clonedPlayers = {};
+        for (const pid in players) {
+            if (!Object.prototype.hasOwnProperty.call(players, pid)) continue;
+            clonedPlayers[pid] = clonePlayerFast(players[pid], isSim);
+        }
+        clone.players = clonedPlayers;
+    }
+
+    if (Array.isArray(state.equator)) {
+        clone.equator = cloneEntityArrayFast(state.equator);
+    }
+
+    if (state.abilityUses && typeof state.abilityUses === 'object') {
+        clone.abilityUses = { ...state.abilityUses };
+    }
+
+    if (Array.isArray(state.history_log)) {
+        clone.history_log = state.history_log.length === 0 ? [] : fastCloneValue(state.history_log);
+    }
+
+    // `rules` and `debugConfig` are immutable/shared config objects; keep by reference.
     if (state.abilityCatalog) Object.defineProperty(clone, 'abilityCatalog', { value: state.abilityCatalog, enumerable: false, configurable: true });
     if (state.catalog) Object.defineProperty(clone, 'catalog', { value: state.catalog, enumerable: false, configurable: true });
     if (state.tribeCatalog) Object.defineProperty(clone, 'tribeCatalog', { value: state.tribeCatalog, enumerable: false, configurable: true });
+    if (state._curveNeedsByPlayer) Object.defineProperty(clone, '_curveNeedsByPlayer', { value: state._curveNeedsByPlayer, enumerable: false, configurable: true });
+    if (state._aiUnfair !== undefined) Object.defineProperty(clone, '_aiUnfair', { value: state._aiUnfair, enumerable: false, configurable: true });
     return clone;
 }
 
@@ -585,10 +842,10 @@ function normalizeCostObject(costObj, isCardPlay, entityTribe) {
     }
 
     if (costObj) {
-        let tAmt = costObj.tribeAmount || 0;
-        let cAmt = costObj.carnie || costObj.tent || 0;
-        let pAmt = costObj.power || 0;
-        let escalates = costObj.escalates || false;
+        const tAmt = costObj.tribeAmount || 0;
+        const cAmt = costObj.carnie || costObj.tent || 0;
+        const pAmt = costObj.power || 0;
+        const escalates = costObj.escalates || false;
 
         if (isCardPlay) {
             if (entityTribe !== 'Carnie' && entityTribe !== 'Generic') {
@@ -626,9 +883,6 @@ export function evaluatePayment(state, player, entity, costObj, escalateAmt = 0,
     // Prioritize the tribe stamped on the cost object itself, falling back to the entity
     const sourceTribe = costObj?.tribe ?? entity?.tribe;
     const entityTribe = resolveResourceKey(state, player, sourceTribe);
-
-    // console.log(`[Resource Math] Evaluating cost for ${entity?.name}. Source Tribe: ${sourceTribe || 'None'} -> Resolved: ${entityTribe}`);
-    // console.log(`[Resource Math] Available ${entityTribe}: ${player.resources[entityTribe]?.current || 0} | Available Carnie: ${player.resources['Carnie']?.current || 0}`);
 
     const normalizedCost = normalizeCostObject(costObj, isCardPlay, entityTribe);
     const { cCost, pCost, tCost } = calculateEscalatedCostValues(normalizedCost, escalateAmt);
@@ -703,9 +957,12 @@ export function moveEntity(engine, target, destPlayerId, destZone) {
     const currentLocation = findEntityLocation(engine, target);
     markHiddenInformationReveal(engine, currentLocation, destPlayerId, destZone);
 
-    removeFromCurrentLocation(engine, target);
+    removeFromCurrentLocation(engine, target, currentLocation);
     resetEntityStateForBoard(target, destZone, currentLocation);
     resetEntityReadinessForPile(target, destZone);
+    if (engine.state?.simulation) {
+        target._cowPile = (destZone === 'deck' || destZone === 'discard' || destZone === 'banish');
+    }
     addToDestination(engine, target, destPlayerId, destZone);
 }
 
@@ -717,8 +974,8 @@ export function markHiddenInformationReveal(engine, sourceLocation, destinationP
     if (isPublicZone || destinationPlayerId === actingPlayerId) engine.state._irreversibleActionOccurred = true;
 }
 
-function removeFromCurrentLocation(engine, target) {
-    const loc = findEntityLocation(engine, target);
+function removeFromCurrentLocation(engine, target, knownLocation = null) {
+    const loc = knownLocation !== null ? knownLocation : findEntityLocation(engine, target);
     if (loc && loc.array) {
         loc.array.splice(loc.index, 1);
         if (loc.zone === 'attachment') {
@@ -786,117 +1043,160 @@ function addToDestination(engine, target, destPlayerId, destZone) {
  * @returns {Object|Array<Object>|null} A location object, array of location objects, or null.
  */
 export function queryState(state, query) {
-    const results = [];
-    const playersToSearch = query.players || ['player1', 'player2'];
+    const playersToSearch = query.players || DEFAULT_PLAYERS;
     const zonesToSearch = query.zones || ['ALL'];
     const ignoreAttachments = query.ignoreAttachments || false;
     const findAll = query.findAll || false;
+    const ownedBy = query.ownedBy || null;
 
-    // Expand zones (Handle aliases)
-    const validZones = new Set();
-    for (const z of zonesToSearch) {
-        const upper = z.toUpperCase();
-        if (upper === 'ALL') {
-            ['front', 'mid', 'back', 'sheltered', 'sideline', 'taunt', 'bodyguard', 'avatar', 'hand', 'deck', 'discard', 'banish', 'equator'].forEach(x => validZones.add(x));
-            break;
-        }
-        if (upper === 'BOARD') {
-            ['front', 'mid', 'back', 'sheltered', 'sideline', 'taunt', 'bodyguard', 'avatar', 'equator'].forEach(x => validZones.add(x));
-        } else if (upper === 'LINES') {
-            ['front', 'mid', 'back', 'sheltered', 'sideline', 'taunt', 'bodyguard', 'avatar'].forEach(x => validZones.add(x));
-        } else if (upper === 'PILES') {
-            ['hand', 'deck', 'discard', 'banish'].forEach(x => validZones.add(x));
-        } else {
-            validZones.add(z.toLowerCase());
+    // Zero-allocation fast path for standard ID lookups across ALL zones (e.g. resolveTargetById)
+    const rawTarget = query.target;
+    if (!rawTarget) return findAll ? [] : null;
+    if (
+        !findAll &&
+        !ownedBy &&
+        !ignoreAttachments &&
+        playersToSearch === DEFAULT_PLAYERS &&
+        zonesToSearch.length === 1 &&
+        zonesToSearch[0].toUpperCase() === 'ALL' &&
+        typeof rawTarget === 'object' &&
+        !rawTarget._matchNameOrId &&
+        (rawTarget.instanceId || rawTarget._fuzzyId || rawTarget.id)
+    ) {
+        return findEntityLocation(state, rawTarget);
+    }
+
+    const results = findAll ? [] : null;
+
+    // Expand zones (reuse precomputed Sets for single-alias queries to avoid per-call allocations)
+    let validZones;
+    if (zonesToSearch.length === 1) {
+        const upper = zonesToSearch[0].toUpperCase();
+        if (upper === 'ALL') validZones = ALL_ZONES_SET;
+        else if (upper === 'BOARD') validZones = BOARD_ZONES_SET;
+        else if (upper === 'LINES') validZones = LINES_ZONES_SET;
+        else if (upper === 'PILES') validZones = PILES_ZONES_SET;
+        else validZones = new Set([zonesToSearch[0].toLowerCase()]);
+    } else {
+        validZones = new Set();
+        for (let i = 0; i < zonesToSearch.length; i++) {
+            const z = zonesToSearch[i];
+            const upper = z.toUpperCase();
+            if (upper === 'ALL') {
+                validZones = ALL_ZONES_SET;
+                break;
+            }
+            if (upper === 'BOARD') {
+                BOARD_ZONES_SET.forEach(x => validZones.add(x));
+            } else if (upper === 'LINES') {
+                LINES_ZONES_SET.forEach(x => validZones.add(x));
+            } else if (upper === 'PILES') {
+                PILES_ZONES_SET.forEach(x => validZones.add(x));
+            } else {
+                validZones.add(z.toLowerCase());
+            }
         }
     }
 
-    // Target Matcher Evaluator
-    const target = query.target;
-    const isMatch = (c) => {
-        if (!target) return false;
-        if (typeof target === 'function') return target(c);
+    // Pre-decode target matcher mode once outside the inner loop
+    const target = rawTarget;
+    const targetIsFn = typeof target === 'function';
+    const matchNameOrId = !targetIsFn && Boolean(target._matchNameOrId);
+    const fuzzyId = !targetIsFn && !matchNameOrId ? target._fuzzyId : null;
+    const strictInstanceId = !targetIsFn && !matchNameOrId && !fuzzyId ? target.instanceId : null;
+    const fallbackId = !targetIsFn && !matchNameOrId && !fuzzyId && !strictInstanceId ? target.id : null;
+    const matchId = matchNameOrId ? target.id : null;
+    const matchName = matchNameOrId ? target.name : null;
 
-        // 0. Name or generic ID lookup (used by uniqueness checks)
-        if (target._matchNameOrId) {
-            return (target.id && c.id === target.id) || (target.name && c.name === target.name);
-        }
-        // 1. Fuzzy lookup (used primarily by findEntity wrapper)
-        if (target._fuzzyId) {
-            return c.instanceId === target._fuzzyId || c.id === target._fuzzyId;
-        }
-        // 2. Strict Instance ID matching (prevents name-collisions across players)
-        if (target.instanceId) {
-            return c.instanceId === target.instanceId;
-        }
-        // 3. Fallback to generic ID only if no instanceId was provided
-        return c.id === target.id;
-    };
-
-    // Recursive Array Scanner
     const scanArray = (arr, zoneName, ownerId, host = null) => {
-        if (!arr) return false;
+        if (!arr || arr.length === 0) return null;
         for (let i = 0; i < arr.length; i++) {
             const c = arr[i];
-            if (isMatch(c)) {
-                let ownershipPassed = true;
-                if (query.ownedBy) {
-                    // Fallback to the zone's ownerId if the card lacks explicit ownership tags
-                    const cOwner = c.ownerId || c.originalOwnerId || ownerId;
-                    if (cOwner !== query.ownedBy) ownershipPassed = false;
-                }
+            let matched;
+            if (targetIsFn) {
+                matched = target(c);
+            } else if (strictInstanceId) {
+                matched = c.instanceId === strictInstanceId;
+            } else if (fuzzyId) {
+                matched = c.instanceId === fuzzyId || c.id === fuzzyId;
+            } else if (matchNameOrId) {
+                matched = (matchId && c.id === matchId) || (matchName && c.name === matchName);
+            } else {
+                matched = c.id === fallbackId;
+            }
 
-                if (ownershipPassed) {
-                    const loc = { playerId: ownerId, zone: host ? 'attachment' : zoneName, array: arr, index: i, host: host };
+            if (matched) {
+                if (!ownedBy || (c.ownerId || c.originalOwnerId || ownerId) === ownedBy) {
+                    const loc = { playerId: ownerId, zone: host ? 'attachment' : zoneName, array: arr, index: i, host };
+                    if (!findAll) return loc;
                     results.push(loc);
-                    if (!findAll) return true;
                 }
             }
 
             // Deep scan attachments
-            if (!ignoreAttachments && c.attachments) {
-                if (scanArray(c.attachments, 'attachment', ownerId, c)) {
-                    if (!findAll) return true;
-                }
+            if (!ignoreAttachments && c.attachments && c.attachments.length > 0) {
+                const attHit = scanArray(c.attachments, 'attachment', ownerId, c);
+                if (attHit && !findAll) return attHit;
             }
         }
-        return false;
+        return null;
     };
 
     // Search Players
-    for (const pId of playersToSearch) {
+    for (let pi = 0; pi < playersToSearch.length; pi++) {
+        const pId = playersToSearch[pi];
         const p = state.players[pId];
         if (!p) continue;
 
         // Search Lines
         if (p.lines) {
-            for (const line of Object.keys(p.lines)) {
+            for (const line in p.lines) {
+                if (!Object.prototype.hasOwnProperty.call(p.lines, line)) continue;
                 if (validZones.has(line)) {
-                    if (scanArray(p.lines[line], line, pId)) {
-                        if (!findAll) return results[0];
-                    }
+                    const hit = scanArray(p.lines[line], line, pId);
+                    if (hit && !findAll) return hit;
                 }
             }
         }
 
         // Search Piles
-        for (const pile of ['hand', 'deck', 'discard', 'banish']) {
+        for (let zi = 0; zi < PILES.length; zi++) {
+            const pile = PILES[zi];
             if (validZones.has(pile)) {
-                if (scanArray(p[pile], pile, pId)) {
-                    if (!findAll) return results[0];
-                }
+                const hit = scanArray(p[pile], pile, pId);
+                if (hit && !findAll) return hit;
             }
         }
     }
 
     // Search Equator
     if (validZones.has('equator') && state.equator) {
-        if (scanArray(state.equator, 'equator', null)) {
-            if (!findAll) return results[0];
-        }
+        const hit = scanArray(state.equator, 'equator', null);
+        if (hit && !findAll) return hit;
     }
 
-    return findAll ? results : (results[0] || null);
+    return findAll ? results : null;
+}
+
+function scanArrayForEntity(arr, zoneName, ownerId, host, strictInstanceId, fuzzyId, fallbackId) {
+    if (!arr || arr.length === 0) return null;
+    for (let i = 0; i < arr.length; i++) {
+        const c = arr[i];
+        if (
+            strictInstanceId
+                ? c.instanceId === strictInstanceId
+                : (fuzzyId
+                    ? (c.instanceId === fuzzyId || c.id === fuzzyId)
+                    : c.id === fallbackId)
+        ) {
+            return { playerId: ownerId, zone: host ? 'attachment' : zoneName, array: arr, index: i, host };
+        }
+        if (c.attachments && c.attachments.length > 0) {
+            const attHit = scanArrayForEntity(c.attachments, 'attachment', ownerId, c, strictInstanceId, fuzzyId, fallbackId);
+            if (attHit) return attHit;
+        }
+    }
+    return null;
 }
 
 export function findEntityLocation(engineOrState, target) {
@@ -904,8 +1204,64 @@ export function findEntityLocation(engineOrState, target) {
 
     // Normalize signature: Use state object directly if passed, otherwise extract from engine
     const state = engineOrState.state ? engineOrState.state : engineOrState;
+    if (!state?.players) return null;
 
-    return queryState(state, { target });
+    const fuzzyId = target._fuzzyId || null;
+    const strictInstanceId = !fuzzyId ? (target.instanceId || null) : null;
+    const fallbackId = !fuzzyId && !strictInstanceId ? target.id : null;
+
+    // 1. Search both players' board lines first (99% of combat/targeting lookups)
+    for (let pi = 0; pi < DEFAULT_PLAYERS.length; pi++) {
+        const pId = DEFAULT_PLAYERS[pi];
+        const lines = state.players[pId]?.lines;
+        if (!lines) continue;
+
+        for (let li = 0; li < LINES.length; li++) {
+            const lineName = LINES[li];
+            const hit = scanArrayForEntity(lines[lineName], lineName, pId, null, strictInstanceId, fuzzyId, fallbackId);
+            if (hit) return hit;
+        }
+        for (const line in lines) {
+            if (LINES_ZONES_SET.has(line) || !Object.prototype.hasOwnProperty.call(lines, line)) continue;
+            const hit = scanArrayForEntity(lines[line], line, pId, null, strictInstanceId, fuzzyId, fallbackId);
+            if (hit) return hit;
+        }
+    }
+
+    // 2. Search Equator
+    if (state.equator && state.equator.length > 0) {
+        const eqHit = scanArrayForEntity(state.equator, 'equator', null, null, strictInstanceId, fuzzyId, fallbackId);
+        if (eqHit) return eqHit;
+    }
+
+    // 3. Search both players' hands, then discard/banish, and finally full decks last
+    for (let pi = 0; pi < DEFAULT_PLAYERS.length; pi++) {
+        const pId = DEFAULT_PLAYERS[pi];
+        const p = state.players[pId];
+        if (!p) continue;
+        const hit = scanArrayForEntity(p.hand, 'hand', pId, null, strictInstanceId, fuzzyId, fallbackId);
+        if (hit) return hit;
+    }
+
+    for (let pi = 0; pi < DEFAULT_PLAYERS.length; pi++) {
+        const pId = DEFAULT_PLAYERS[pi];
+        const p = state.players[pId];
+        if (!p) continue;
+        const dHit = scanArrayForEntity(p.discard, 'discard', pId, null, strictInstanceId, fuzzyId, fallbackId);
+        if (dHit) return dHit;
+        const bHit = scanArrayForEntity(p.banish, 'banish', pId, null, strictInstanceId, fuzzyId, fallbackId);
+        if (bHit) return bHit;
+    }
+
+    for (let pi = 0; pi < DEFAULT_PLAYERS.length; pi++) {
+        const pId = DEFAULT_PLAYERS[pi];
+        const p = state.players[pId];
+        if (!p) continue;
+        const dkHit = scanArrayForEntity(p.deck, 'deck', pId, null, strictInstanceId, fuzzyId, fallbackId);
+        if (dkHit) return dkHit;
+    }
+
+    return null;
 }
 
 export function setAttachmentHost(attachment, host) {
@@ -918,8 +1274,9 @@ export function setAttachmentHost(attachment, host) {
             enumerable: false,
             writable: true
         });
-    } else {
-        delete attachment.host;
+    } else if (attachment.host !== undefined) {
+        // Assign undefined instead of `delete` so V8 preserves fast hidden-class properties
+        attachment.host = undefined;
     }
 }
 
@@ -932,21 +1289,46 @@ export function syncAttachmentHost(engineOrState, entity) {
     return host;
 }
 
+function restoreAttachmentHostsInArray(arr, host) {
+    if (!arr || arr.length === 0) return;
+    for (let i = 0; i < arr.length; i++) {
+        const entity = arr[i];
+        if (!entity || typeof entity !== 'object') continue;
+        if (host) {
+            if (entity.host !== host) setAttachmentHost(entity, host);
+        } else if (entity.host !== undefined) {
+            entity.host = undefined;
+        }
+        if (entity.attachments && entity.attachments.length > 0) {
+            restoreAttachmentHostsInArray(entity.attachments, entity);
+        }
+    }
+}
+
 export function restoreAttachmentHostReferences(state) {
     if (!state?.players) return;
+    const isSim = Boolean(state.simulation);
 
-    const locations = queryState(state, {
-        target: entity => Boolean(entity),
-        findAll: true
-    });
+    for (let pi = 0; pi < DEFAULT_PLAYERS.length; pi++) {
+        const p = state.players[DEFAULT_PLAYERS[pi]];
+        if (!p) continue;
 
-    for (const loc of locations) {
-        const entity = loc.array[loc.index];
-        if (loc.zone === 'attachment') {
-            setAttachmentHost(entity, loc.host);
-        } else if (entity && Object.prototype.hasOwnProperty.call(entity, 'host')) {
-            setAttachmentHost(entity, null);
+        if (p.lines) {
+            for (let li = 0; li < LINES.length; li++) {
+                restoreAttachmentHostsInArray(p.lines[LINES[li]], null);
+            }
         }
+
+        // In simulation states, cloneGameState and moveEntity already keep pile cards host-free
+        if (!isSim) {
+            for (let zi = 0; zi < PILES.length; zi++) {
+                restoreAttachmentHostsInArray(p[PILES[zi]], null);
+            }
+        }
+    }
+
+    if (state.equator && state.equator.length > 0) {
+        restoreAttachmentHostsInArray(state.equator, null);
     }
 }
 

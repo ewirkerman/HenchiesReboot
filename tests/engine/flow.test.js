@@ -1,11 +1,13 @@
 import { jest } from '@jest/globals';
 import * as actualUtils from '../../src/engine/utils.js';
 
+const mockExecuteAbility = jest.fn();
+
 jest.unstable_mockModule('../../src/engine/index.js', () => ({
     GameEngine: class MockEngine {
         constructor() { 
             this.emit = jest.fn(); 
-            this.executeAbility = jest.fn(); // Add this line
+            this.executeAbility = mockExecuteAbility;
         }
     }
 }));
@@ -433,6 +435,29 @@ describe('flow.js core mechanics', () => {
     });
 
     describe('Entity Action Execution (executeEntityAction)', () => {
+        it('pays artifact ability costs from the player activating the artifact', () => {
+            const artifact = {
+                id: 'shared_artifact',
+                instanceId: 'shared_artifact',
+                type: 'artifact',
+                ownerId: 'player2',
+                abilities: [{ abilityId: 'activate', trigger: 'MANUAL', effects: [] }]
+            };
+            mockState.equator.push(artifact);
+
+            const result = flow.executeEntityAction(
+                mockState, 'player1', 'shared_artifact', 'ABILITY', 'activate', null, null
+            );
+
+            expect(result).toEqual({ success: true });
+            expect(mockExecuteAbility).toHaveBeenCalledWith(
+                artifact.abilities[0],
+                artifact,
+                { target: null },
+                'player1'
+            );
+        });
+
         it('should fallback to generated native_attack ability if abilityId is native_attack[cite: 2]', () => {
             const entity = { id: 'u1', instanceId: 'u1_inst', ownerId: 'player1', acts: 1, maxActs: 2, abilities: [] };
             mockState.players.player1.lines.mid.push(entity);

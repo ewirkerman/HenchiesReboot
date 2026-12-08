@@ -38,7 +38,7 @@ export class SummonAction extends Action {
 
         const cardToSummon = { ...card, isToken: true };
 
-        for (let i = 0; i < (this.payload.amount || 1); i++) {
+        for (let i = 0; i < (this.payload.amount ?? 1); i++) {
             const instance = instantiateEntity(cardToSummon, engine.state.abilityCatalog, engine.state, ownerId);
 
             let actualDest = destZone;

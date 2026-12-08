@@ -19,7 +19,6 @@ const DETAIL_DISPLAY_NAMES = {
   handAdvantage: 'Hand Advantage',
   boardAdvantage: 'Board Presence',
   threatAndDefense: 'Threat/Bodyguard',
-  equatorControl: 'Equator Control',
   resourceAdvantage: 'Resources'
 };
 
@@ -33,6 +32,8 @@ const UNIT_STAT_KEYS = [
   'Offense',
   'Abilities',
   'Health',
+  'Armor',
+  'Attachments',
   'Readiness',
   'Position',
   'AliveBonus'
@@ -40,8 +41,8 @@ const UNIT_STAT_KEYS = [
 
 export function formatMoveDescription(simState, option, resolvedEntity = null) {
   const { action, targetId, targetLine } = option;
-  let actionName = action.name || action.abilityId || action.type;
-  const entity = resolvedEntity || resolveTargetById(simState, getActionEntityId(action));
+  let actionName = action.abilityName || action.name || action.abilityId || action.type;
+  const entity = resolvedEntity || (simState ? resolveTargetById(simState, getActionEntityId(action)) : null);
 
   if (entity) {
     if (action.type === 'PLAY_CARD' || action.actionType === 'PLAY') {
@@ -62,7 +63,7 @@ export function formatMoveDescription(simState, option, resolvedEntity = null) {
   }
 
   if (targetId) {
-    const targetEntity = resolveTargetById(simState, targetId);
+    const targetEntity = simState ? resolveTargetById(simState, targetId) : null;
     actionName += targetEntity ? ` on -> [${targetEntity.name}]` : ` on -> [Target ID: ${targetId}]`;
   } else if (targetLine) {
     actionName += ` (Placed in ${targetLine} line)`;
@@ -71,10 +72,10 @@ export function formatMoveDescription(simState, option, resolvedEntity = null) {
   return actionName;
 }
 
-function formatStepSequence(steps, emptyFallback = 'PASS') {
+function formatStepSequence(steps, emptyFallback = 'PASS', fallbackState = null) {
   if (!steps || steps.length === 0) return emptyFallback;
   return steps
-    .map((step) => formatMoveDescription(step.state, step.move))
+    .map((step) => step.label || formatMoveDescription(step.state || fallbackState, step.move))
     .join(' -> ');
 }
 
@@ -111,11 +112,13 @@ export function formatExpectedMinReply(endMaxNode) {
     }
 
     const faceLine = faceHasSteps
-      ? formatStepSequence(faceRollout.steps)
+      ? formatStepSequence(faceRollout.steps, 'PASS', leafPass.state)
       : '(PASS / no profitable reply)';
-    const controlLine = controlHasSteps
-      ? formatStepSequence(controlRollout.steps)
-      : '(PASS / no profitable reply)';
+    const controlLine = controlRollout?.status === 'skipped-face-lethal'
+      ? '(skipped: face lethal)'
+      : (controlHasSteps
+        ? formatStepSequence(controlRollout.steps, 'PASS', leafPass.state)
+        : '(PASS / no profitable reply)');
     const nonEmptyRollouts = [faceRollout, controlRollout].filter((rollout) =>
       rollout &&
       Array.isArray(rollout.steps) &&
@@ -127,7 +130,7 @@ export function formatExpectedMinReply(endMaxNode) {
       .slice()
       .sort((a, b) => a.score - b.score)[0];
     const worstLine = worstRollout?.steps?.length
-      ? formatStepSequence(worstRollout.steps)
+      ? formatStepSequence(worstRollout.steps, 'PASS', leafPass.state)
       : '(PASS / no profitable reply)';
     const signedImpact = formatSigned(impact);
 
@@ -343,7 +346,7 @@ function logUntakenMaxLinesComparison({
     );
 
     if (outcome.verified && pv.minSteps.length > 0) {
-      console.log(`[MinimaxAI]      Worst MIN Reply: ${formatStepSequence(pv.minSteps)}`);
+      console.log(`[MinimaxAI]      Worst MIN Reply: ${formatStepSequence(pv.minSteps, 'PASS', node.passChild?.state)}`);
     }
 
     const untakenDetails = evaluateStateWithProfile(
@@ -605,7 +608,7 @@ export function logPassAnalysis({
       `(Minimax: ${bestRejectedChild.minimaxScore.toFixed(2)} vs Pass Minimax: ${passBaselineScore.toFixed(2)})`
     );
     if (pv.minSteps.length > 0) {
-      console.log(`[MinimaxAI] Punishing MIN Reply: ${formatStepSequence(pv.minSteps)}`);
+      console.log(`[MinimaxAI] Punishing MIN Reply: ${formatStepSequence(pv.minSteps, 'PASS', pv.endMaxNode?.passChild?.state)}`);
     }
   }
   if (highestOption && highestDetails) {

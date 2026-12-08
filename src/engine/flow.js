@@ -3,8 +3,8 @@
  * Top-level player actions and turn progression flow.
  */
 
-import { GameEngine, instantiateEntity } from './index.js';
-import { getAvatar, resolveResourceKey, LINES, CARD_CATALOG, hasEngineFlag, isNameOrIdOnBoard, canAffordCost, payCost, findEntity, getAttackCost, queryState, normalizeEntityCooldownGroups, getAbilityCooldownGroup, hasUsedCooldownGroup, markCooldownGroupUsed, isAttackAbility, canReuseAbilityCooldownGroup } from './utils.js';
+import { GameEngine } from './index.js';
+import { getAvatar, resolveResourceKey, LINES, CARD_CATALOG, hasEngineFlag, isNameOrIdOnBoard, canAffordCost, payCost, findEntity, getAttackCost, queryState, normalizeEntityCooldownGroups, getAbilityCooldownGroup, hasUsedCooldownGroup, markCooldownGroupUsed, isAttackAbility, canReuseAbilityCooldownGroup, instantiateEntity } from './utils.js';
 import { HarvestAction, PlayAction, sweepTurnEffects } from './actions/action_index.js';
 import { generateId, shuffleArray } from './prandom.js';
 
@@ -143,7 +143,7 @@ export function startTurn(state, engine) {
 
         if (pId === 'player2') {
             const catalogDummy = state.catalog?.find(c => c.id === 'target_dummy' || c.name === 'Target Dummy') || CARD_CATALOG.find(c => c.id === 'target_dummy' || c.name === 'Target Dummy');
-            let dummy = catalogDummy
+            const dummy = catalogDummy
                 ? instantiateEntity(catalogDummy, state.abilityCatalog || [], null, pId)
                 : {
                     id: 'target_dummy', name: 'Target Dummy', type: 'unit', tribe: 'Robot', health: 1, maxHealth: 1, strength: 1, readiness: 0, abilities: []
@@ -318,7 +318,7 @@ export function playCard(state, playerId, cardId, targetLine = 'back', chosenAbi
 export function executeEntityAction(state, playerId, entityId, actionType, abilityId, targetId, targetLine, abilityInstanceId = null) {
     state._actionDepth = 0;
     if (actionType === 'ABILITY' || actionType === 'ATTACK') {
-        let entity = findEntity(state, playerId, entityId);
+        const entity = findEntity(state, playerId, entityId);
         if (!entity) return { success: false, reason: "Entity not found" };
 
         let ability = entity.abilities?.find(a =>
@@ -356,7 +356,7 @@ export function executeEntityAction(state, playerId, entityId, actionType, abili
         const engine = new GameEngine(state);
         engine.emit('ON_ACT', { source: entity, eventContext: { abilityId, actionType, targetId } });
         engine.processingDepth = 1;
-        engine.executeAbility(ability, entity, { target: targetEntity });
+        engine.executeAbility(ability, entity, { target: targetEntity }, playerId);
         return { success: true };
     }
     return { success: false, reason: "Unknown action" };

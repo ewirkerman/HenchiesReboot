@@ -2,6 +2,7 @@ import {
   hashString32,
   isPlayerDead,
   prepareFairSampleState,
+  reseedFairStateInPlace,
   snapshotPlayerDecks,
   didDecksChangeFromSnapshot,
   diagnoseMoveNonDeterminism,
@@ -37,6 +38,68 @@ export class MoveSimulator {
       const prev = ai.activeRngTracker.deterministicUndoableFlags.get(key) || 0;
       ai.activeRngTracker.deterministicUndoableFlags.set(key, prev + 1);
     }
+  }
+
+  /**
+   * Executes and evaluates a single greedy MIN rollout step directly on `currentState`
+   * without cloning, skipping `hashGameState` when `skipHash` is enabled.
+   */
+  simulateMinStepInPlace(
+    currentState,
+    opponentId,
+    move,
+    candidateDepth = Infinity,
+    phaseLabel = 'MIN',
+    skipHash = false
+  ) {
+    const ai = this.ai;
+    currentState.history_log = [];
+    currentState._irreversibleActionOccurred = false;
+
+    // Handle Fair-mode non-undoable actions in place on the rollout's private state
+    // so RNG/deck-touching steps do not force a full branch clone.
+    if (!ai.unfair && move?.action?.undoable === false) {
+      const actionId = move?.action?.abilityId || move?.action?.cardId || move?.action?.type || '';
+      const stepKey = `MIN|${candidateDepth}|${opponentId}|${actionId}|${move?.targetId || ''}|${move?.targetLine || ''}`;
+      const baseSeed = ((ai.currentSearchSeed || 0x9E3779B9) ^ hashString32(stepKey)) >>> 0;
+      reseedFairStateInPlace(currentState, baseSeed, true);
+    }
+
+    const preRngSeed = currentState.rngSeed;
+    const preDeckSnap = snapshotPlayerDecks(currentState);
+
+    let res;
+    try {
+      res = ai.applyMoveToState(currentState, move, opponentId);
+    } catch (err) {
+      return { success: false, error: err };
+    }
+    if (!res?.success) {
+      return {
+        success: false,
+        reason: res?.reason || 'Engine rejected move',
+        result: res
+      };
+    }
+
+    const deckChanged = didDecksChangeFromSnapshot(preDeckSnap, currentState);
+    const diag = diagnoseMoveNonDeterminism(move, preRngSeed, currentState, res, deckChanged);
+    const nonDeterministic = diag.needsResampling;
+    this.recordRngDiagnostic(phaseLabel, currentState, move, diag, 1);
+
+    let raw = evaluateStateWithProfile(currentState, ai.playerId, ai.profile, false).total;
+    if (Number.isNaN(raw)) return { success: false, reason: 'NaN evaluation' };
+    raw = evaluateCrackBackScore(currentState, raw, ai.playerId, opponentId);
+
+    return {
+      success: true,
+      state: currentState,
+      stateHash: skipHash ? null : hashGameState(currentState),
+      rawScore: raw,
+      nonDeterministic,
+      deckChanged,
+      samples: 1
+    };
   }
 
   simulateAndEvaluateMove(

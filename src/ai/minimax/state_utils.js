@@ -1,11 +1,14 @@
 import {
+  GameEngine,
   LINES,
   getAvatar,
   getOwnerId,
   resolveResourceKey,
   resolveTargetById,
+  cloneEntityFast,
   cloneGameState
 } from '../../engine/index.js';
+import { sweepTurnEffects } from '../../engine/actions/core.js';
 import { shuffleArray } from '../../engine/prandom.js';
 import { getEntitySignature } from '../base.js';
 
@@ -18,6 +21,22 @@ const NON_RESOURCE_COST_KEYS = new Set([
   'requiresNoReadiness',
   'tribe'
 ]);
+
+const SILENT_DEBUG_CONFIG = Object.freeze({ suppressAll: true });
+
+const HOOK_TURN_ENDING = 1 << 0;
+const HOOK_EXPIRING = 1 << 1;
+const HOOK_TURN_ENDED = 1 << 2;
+const HOOK_TURN_STARTING = 1 << 3;
+const HOOK_TURN_STARTED = 1 << 4;
+const HOOK_ALL =
+  HOOK_TURN_ENDING |
+  HOOK_EXPIRING |
+  HOOK_TURN_ENDED |
+  HOOK_TURN_STARTING |
+  HOOK_TURN_STARTED;
+
+const TRIGGER_HOOK_BIT_CACHE = new Map();
 
 export function nowMs() {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -103,35 +122,63 @@ export function getUnitReadiness(unit) {
 function configureSilentSimulation(simState) {
   simState.simulation = true;
   simState.isReconstructing = true; // Suppresses engine `log()` / `warn()` console spam
-  simState.debugConfig = { suppressAll: true }; // Skips trigger near-miss formatting
+  simState.debugConfig = SILENT_DEBUG_CONFIG; // Skips trigger near-miss formatting
   simState.history_log = []; // Prevents cloning growing match logs across hundreds of nodes
   simState._irreversibleActionOccurred = false;
   return simState;
 }
 
 /**
- * Creates the initial clean simulation root clone from the live game state.
+ * Clones a live game state into a silent simulation root and marks idle pile
+ * cards (`deck`, `discard`, `banish`) as copy-on-write so downstream branch
+ * clones only shallow-copy those pile arrays until a card is actually touched.
  */
-export function prepareSimState(liveState) {
-  const savedLog = liveState.history_log;
-  let simState;
-  try {
-    liveState.history_log = [];
-    simState = cloneGameState(liveState);
-  } finally {
-    liveState.history_log = savedLog;
+export function prepareSimState(state) {
+  const simState = cloneGameState(state);
+  configureSilentSimulation(simState);
+  if (simState.players) {
+    for (const pid in simState.players) {
+      const p = simState.players[pid];
+      if (!p) continue;
+      for (const pile of ['deck', 'discard', 'banish']) {
+        const arr = p[pile];
+        if (!Array.isArray(arr)) continue;
+        for (let i = 0; i < arr.length; i++) {
+          if (arr[i] && typeof arr[i] === 'object') {
+            arr[i]._cowPile = true;
+          }
+        }
+      }
+    }
   }
-  return configureSilentSimulation(simState);
+  return simState;
 }
 
 /**
- * Clones an existing simulation node state while keeping `history_log` empty and
- * resetting the per-step `_irreversibleActionOccurred` marker.
+ * Clones an already-prepared simulation branch state while keeping simulation
+ * flags and silent logging intact.
  */
 export function cloneSimBranchState(simState) {
-  simState.history_log = [];
-  const next = cloneGameState(simState);
-  return configureSilentSimulation(next);
+  const branch = cloneGameState(simState);
+  return configureSilentSimulation(branch);
+}
+
+/**
+ * Reseeds a Fair-mode simulation state in place and optionally shuffles hidden
+ * decks using the engine's seeded PRNG.
+ */
+export function reseedFairStateInPlace(state, sampleSeed, shuffleDecks = true) {
+  if (!state) return state;
+  state.rngSeed = (Number(sampleSeed) || 1) >>> 0;
+  if (shuffleDecks && state.players) {
+    for (const pid in state.players) {
+      const deck = state.players[pid]?.deck;
+      if (Array.isArray(deck) && deck.length > 1) {
+        shuffleArray(state, deck);
+      }
+    }
+  }
+  return state;
 }
 
 /**
@@ -140,16 +187,7 @@ export function cloneSimBranchState(simState) {
  */
 export function prepareFairSampleState(baseState, sampleSeed, shuffleDecks = true) {
   const sampleState = cloneSimBranchState(baseState);
-  sampleState.rngSeed = (((baseState.rngSeed || 0) ^ sampleSeed) >>> 0) || 1;
-
-  if (shuffleDecks && sampleState.players) {
-    for (const p of Object.values(sampleState.players)) {
-      if (Array.isArray(p?.deck) && p.deck.length > 1) {
-        shuffleArray(sampleState, p.deck);
-      }
-    }
-  }
-  return sampleState;
+  return reseedFairStateInPlace(sampleState, sampleSeed, shuffleDecks);
 }
 
 /**
@@ -257,16 +295,153 @@ function refreshEntityForTurn(entity) {
   }
 }
 
+function getTriggerHookBit(trigger) {
+  if (typeof trigger !== 'string' || trigger.length === 0) return 0;
+  let bit = TRIGGER_HOOK_BIT_CACHE.get(trigger);
+  if (bit !== undefined) return bit;
+
+  const upper = trigger.toUpperCase();
+  bit = 0;
+  if (upper.includes('TURN_ENDING')) bit |= HOOK_TURN_ENDING;
+  if (upper.includes('TURN_ENDED')) bit |= HOOK_TURN_ENDED;
+  if (upper.includes('TURN_STARTING')) bit |= HOOK_TURN_STARTING;
+  if (upper.includes('TURN_STARTED')) bit |= HOOK_TURN_STARTED;
+
+  TRIGGER_HOOK_BIT_CACHE.set(trigger, bit);
+  return bit;
+}
+
+function collectEntityHookBits(ent, endingPlayerId, wantedMask, found, checkTriggers) {
+  if (!ent) return found;
+
+  if (checkTriggers && (wantedMask & ~HOOK_EXPIRING)) {
+    const abilities = ent.abilities;
+    if (Array.isArray(abilities) && abilities.length > 0) {
+      for (let i = 0; i < abilities.length; i++) {
+        const ab = abilities[i];
+        if (!ab) continue;
+        if (ab.trigger) found |= getTriggerHookBit(ab.trigger);
+        const extras = ab.additionalTriggers;
+        if (Array.isArray(extras) && extras.length > 0) {
+          for (let ti = 0; ti < extras.length; ti++) {
+            found |= getTriggerHookBit(extras[ti]);
+          }
+        }
+        if ((found & wantedMask) === wantedMask) return found;
+      }
+    }
+  }
+
+  if ((wantedMask & HOOK_EXPIRING) && !(found & HOOK_EXPIRING) && endingPlayerId) {
+    const effects = ent.activeEffects;
+    if (Array.isArray(effects) && effects.length > 0) {
+      for (let i = 0; i < effects.length; i++) {
+        if (effects[i]?.expiresAt === endingPlayerId) {
+          found |= HOOK_EXPIRING;
+          if ((found & wantedMask) === wantedMask) return found;
+          break;
+        }
+      }
+    }
+  }
+
+  const atts = ent.attachments;
+  if (Array.isArray(atts) && atts.length > 0) {
+    for (let i = 0; i < atts.length; i++) {
+      found = collectEntityHookBits(atts[i], endingPlayerId, wantedMask, found, checkTriggers);
+      if ((found & wantedMask) === wantedMask) return found;
+    }
+  }
+
+  return found;
+}
+
+function scanTurnTransitionHooks(state, endingPlayerId, wantedMask) {
+  if (!wantedMask || !state?.players) return 0;
+  let found = 0;
+
+  for (const pid in state.players) {
+    const p = state.players[pid];
+    if (!p) continue;
+
+    if (p.lines) {
+      for (let li = 0; li < LINES.length; li++) {
+        const arr = p.lines[LINES[li]];
+        if (!Array.isArray(arr) || arr.length === 0) continue;
+        for (let i = 0; i < arr.length; i++) {
+          found = collectEntityHookBits(arr[i], endingPlayerId, wantedMask, found, true);
+          if ((found & wantedMask) === wantedMask) return found & wantedMask;
+        }
+      }
+    }
+
+    if ((wantedMask & HOOK_EXPIRING) && !(found & HOOK_EXPIRING) && Array.isArray(p.hand) && p.hand.length > 0) {
+      for (let i = 0; i < p.hand.length; i++) {
+        found = collectEntityHookBits(p.hand[i], endingPlayerId, HOOK_EXPIRING, found, false);
+        if ((found & wantedMask) === wantedMask) return found & wantedMask;
+        if (found & HOOK_EXPIRING) break;
+      }
+    }
+  }
+
+  if (Array.isArray(state.equator) && state.equator.length > 0) {
+    for (let i = 0; i < state.equator.length; i++) {
+      found = collectEntityHookBits(state.equator[i], endingPlayerId, wantedMask, found, true);
+      if ((found & wantedMask) === wantedMask) return found & wantedMask;
+    }
+  }
+
+  return found & wantedMask;
+}
+
 /**
  * Prepares a cloned state for simulating the opponent's turn in MIN:
- * updates `activePlayerId`, clears round `abilityUses`, refreshes opponent readiness,
- * resets opponent `acts` cooldown groups and `attackedThisTurn`, and refills resources.
+ * runs `TURN_ENDING`, `sweepTurnEffects`, and `TURN_ENDED` for the ending player,
+ * emits `TURN_STARTING`, then refreshes resources/readiness (and draws the real
+ * topdeck in UNFAIR mode) before emitting `TURN_STARTED`.
  */
-export function prepareOpponentTurnState(simState, opponentId) {
+export function prepareOpponentTurnState(simState, opponentId, options = {}) {
+  const { unfair = false } = options;
   const oppState = cloneSimBranchState(simState);
+  const endingPlayerId = simState.activePlayerId || (opponentId === 'player1' ? 'player2' : 'player1');
+
+  let engine = null;
+  const getEngine = () => {
+    if (!engine) engine = new GameEngine(oppState);
+    return engine;
+  };
+
+  let hooks = scanTurnTransitionHooks(oppState, endingPlayerId, HOOK_ALL);
+  const ensureHooks = (remainingMask) => {
+    if (hooks === null) {
+      hooks = scanTurnTransitionHooks(oppState, endingPlayerId, remainingMask);
+    }
+    return hooks;
+  };
+
+  if (ensureHooks(HOOK_ALL) & HOOK_TURN_ENDING) {
+    getEngine().emit('TURN_ENDING', { playerId: endingPlayerId });
+    hooks = null;
+  }
+
+  if (ensureHooks(HOOK_EXPIRING | HOOK_TURN_ENDED | HOOK_TURN_STARTING | HOOK_TURN_STARTED) & HOOK_EXPIRING) {
+    sweepTurnEffects(getEngine(), endingPlayerId);
+    hooks = null;
+  }
+
+  if (ensureHooks(HOOK_TURN_ENDED | HOOK_TURN_STARTING | HOOK_TURN_STARTED) & HOOK_TURN_ENDED) {
+    getEngine().emit('TURN_ENDED', { playerId: endingPlayerId });
+    hooks = null;
+  }
+
   oppState.turnPhase = 'ACTION_PHASE';
   oppState.activePlayerId = opponentId;
   oppState.abilityUses = {};
+
+  if (ensureHooks(HOOK_TURN_STARTING | HOOK_TURN_STARTED) & HOOK_TURN_STARTING) {
+    getEngine().emit('TURN_STARTING', { playerId: opponentId });
+    hooks = null;
+  }
 
   const opponent = oppState.players?.[opponentId];
   if (opponent) {
@@ -284,6 +459,18 @@ export function prepareOpponentTurnState(simState, opponentId) {
         }
       }
     }
+
+    // In UNFAIR mode, draw the opponent's actual next topdeck for MIN lookahead
+    if (unfair && Array.isArray(opponent.deck) && opponent.deck.length > 0) {
+      let drawn = opponent.deck.pop();
+      if (drawn && drawn._cowPile) {
+        drawn = cloneEntityFast(drawn, null);
+        drawn._cowPile = false;
+      }
+      if (drawn && Array.isArray(opponent.hand)) {
+        opponent.hand.push(drawn);
+      }
+    }
   }
 
   if (Array.isArray(oppState.equator)) {
@@ -295,6 +482,10 @@ export function prepareOpponentTurnState(simState, opponentId) {
     }
   }
 
+  if (ensureHooks(HOOK_TURN_STARTED) & HOOK_TURN_STARTED) {
+    getEngine().emit('TURN_STARTED', { playerId: opponentId });
+  }
+
   return oppState;
 }
 
@@ -303,55 +494,184 @@ export function prepareOpponentTurnState(simState, opponentId) {
 // ============================================================================
 
 export function hashGameState(state) {
-  const parts = [`T(${state.activePlayerId || ''}|${state.turnPhase || ''})`];
-  const playerIds = Object.keys(state.players || {}).sort();
+  const players = state.players || {};
+  const hasCanonicalPlayers = players.player1 !== undefined && players.player2 !== undefined &&
+    Object.keys(players).length === 2;
+  const playerIds = hasCanonicalPlayers ? ['player1', 'player2'] : Object.keys(players).sort();
 
-  for (const pid of playerIds) {
-    const p = state.players[pid];
+  let hash = `T(${state.activePlayerId || ''}|${state.turnPhase || ''})`;
+
+  for (let pi = 0; pi < playerIds.length; pi++) {
+    const pid = playerIds[pi];
+    const p = players[pid];
     if (!p) continue;
 
-    const resParts = p.resources
-      ? Object.keys(p.resources)
-        .sort()
-        .map((t) => `${t}=${p.resources[t].current ?? 0}/${p.resources[t].max ?? 0}`)
-        .join(',')
-      : '';
+    let resParts = '';
+    if (p.resources) {
+      const rKeys = Object.keys(p.resources);
+      if (rKeys.length > 1) rKeys.sort();
+      for (let ri = 0; ri < rKeys.length; ri++) {
+        const t = rKeys[ri];
+        const r = p.resources[t];
+        if (ri > 0) resParts += ',';
+        resParts += `${t}=${r.current ?? 0}/${r.max ?? 0}`;
+      }
+    }
 
-    const handPart = Array.isArray(p.hand)
-      ? p.hand.map((c) => getEntitySignature(state, c)).sort().join(';')
-      : '';
+    let handPart = '';
+    if (Array.isArray(p.hand) && p.hand.length > 0) {
+      if (p.hand.length === 1) {
+        handPart = getEntitySignature(state, p.hand[0]);
+      } else {
+        const sigs = new Array(p.hand.length);
+        for (let i = 0; i < p.hand.length; i++) sigs[i] = getEntitySignature(state, p.hand[i]);
+        sigs.sort();
+        handPart = sigs.join(';');
+      }
+    }
 
-    const discardPart = Array.isArray(p.discard)
-      ? p.discard.map((c) => c.id).sort().join(',')
-      : '';
+    let discardPart = '';
+    if (Array.isArray(p.discard) && p.discard.length > 0) {
+      if (p.discard.length === 1) {
+        discardPart = p.discard[0].id;
+      } else {
+        const ids = new Array(p.discard.length);
+        for (let i = 0; i < p.discard.length; i++) ids[i] = p.discard[i].id;
+        ids.sort();
+        discardPart = ids.join(',');
+      }
+    }
 
-    const banishPart = Array.isArray(p.banish)
-      ? p.banish.map((c) => c.id).sort().join(',')
-      : '';
+    let banishPart = '';
+    if (Array.isArray(p.banish) && p.banish.length > 0) {
+      if (p.banish.length === 1) {
+        banishPart = p.banish[0].id;
+      } else {
+        const ids = new Array(p.banish.length);
+        for (let i = 0; i < p.banish.length; i++) ids[i] = p.banish[i].id;
+        ids.sort();
+        banishPart = ids.join(',');
+      }
+    }
 
     const deckCount = Array.isArray(p.deck) ? p.deck.length : 0;
 
-    const lineParts = p.lines
-      ? LINES.map((line) => {
-        const units = Array.isArray(p.lines[line])
-          ? p.lines[line].map((u) => getEntitySignature(state, u)).sort().join(';')
-          : '';
-        return `${line}[${units}]`;
-      }).join('|')
-      : '';
+    let lineParts = '';
+    if (p.lines) {
+      for (let li = 0; li < LINES.length; li++) {
+        const line = LINES[li];
+        const arr = p.lines[line];
+        if (li > 0) lineParts += '|';
+        if (!Array.isArray(arr) || arr.length === 0) {
+          lineParts += `${line}[]`;
+        } else if (arr.length === 1) {
+          lineParts += `${line}[${getEntitySignature(state, arr[0])}]`;
+        } else {
+          const sigs = new Array(arr.length);
+          for (let ui = 0; ui < arr.length; ui++) sigs[ui] = getEntitySignature(state, arr[ui]);
+          sigs.sort();
+          lineParts += `${line}[${sigs.join(';')}]`;
+        }
+      }
+    }
 
-    parts.push(`P(${pid}|R:${resParts}|DK:${deckCount}|D:${discardPart}|B:${banishPart}|H:${handPart}|L:${lineParts})`);
+    hash += `#P(${pid}|R:${resParts}|DK:${deckCount}|D:${discardPart}|B:${banishPart}|H:${handPart}|L:${lineParts})`;
   }
 
-  const eqPart = Array.isArray(state.equator)
-    ? state.equator
-      .map((item) => `${item.ownerId || getOwnerId(state, item) || ''}:${getEntitySignature(state, item)}`)
-      .sort()
-      .join(';')
-    : '';
+  let eqPart = '';
+  if (Array.isArray(state.equator) && state.equator.length > 0) {
+    if (state.equator.length === 1) {
+      const item = state.equator[0];
+      eqPart = `${item.ownerId || getOwnerId(state, item) || ''}:${getEntitySignature(state, item)}`;
+    } else {
+      const sigs = new Array(state.equator.length);
+      for (let i = 0; i < state.equator.length; i++) {
+        const item = state.equator[i];
+        sigs[i] = `${item.ownerId || getOwnerId(state, item) || ''}:${getEntitySignature(state, item)}`;
+      }
+      sigs.sort();
+      eqPart = sigs.join(';');
+    }
+  }
 
-  parts.push(`EQ[${eqPart}]`);
-  return parts.join('#');
+  return `${hash}#EQ[${eqPart}]`;
+}
+
+function locateEntityWithPositionKey(state, entityId) {
+  if (!state || !entityId) return null;
+  const players = state.players || {};
+  const playerIds = players.player1 !== undefined && players.player2 !== undefined
+    ? ['player1', 'player2']
+    : Object.keys(players);
+
+  // 1. Check board lines & attachments for all players first
+  for (let pi = 0; pi < playerIds.length; pi++) {
+    const pid = playerIds[pi];
+    const lines = players[pid]?.lines;
+    if (!lines) continue;
+    for (let li = 0; li < LINES.length; li++) {
+      const lineName = LINES[li];
+      const units = lines[lineName];
+      if (!Array.isArray(units)) continue;
+      for (let ui = 0; ui < units.length; ui++) {
+        const unit = units[ui];
+        if (!unit) continue;
+        if (unit.instanceId === entityId || unit.id === entityId) {
+          return { entity: unit, posKey: `line:${pid}:${lineName}` };
+        }
+        if (Array.isArray(unit.attachments)) {
+          for (let ai = 0; ai < unit.attachments.length; ai++) {
+            const att = unit.attachments[ai];
+            if (att && (att.instanceId === entityId || att.id === entityId)) {
+              return { entity: att, posKey: `attachment:${pid}:${lineName}:${unit.instanceId || unit.id}` };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Check hands
+  for (let pi = 0; pi < playerIds.length; pi++) {
+    const pid = playerIds[pi];
+    const hand = players[pid]?.hand;
+    if (!Array.isArray(hand)) continue;
+    for (let i = 0; i < hand.length; i++) {
+      const c = hand[i];
+      if (c && (c.instanceId === entityId || c.id === entityId)) {
+        return { entity: c, posKey: `hand:${pid}` };
+      }
+    }
+  }
+
+  // 3. Check equator
+  if (Array.isArray(state.equator)) {
+    for (let i = 0; i < state.equator.length; i++) {
+      const item = state.equator[i];
+      if (item && (item.instanceId === entityId || item.id === entityId)) {
+        return { entity: item, posKey: `equator:${item.ownerId || getOwnerId(state, item) || ''}` };
+      }
+    }
+  }
+
+  // 4. Check discard, banish, and deck last
+  const piles = ['discard', 'banish', 'deck'];
+  for (let zi = 0; zi < piles.length; zi++) {
+    const pile = piles[zi];
+    for (let pi = 0; pi < playerIds.length; pi++) {
+      const pid = playerIds[pi];
+      const arr = players[pid]?.[pile];
+      if (!Array.isArray(arr)) continue;
+      for (let i = 0; i < arr.length; i++) {
+        const c = arr[i];
+        if (c && (c.instanceId === entityId || c.id === entityId)) {
+          return { entity: c, posKey: `${pile}:${pid}` };
+        }
+      }
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -361,51 +681,8 @@ export function hashGameState(state) {
  */
 export function getEntityPositionKey(state, entityId) {
   if (!state || !entityId) return 'unknown';
-
-  const players = state.players || {};
-  for (const pid of Object.keys(players)) {
-    const player = players[pid];
-    if (!player) continue;
-
-    if (Array.isArray(player.hand) &&
-      player.hand.some((c) => c && (c.instanceId === entityId || c.id === entityId))) {
-      return `hand:${pid}`;
-    }
-
-    if (player.lines) {
-      for (const lineName of LINES) {
-        const units = player.lines[lineName];
-        if (!Array.isArray(units)) continue;
-        for (const unit of units) {
-          if (!unit) continue;
-          if (unit.instanceId === entityId || unit.id === entityId) {
-            return `line:${pid}:${lineName}`;
-          }
-          if (Array.isArray(unit.attachments) &&
-            unit.attachments.some((att) => att && (att.instanceId === entityId || att.id === entityId))) {
-            return `attachment:${pid}:${lineName}:${unit.instanceId || unit.id}`;
-          }
-        }
-      }
-    }
-
-    for (const pile of ['discard', 'banish', 'deck']) {
-      if (Array.isArray(player[pile]) &&
-        player[pile].some((c) => c && (c.instanceId === entityId || c.id === entityId))) {
-        return `${pile}:${pid}`;
-      }
-    }
-  }
-
-  if (Array.isArray(state.equator)) {
-    for (const item of state.equator) {
-      if (item && (item.instanceId === entityId || item.id === entityId)) {
-        return `equator:${item.ownerId || getOwnerId(state, item) || ''}`;
-      }
-    }
-  }
-
-  return 'other';
+  const hit = locateEntityWithPositionKey(state, entityId);
+  return hit ? hit.posKey : 'other';
 }
 
 /**
@@ -416,17 +693,22 @@ export function getEntityPositionKey(state, entityId) {
  */
 export function getSourceBranchSignature(state, entityId) {
   if (!entityId) return 'no-source';
-  const entity = resolveTargetById(state, entityId);
+  const hit = locateEntityWithPositionKey(state, entityId);
+  const entity = hit ? hit.entity : resolveTargetById(state, entityId);
   if (!entity) return `id:${entityId}`;
 
-  const posKey = getEntityPositionKey(state, entityId);
+  const posKey = hit ? hit.posKey : 'other';
   const entitySig = getEntitySignature(state, entity);
-  const actsPart = entity.acts && typeof entity.acts === 'object'
-    ? Object.keys(entity.acts)
-      .sort()
-      .map((k) => `${k}=${entity.acts[k]}`)
-      .join(',')
-    : '';
+  let actsPart = '';
+  if (entity.acts && typeof entity.acts === 'object') {
+    const keys = Object.keys(entity.acts);
+    if (keys.length === 1) {
+      actsPart = `${keys[0]}=${entity.acts[keys[0]]}`;
+    } else if (keys.length > 1) {
+      keys.sort();
+      actsPart = keys.map((k) => `${k}=${entity.acts[k]}`).join(',');
+    }
+  }
   const attackedPart = entity.attackedThisTurn ? '1' : '0';
 
   return `${posKey}|${entitySig}|A:${actsPart}|ATK:${attackedPart}`;

@@ -3,9 +3,66 @@
  * Logic for determining valid targets and available actions.
  */
 
-import { hasEngineFlag, getReadinessFloor, resolveResourceKey, isUndoable, findEntity, canAffordCost, evaluatePayment, getAttackCost, isEntityOnBoard, isAutoCast, getAvatar, findEntityLocation, queryState, checkReadinessAffordability, getAbilityCooldownGroup, hasUsedCooldownGroup, isAttackAbility, canReuseAbilityCooldownGroup } from './utils.js';
+import {
+    LINES,
+    isFieldZone,
+    hasEngineFlag,
+    getReadinessFloor,
+    isUndoable,
+    findEntity,
+    canAffordCost,
+    evaluatePayment,
+    getAttackCost,
+    isEntityOnBoard,
+    isAutoCast,
+    getAvatar,
+    findEntityLocation,
+    queryState,
+    checkReadinessAffordability,
+    getAbilityCooldownGroup,
+    hasUsedCooldownGroup,
+    isAttackAbility,
+    canReuseAbilityCooldownGroup,
+    normalizeEntityCooldownGroups
+} from './utils.js';
 import { GameEngine } from './index.js';
 import { isTransformNoOp } from './actions/transform.js';
+
+const PLAY_TRIGGERS_SET = new Set([
+    'PLAY',
+    'PLAY_OPTIONAL',
+    'ON_BE_PLAYED',
+    'WOULD_PLAY',
+    'WOULD_BE_PLAYED',
+    'MODIFY_PLAY'
+]);
+
+const DEFAULT_PLAY_TRIGGERS_SET = new Set([
+    'PLAY',
+    'ON_PLAY',
+    'ON_BE_PLAYED',
+    'PLAYED',
+    'MODIFY_PLAY',
+    'WOULD_PLAY',
+    'WOULD_BE_PLAYED'
+]);
+
+const VALID_ABILITY_ACTION_TRIGGERS = new Set([
+    'MANUAL',
+    'PLAY',
+    'PLAY_OPTIONAL',
+    'ON_PLAY',
+    'ON_BE_PLAYED',
+    'ON_PLAY_OPTIONAL',
+    'MODIFY_PLAY',
+    'WOULD_PLAY',
+    'WOULD_BE_PLAYED',
+    'WOULD_PLAY_OPTIONAL'
+]);
+
+const FIELD_LINE_SET = new Set(LINES);
+const BATTLELINE_ORDER = ['front', 'mid', 'back', 'sheltered'];
+const HAND_LIKE_ZONES = new Set(['hand', 'discard', 'deck']);
 
 function getStat(entity, statKey) {
     const val = Number(entity[statKey]);
@@ -20,7 +77,17 @@ function extractQuickTargeting(ability) {
 }
 
 function deduplicateTargets(targets) {
-    return targets.filter((t, index, self) => index === self.findIndex(o => o.id === t.id));
+    if (targets.length <= 1) return targets;
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < targets.length; i++) {
+        const t = targets[i];
+        if (!seen.has(t.id)) {
+            seen.add(t.id);
+            out.push(t);
+        }
+    }
+    return out;
 }
 
 function isHidden(state, entity) {
@@ -55,7 +122,7 @@ function matchesEntityType(target, qt) {
 }
 
 function isPlayTrigger(trigger) {
-    return ['PLAY', 'PLAY_OPTIONAL', 'ON_BE_PLAYED', 'WOULD_PLAY', 'WOULD_BE_PLAYED', 'MODIFY_PLAY'].includes(trigger);
+    return PLAY_TRIGGERS_SET.has(trigger);
 }
 
 function isDefaultPlayAbility(ability) {
@@ -63,7 +130,7 @@ function isDefaultPlayAbility(ability) {
     if (trigger === 'PLAY_OPTIONAL') return false;
     if (trigger === 'MANUAL' && ability?.passiveFlags?.includes('ACTIVATE_FROM_HAND')) return false;
     if (ability?.activation?.method === 'PLAYER_CHOICE') return false;
-    return ['PLAY', 'ON_PLAY', 'ON_BE_PLAYED', 'PLAYED', 'MODIFY_PLAY', 'WOULD_PLAY', 'WOULD_BE_PLAYED'].includes(trigger);
+    return DEFAULT_PLAY_TRIGGERS_SET.has(trigger);
 }
 
 function checkAttackTargetValidity(state, attacker, target, usePerception) {
@@ -73,60 +140,93 @@ function checkAttackTargetValidity(state, attacker, target, usePerception) {
     return true;
 }
 
-function getFieldTargets(state, targetPlayerId, isValidTarget, enforceBattlelines = false) {
-    const logicalLines = { taunt: [], bodyguard: [], avatar: [], front: [], mid: [], back: [], sheltered: [], sideline: [] };
-    let allValidTargets = [];
+function getFieldTargets(state, targetPlayerId, attacker, usePerception, enforceBattlelines = false) {
+    const lines = state.players?.[targetPlayerId]?.lines;
+    if (!lines) return [];
 
-    const locs = queryState(state, {
-        players: [targetPlayerId],
-        zones: ['LINES'],
-        findAll: true,
-        ignoreAttachments: true,
-        target: isValidTarget
-    });
-
-    if (locs) {
-        locs.forEach(loc => {
-            const ent = loc.array[loc.index];
-            const targetObj = { id: ent.instanceId || ent.id, line: loc.zone, playerId: targetPlayerId };
-            allValidTargets.push(targetObj);
-            logicalLines[loc.zone].push(targetObj);
-        });
+    if (!enforceBattlelines) {
+        const allValidTargets = [];
+        for (let li = 0; li < LINES.length; li++) {
+            const lineName = LINES[li];
+            const arr = lines[lineName];
+            if (!arr || arr.length === 0) continue;
+            for (let i = 0; i < arr.length; i++) {
+                const ent = arr[i];
+                if (checkAttackTargetValidity(state, attacker, ent, usePerception)) {
+                    allValidTargets.push({ id: ent.instanceId || ent.id, line: lineName, playerId: targetPlayerId });
+                }
+            }
+        }
+        return allValidTargets;
     }
 
-    if (!enforceBattlelines) return allValidTargets;
-    return getBattlelineTargets(logicalLines);
-}
-
-function getBattlelineTargets(logicalLines) {
-    if (logicalLines['taunt'].length > 0) {
-        return logicalLines['taunt'];
+    // Fast path when enforcing battlelines: check taunt first, then front->sheltered, bodyguard/avatar, sideline
+    const tauntArr = lines.taunt;
+    if (tauntArr && tauntArr.length > 0) {
+        const tauntTargets = [];
+        for (let i = 0; i < tauntArr.length; i++) {
+            const ent = tauntArr[i];
+            if (checkAttackTargetValidity(state, attacker, ent, usePerception)) {
+                tauntTargets.push({ id: ent.instanceId || ent.id, line: 'taunt', playerId: targetPlayerId });
+            }
+        }
+        if (tauntTargets.length > 0) return tauntTargets;
     }
 
     const validTargets = [];
-    for (const line of ['front', 'mid', 'back', 'sheltered']) {
-        if (logicalLines[line].length > 0) {
-            validTargets.push(...logicalLines[line]);
-            break;
+    for (let li = 0; li < BATTLELINE_ORDER.length; li++) {
+        const lineName = BATTLELINE_ORDER[li];
+        const arr = lines[lineName];
+        if (!arr || arr.length === 0) continue;
+        let foundInLine = false;
+        for (let i = 0; i < arr.length; i++) {
+            const ent = arr[i];
+            if (checkAttackTargetValidity(state, attacker, ent, usePerception)) {
+                validTargets.push({ id: ent.instanceId || ent.id, line: lineName, playerId: targetPlayerId });
+                foundInLine = true;
+            }
+        }
+        if (foundInLine) break;
+    }
+
+    let foundBodyguard = false;
+    const bgArr = lines.bodyguard;
+    if (bgArr && bgArr.length > 0) {
+        for (let i = 0; i < bgArr.length; i++) {
+            const ent = bgArr[i];
+            if (checkAttackTargetValidity(state, attacker, ent, usePerception)) {
+                validTargets.push({ id: ent.instanceId || ent.id, line: 'bodyguard', playerId: targetPlayerId });
+                foundBodyguard = true;
+            }
+        }
+    }
+    if (!foundBodyguard) {
+        const avArr = lines.avatar;
+        if (avArr && avArr.length > 0) {
+            for (let i = 0; i < avArr.length; i++) {
+                const ent = avArr[i];
+                if (checkAttackTargetValidity(state, attacker, ent, usePerception)) {
+                    validTargets.push({ id: ent.instanceId || ent.id, line: 'avatar', playerId: targetPlayerId });
+                }
+            }
         }
     }
 
-    if (logicalLines['bodyguard'].length > 0) {
-        validTargets.push(...logicalLines['bodyguard']);
-    } else if (logicalLines['avatar'].length > 0) {
-        validTargets.push(...logicalLines['avatar']);
-    }
-
-    if (logicalLines['sideline'].length > 0) {
-        validTargets.push(...logicalLines['sideline']);
+    const sideArr = lines.sideline;
+    if (sideArr && sideArr.length > 0) {
+        for (let i = 0; i < sideArr.length; i++) {
+            const ent = sideArr[i];
+            if (checkAttackTargetValidity(state, attacker, ent, usePerception)) {
+                validTargets.push({ id: ent.instanceId || ent.id, line: 'sideline', playerId: targetPlayerId });
+            }
+        }
     }
 
     return validTargets;
 }
 
 function resolvePerspectiveTargets(state, defenderId, attacker, usePerception, enforceBattlelines = true) {
-    const isValid = (u) => checkAttackTargetValidity(state, attacker, u, usePerception);
-    return getFieldTargets(state, defenderId, isValid, enforceBattlelines);
+    return getFieldTargets(state, defenderId, attacker, usePerception, enforceBattlelines);
 }
 
 export function getValidAttackTargets(state, attackerOwnerId, attackerEntity = null) {
@@ -136,45 +236,57 @@ export function getValidAttackTargets(state, attackerOwnerId, attackerEntity = n
 
     if (hasPerception(state, attackerEntity)) {
         const perceptionTargets = resolvePerspectiveTargets(state, defenderId, attackerEntity, true, enforceBattlelines);
-        return deduplicateTargets([...normalTargets, ...perceptionTargets]);
+        if (perceptionTargets.length === 0) return normalTargets;
+        if (normalTargets.length === 0) return perceptionTargets;
+        return deduplicateTargets(normalTargets.concat(perceptionTargets));
     }
 
     return normalTargets;
 }
 
-function checkQuickTargetingValidity(state, target, targetOwnerId, source, sourceOwnerId, qt, isPlay) {
+function checkQuickTargetingValidity(state, target, targetOwnerId, source, sourceOwnerId, qt, isPlay, sourceHasPerception) {
     if (!target) return false;
     if (!matchesAlignment(targetOwnerId, sourceOwnerId, qt)) return false;
     if (!matchesEntityType(target, qt)) return false;
 
     if (!isFriendly(targetOwnerId, sourceOwnerId)) {
-        if (isHidden(state, target) && !hasPerception(state, source) && !isPlay) return false;
+        if (!isPlay && !sourceHasPerception && isHidden(state, target)) return false;
     }
     return true;
 }
 
-function enforceBattlelinesOnTargets(state, targets, playerId, entity) {
+function enforceBattlelinesOnCandidatePairs(state, candidates, playerId, sourceHasPerception) {
     const defenderId = playerId === 'player1' ? 'player2' : 'player1';
+    const validPhysicalTargets = resolvePerspectiveTargets(state, defenderId, null, sourceHasPerception, true);
+    const validIds = new Set();
+    for (let i = 0; i < validPhysicalTargets.length; i++) {
+        validIds.add(validPhysicalTargets[i].id);
+    }
 
-    // Check lines physically, ignoring whether the source is a valid physical attacker
-    const usePerception = hasPerception(state, entity);
-    const validPhysicalTargets = resolvePerspectiveTargets(state, defenderId, null, usePerception);
-
-    return targets.filter(t => {
-        if (isFriendly(t.playerId, playerId)) return true;
-        const isFieldLine = ['front', 'mid', 'back', 'sheltered', 'sideline', 'taunt', 'bodyguard', 'avatar'].includes(t.line);
-        if (!isFieldLine) return true;
-
-        // Boons are intangible non-combat entities, so they are exempt from physical battleline blocking
-        const targetEnt = findEntity(state, t.playerId, t.id);
-        if (targetEnt && targetEnt.type === 'boon') return true;
-
-        return validPhysicalTargets.some(at => at.id === t.id);
-    });
+    const out = [];
+    for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i];
+        const t = cand.targetObj;
+        if (isFriendly(t.playerId, playerId)) {
+            out.push(cand);
+            continue;
+        }
+        if (!FIELD_LINE_SET.has(t.line)) {
+            out.push(cand);
+            continue;
+        }
+        if (cand.ent && cand.ent.type === 'boon') {
+            out.push(cand);
+            continue;
+        }
+        if (validIds.has(t.id)) {
+            out.push(cand);
+        }
+    }
+    return out;
 }
 
-function checkSpecificLogicValidity(engine, state, ability, targetObj, sourceEntity) {
-    const targetEntity = findEntity(state, targetObj.playerId, targetObj.id);
+function checkSpecificLogicValidityForEntity(engine, state, ability, targetEntity, sourceEntity) {
     if (!targetEntity) return false;
 
     if (ability.activation?.logicTree) {
@@ -186,11 +298,11 @@ function checkSpecificLogicValidity(engine, state, ability, targetObj, sourceEnt
     return true;
 }
 
-export function getValidAbilityTargets(state, playerId, entityId, abilityId, abilityInstanceId = null) {
-    const entity = findEntity(state, playerId, entityId);
+export function getValidAbilityTargets(state, playerId, entityId, abilityId, abilityInstanceId = null, preResolved = null) {
+    const entity = preResolved?.entity || findEntity(state, playerId, entityId);
     if (!entity) return [];
 
-    const ability = entity.abilities?.find(a =>
+    const ability = preResolved?.ability || entity.abilities?.find(a =>
         a.abilityId === abilityId && (!abilityInstanceId || a.instanceId === abilityInstanceId)
     );
     if (!ability || ability.activation?.method !== 'PLAYER_CHOICE') return [];
@@ -199,102 +311,150 @@ export function getValidAbilityTargets(state, playerId, entityId, abilityId, abi
     if (!qt) return [];
 
     const isPlay = isPlayTrigger(ability.trigger);
+    const sourceHasPerception = !isPlay && hasPerception(state, entity);
+    const sourceRefId = entity.instanceId || entity.id;
 
     // Map abstract QuickTargeting zones to structural queryState aliases safely
     const qtZones = qt.zones || [];
-    const mappedZones = qtZones.map(z => z.toUpperCase() === 'FIELD' ? 'BOARD' : z.toLowerCase());
+    const mappedZones = new Array(qtZones.length);
+    for (let i = 0; i < qtZones.length; i++) {
+        const z = qtZones[i];
+        mappedZones[i] = z.toUpperCase() === 'FIELD' ? 'BOARD' : z.toLowerCase();
+    }
 
-    // Perform a single, massive structural sweep of BOTH players simultaneously
     const locs = queryState(state, {
         players: ['player1', 'player2'],
         zones: mappedZones,
         findAll: true,
         ignoreAttachments: true,
-        target: () => true // CRITICAL FIX: Match every entity in these zones, we will filter tactically below
+        target: () => true
     });
 
-    let targets = [];
+    const allowBoons = Boolean(qt.entityType && qt.entityType.includes('BOON'));
+    let candidates = [];
     if (locs) {
-        locs.forEach(loc => {
+        for (let i = 0; i < locs.length; i++) {
+            const loc = locs[i];
             const ent = loc.array[loc.index];
-            if ((ent.instanceId || ent.id) === (entity.instanceId || entity.id)) return;
+            const entRefId = ent.instanceId || ent.id;
+            if (entRefId === sourceRefId) continue;
 
             // Skip boons unless explicitly requested in the entityType filter
-            if (ent.type === 'boon' && (!qt.entityType || !qt.entityType.includes('BOON'))) return;
+            if (ent.type === 'boon' && !allowBoons) continue;
 
-            // Resolve owner for alignment checks (Equator items without explicit owners default to acting player)
             const targetOwnerId = loc.zone === 'equator' ? (ent.ownerId || playerId) : loc.playerId;
 
-            // Validate tactical eligibility (alignment, type, perception, etc)
-            if (checkQuickTargetingValidity(state, ent, targetOwnerId, entity, playerId, qt, isPlay)) {
-                targets.push({ id: ent.instanceId || ent.id, line: loc.zone, playerId: targetOwnerId });
+            if (checkQuickTargetingValidity(state, ent, targetOwnerId, entity, playerId, qt, isPlay, sourceHasPerception)) {
+                candidates.push({
+                    targetObj: { id: entRefId, line: loc.zone, playerId: targetOwnerId },
+                    ent
+                });
             }
-        });
-    }
-
-    if (qt.includeSelf === true) {
-        const selfLoc = findEntityLocation(state, entity);
-        if (selfLoc) {
-            targets.push({
-                id: entity.instanceId || entity.id,
-                line: selfLoc.zone,
-                playerId: selfLoc.playerId || playerId
-            });
         }
     }
 
-    if (qtZones.includes('FIELD') && !qt.ignoreBattlelines && !isPlay) {
-        targets = enforceBattlelinesOnTargets(state, targets, playerId, entity);
+    if (qt.includeSelf === true) {
+        const selfZone = preResolved?.zone;
+        if (selfZone) {
+            candidates.push({
+                targetObj: {
+                    id: sourceRefId,
+                    line: selfZone,
+                    playerId: entity.ownerId || playerId
+                },
+                ent: entity
+            });
+        } else {
+            const selfLoc = findEntityLocation(state, entity);
+            if (selfLoc) {
+                candidates.push({
+                    targetObj: {
+                        id: sourceRefId,
+                        line: selfLoc.zone,
+                        playerId: selfLoc.playerId || playerId
+                    },
+                    ent: entity
+                });
+            }
+        }
     }
 
-    const engine = new GameEngine(state);
-    targets = targets.filter(t => checkSpecificLogicValidity(engine, state, ability, t, entity));
+    if (candidates.length === 0) return [];
 
-    return deduplicateTargets(targets);
+    if (qtZones.includes('FIELD') && !qt.ignoreBattlelines && !isPlay) {
+        candidates = enforceBattlelinesOnCandidatePairs(state, candidates, playerId, sourceHasPerception);
+        if (candidates.length === 0) return [];
+    }
+
+    const needsLogicTree = Boolean(ability.activation?.logicTree);
+    const engine = needsLogicTree
+        ? (preResolved?.getEngine ? preResolved.getEngine() : (preResolved?.engine || new GameEngine(state)))
+        : null;
+
+    const validTargets = [];
+    for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i];
+        if (checkSpecificLogicValidityForEntity(engine, state, ability, cand.ent, entity)) {
+            validTargets.push(cand.targetObj);
+        }
+    }
+
+    return deduplicateTargets(validTargets);
 }
 
 export function resolveTargetById(state, targetId) {
     if (!targetId) return null;
-    const loc = queryState(state, { target: { _fuzzyId: targetId } });
+    const loc = findEntityLocation(state, { _fuzzyId: targetId });
     return loc ? loc.array[loc.index] : null;
 }
 
 export function acquireTargets(state, ability, source, eventPayload, ownerId) {
-    return ability.effects.map((group, index) => {
-        if (!group) return [];
+    const effects = ability.effects;
+    const result = new Array(effects.length);
+    for (let index = 0; index < effects.length; index++) {
+        const group = effects[index];
+        if (!group) {
+            result[index] = [];
+            continue;
+        }
         let targets = [];
+        const method = group.targetMethod;
 
-        if (group.targetMethod === 'SELF') targets = [source];
-        else if (group.targetMethod === 'EVENT_SOURCE') {
+        if (method === 'SELF') targets = [source];
+        else if (method === 'EVENT_SOURCE') {
             if (eventPayload?.source) targets = [eventPayload.source];
             else if (eventPayload?.playerId) {
                 const av = getAvatar(state, eventPayload.playerId);
                 if (av) targets = [av];
             }
         }
-        else if (group.targetMethod === 'EVENT_TARGET') {
+        else if (method === 'EVENT_TARGET') {
             if (eventPayload?.target) targets = [eventPayload.target];
             else if (eventPayload?.playerId) {
                 const av = getAvatar(state, eventPayload.playerId);
                 if (av) targets = [av];
             }
         }
-        else if (group.targetMethod === 'AVATAR') {
+        else if (method === 'AVATAR') {
             const av = getAvatar(state, ownerId);
             targets = av ? [av] : [];
         }
-        else if (group.targetMethod === 'ENEMY_AVATAR') {
+        else if (method === 'ENEMY_AVATAR') {
             const oppId = ownerId === 'player1' ? 'player2' : 'player1';
             const av = getAvatar(state, oppId);
             targets = av ? [av] : [];
         }
-        else if (group.targetMethod === 'HOST') {
-            const loc = findEntityLocation({ state }, source);
-            if (loc && loc.zone === 'attachment' && loc.host) {
-                targets = [loc.host];
+        else if (method === 'HOST') {
+            if (source.host) {
+                targets = [source.host];
+            } else {
+                const loc = findEntityLocation(state, source);
+                if (loc && loc.zone === 'attachment' && loc.host) {
+                    targets = [loc.host];
+                }
             }
         }
-        else if (group.targetMethod === 'SAME_AS_ACTIVATION') {
+        else if (method === 'SAME_AS_ACTIVATION') {
             const tunneledTargetId = eventPayload?.abilityTargetId || eventPayload?.eventContext?.abilityTargetId;
             if (tunneledTargetId) {
                 const resolvedTarget = resolveTargetById(state, tunneledTargetId);
@@ -306,22 +466,44 @@ export function acquireTargets(state, ability, source, eventPayload, ownerId) {
                 targets = [source];
             }
         }
-        else if (group.targetMethod?.startsWith('AUTO_')) {
-            return [];
+        else if (method?.startsWith('AUTO_')) {
+            result[index] = [];
+            continue;
         }
 
-        if (targets.length === 0 && group.targetMethod === 'SAME_AS_ACTIVATION' && eventPayload?.target) targets = [eventPayload.target];
-        return targets;
-    });
+        if (targets.length === 0 && method === 'SAME_AS_ACTIVATION' && eventPayload?.target) targets = [eventPayload.target];
+        result[index] = targets;
+    }
+    return result;
 }
 
 function isEntityInHand(state, playerId, entity) {
+    const p = state.players?.[playerId];
+    if (!p) return false;
     const refId = entity.instanceId || entity.id;
-    return !!queryState(state, {
-        players: [playerId],
-        zones: ['hand', 'discard', 'deck'],
-        target: { _fuzzyId: refId }
-    });
+
+    const hand = p.hand;
+    if (hand) {
+        for (let i = 0; i < hand.length; i++) {
+            const c = hand[i];
+            if (c.instanceId === refId || c.id === refId) return true;
+        }
+    }
+    const discard = p.discard;
+    if (discard) {
+        for (let i = 0; i < discard.length; i++) {
+            const c = discard[i];
+            if (c.instanceId === refId || c.id === refId) return true;
+        }
+    }
+    const deck = p.deck;
+    if (deck) {
+        for (let i = 0; i < deck.length; i++) {
+            const c = deck[i];
+            if (c.instanceId === refId || c.id === refId) return true;
+        }
+    }
+    return false;
 }
 
 function checkActionAffordability(entity, ability, state) {
@@ -330,7 +512,7 @@ function checkActionAffordability(entity, ability, state) {
     return !hasUsedCooldownGroup(entity, getAbilityCooldownGroup(ability));
 }
 
-function checkAbilityAffordability(state, playerId, entity, ability, abilityKey) {
+function checkAbilityAffordability(state, playerId, entity, ability, abilityKey, knownInHand = null) {
     const limit = ability.triggerLimit || 'UNLIMITED';
     const previousUses = state.abilityUses?.[abilityKey] || 0;
     if (limit === 'ONCE_PER_ROUND' && previousUses >= 1) return false;
@@ -339,7 +521,7 @@ function checkAbilityAffordability(state, playerId, entity, ability, abilityKey)
     const cost = ability.cost || {};
     const player = state.players[playerId];
 
-    const isHandAct = isEntityInHand(state, playerId, entity);
+    const isHandAct = knownInHand !== null ? knownInHand : isEntityInHand(state, playerId, entity);
     const isPlayAct = isPlayTrigger(ability.trigger);
 
     let abilityPlayer = player;
@@ -348,12 +530,14 @@ function checkAbilityAffordability(state, playerId, entity, ability, abilityKey)
         const playPayment = evaluatePayment(state, player, entity, entity.cost, 0, true);
         if (!playPayment.success) return false;
 
-        abilityPlayer = {
-            ...player,
-            resources: Object.fromEntries(
-                Object.entries(player.resources || {}).map(([key, resource]) => [key, { ...resource }])
-            )
-        };
+        const clonedRes = {};
+        if (player.resources) {
+            for (const key in player.resources) {
+                if (!Object.prototype.hasOwnProperty.call(player.resources, key)) continue;
+                clonedRes[key] = { ...player.resources[key] };
+            }
+        }
+        abilityPlayer = { ...player, resources: clonedRes };
         if (playPayment.carnieDeduct > 0 && abilityPlayer.resources.Carnie) {
             abilityPlayer.resources.Carnie.current -= playPayment.carnieDeduct;
         }
@@ -376,25 +560,28 @@ function checkAbilityAffordability(state, playerId, entity, ability, abilityKey)
 
 function checkCostTargetValidity(state, entity, ability, targetMethod) {
     if (!ability.effects) return true;
-    for (const group of ability.effects) {
+    for (let gi = 0; gi < ability.effects.length; gi++) {
+        const group = ability.effects[gi];
         if (group.targetMethod === targetMethod && group.payloads) {
-            for (const p of group.payloads) {
-                if (p.isCost && p.type === 'TRANSFORM' && isTransformNoOp(entity, p.cardId, state.catalog)) {
+            for (let pi = 0; pi < group.payloads.length; pi++) {
+                const p = group.payloads[pi];
+                if (!p.isCost) continue;
+
+                if (p.type === 'TRANSFORM' && isTransformNoOp(entity, p.cardId, state.catalog)) {
                     return false;
                 }
 
                 const isHealthOrStrengthCost =
-                    p.isCost &&
-                    ['health', 'strength'].includes(p.stat) &&
+                    (p.stat === 'health' || p.stat === 'strength') &&
                     (p.type === 'SET_STAT' || (p.type === 'MODIFY_STAT' && p.amount < 0));
                 if (isHealthOrStrengthCost && getStat(entity, p.stat) <= 0) {
                     return false;
                 }
 
-                if (p.isCost && p.type === 'MODIFY_STAT' && p.amount < 0 && p.stat === 'readiness') {
+                if (p.type === 'MODIFY_STAT' && p.amount < 0 && p.stat === 'readiness') {
                     if (!hasEngineFlag(state, entity, 'TIRELESS') &&
                         getStat(entity, p.stat) + p.amount < getReadinessFloor(state, entity, true)) return false;
-                } else if (p.isCost && p.type === 'SET_STAT' && p.stat === 'readiness') {
+                } else if (p.type === 'SET_STAT' && p.stat === 'readiness') {
                     if (!hasEngineFlag(state, entity, 'TIRELESS')) {
                         const finalAmount = Math.max(getReadinessFloor(state, entity, true), p.amount);
                         if (getStat(entity, p.stat) <= finalAmount) return false;
@@ -406,52 +593,65 @@ function checkCostTargetValidity(state, entity, ability, targetMethod) {
     return true;
 }
 
-function hasValidEffectTargets(engine, state, playerId, entity, ability) {
+function hasValidEffectTargets(getEngine, state, playerId, entity, ability) {
     if (!ability.effects || ability.effects.length === 0) return true;
 
-    for (const group of ability.effects) {
+    for (let gi = 0; gi < ability.effects.length; gi++) {
+        const group = ability.effects[gi];
         if (!group) continue;
+        const method = group.targetMethod;
 
-        // These target methods inherently have a valid resolution context
-        if (['SELF', 'AVATAR', 'ENEMY_AVATAR'].includes(group.targetMethod)) {
+        if (
+            method === 'SELF' ||
+            method === 'AVATAR' ||
+            method === 'ENEMY_AVATAR' ||
+            method === 'SAME_AS_ACTIVATION' ||
+            method === 'EVENT_SOURCE' ||
+            method === 'EVENT_TARGET'
+        ) {
             return true;
         }
 
-        // Player choice handles its own validation in getValidAbilityTargets
-        if (group.targetMethod === 'SAME_AS_ACTIVATION') {
-            return true;
-        }
-
-        // For automated targets, simulate the engine's targeting to ensure at least one entity is affected
-        if (group.targetMethod?.startsWith('AUTO_')) {
-            let pool = engine.findEntitiesInScope(group.quickTargeting, playerId, false);
-            pool = pool.filter(ent => engine.evaluateLogicTree(group.logicTree, ent, entity, null));
-            if (pool.length > 0) {
-                return true;
+        if (method?.startsWith('AUTO_')) {
+            const engine = getEngine();
+            const pool = engine.findEntitiesInScope(group.quickTargeting, playerId, false);
+            if (!group.logicTree) {
+                if (pool.length > 0) return true;
+            } else {
+                for (let i = 0; i < pool.length; i++) {
+                    if (engine.evaluateLogicTree(group.logicTree, pool[i], entity, null)) {
+                        return true;
+                    }
+                }
             }
-        }
-
-        // Event driven targets are valid assuming they only trigger on those events
-        if (['EVENT_SOURCE', 'EVENT_TARGET'].includes(group.targetMethod)) {
-            return true;
         }
     }
 
     return false;
 }
 
-function buildPlayAction(state, playerId, entity) {
-    if (!isEntityInHand(state, playerId, entity)) return null;
+function buildPlayAction(state, playerId, entity, inHand, getEngine) {
+    if (!inHand) return null;
 
     const player = state.players[playerId];
     if (!canAffordCost(state, player, entity, entity.cost, 0, true).success) return null;
 
-    const engine = new GameEngine(state);
-    const undoable = !(entity.abilities || []).some(ability =>
-        isDefaultPlayAbility(ability) && !(typeof engine.isAbilityUndoable === 'function'
-            ? engine.isAbilityUndoable(ability, entity, playerId)
-            : isUndoable(state, ability))
-    );
+    let undoable = true;
+    const abilities = entity.abilities;
+    if (abilities && abilities.length > 0) {
+        for (let i = 0; i < abilities.length; i++) {
+            const ability = abilities[i];
+            if (!isDefaultPlayAbility(ability)) continue;
+            const engine = getEngine();
+            const abUndoable = typeof engine.isAbilityUndoable === 'function'
+                ? engine.isAbilityUndoable(ability, entity, playerId)
+                : isUndoable(state, ability);
+            if (!abUndoable) {
+                undoable = false;
+                break;
+            }
+        }
+    }
 
     return {
         type: 'PLAY',
@@ -465,11 +665,11 @@ function buildPlayAction(state, playerId, entity) {
     };
 }
 
-function buildAttackAction(state, playerId, entity) {
-    if (!isEntityOnBoard(state, entity)) return null;
+function buildAttackAction(state, playerId, entity, onBoard) {
+    if (!onBoard) return null;
     if (entity.strength === undefined || entity.strength === null) return null;
-    if (hasEngineFlag(state, entity, 'BLOCK_ATTACK')) return null;
     if (getStat(entity, 'readiness') < 1) return null;
+    if (hasEngineFlag(state, entity, 'BLOCK_ATTACK')) return null;
 
     const atkTargets = getValidAttackTargets(state, playerId, entity);
     if (atkTargets.length === 0) return null;
@@ -486,16 +686,14 @@ function buildAttackAction(state, playerId, entity) {
     };
 }
 
-function buildAbilityAction(state, playerId, entity, ability) {
+function buildAbilityAction(state, playerId, entity, ability, inHand, zone, getEngine, precomputedTargets = null) {
     // Hide non-selectable ON_BE_PLAYED actions from the manual selection list.
     if (isAutoCast(ability)) return null;
 
-    const validTriggers = ['MANUAL', 'PLAY', 'PLAY_OPTIONAL', 'ON_PLAY', 'ON_BE_PLAYED', 'ON_PLAY_OPTIONAL', 'MODIFY_PLAY', 'WOULD_PLAY', 'WOULD_BE_PLAYED', 'WOULD_PLAY_OPTIONAL'];
-    if (!validTriggers.includes(ability.trigger)) return null;
+    if (!VALID_ABILITY_ACTION_TRIGGERS.has(ability.trigger)) return null;
 
-    if (hasEngineFlag(state, entity, 'BLOCK_ACT') && ability.trigger == 'MANUAL') return null;
+    if (ability.trigger === 'MANUAL' && hasEngineFlag(state, entity, 'BLOCK_ACT')) return null;
 
-    const inHand = isEntityInHand(state, playerId, entity);
     if (ability.trigger === 'MANUAL' && inHand && !ability.passiveFlags?.includes('ACTIVATE_FROM_HAND')) {
         return null;
     }
@@ -505,27 +703,31 @@ function buildAbilityAction(state, playerId, entity, ability) {
     }
 
     const abilityKey = ability.instanceId;
-    if (!checkAbilityAffordability(state, playerId, entity, ability, abilityKey)) return null;
+    if (!checkAbilityAffordability(state, playerId, entity, ability, abilityKey, inHand)) return null;
 
-    const engine = new GameEngine(state);
     const requiresTarget = ability.activation?.method === 'PLAYER_CHOICE';
     let validTargets = [];
     if (requiresTarget) {
-        validTargets = getValidAbilityTargets(state, playerId, entity.instanceId, ability.abilityId, ability.instanceId);
+        validTargets = precomputedTargets !== null
+            ? precomputedTargets
+            : getValidAbilityTargets(state, playerId, entity.instanceId, ability.abilityId, ability.instanceId, {
+                entity,
+                ability,
+                zone,
+                getEngine
+            });
         if (validTargets.length === 0) return null;
     } else if (ability.activation?.logicTree) {
-        // Evaluate logicTree for abilities that do NOT require target selection (e.g., NONE)
-        // treating the source entity/context as the verification target.
-        if (!engine.evaluateLogicTree(ability.activation.logicTree, entity, entity, null)) {
+        if (!getEngine().evaluateLogicTree(ability.activation.logicTree, entity, entity, null)) {
             return null;
         }
     }
 
-    // Ensure that at least one effect group will actually find a target when executed
-    if (!hasValidEffectTargets(engine, state, playerId, entity, ability)) {
+    if (!hasValidEffectTargets(getEngine, state, playerId, entity, ability)) {
         return null;
     }
 
+    const engine = getEngine();
     return {
         type: 'ABILITY',
         name: ability.name,
@@ -549,72 +751,94 @@ export function isAbilityUndoable(state, ability, source, playerId = null) {
         : isUndoable(state, ability);
 }
 
-export function getEntityAvailableActions(state, playerId, entityId) {
-    const entity = findEntity(state, playerId, entityId);
-    if (!entity) return [];
+export function getEntityAvailableActions(state, playerId, entityId, preResolved = null) {
+    let entity;
+    let zone;
 
-    // Add this check to prevent attached units from generating actions
-    const loc = findEntityLocation({ state }, entity);
-    if (loc && loc.zone === 'attachment') {
+    if (preResolved?.entity && preResolved?.zone) {
+        entity = preResolved.entity;
+        zone = preResolved.zone;
+        if (entity.acts === undefined) normalizeEntityCooldownGroups(entity);
+    } else {
+        const loc = findEntityLocation(state, { instanceId: entityId, id: entityId });
+        if (!loc || (loc.playerId !== playerId && loc.zone !== 'equator')) return [];
+        entity = loc.array[loc.index];
+        zone = loc.zone;
+        if (entity.acts === undefined) normalizeEntityCooldownGroups(entity);
+    }
+
+    if (zone === 'attachment') {
         return [];
     }
 
+    const inHand = HAND_LIKE_ZONES.has(zone);
+    const onBoard = isFieldZone(zone);
+
+    let sharedEngine = preResolved?.engine || null;
+    const getEngine = preResolved?.getEngine || (() => {
+        if (!sharedEngine) sharedEngine = new GameEngine(state);
+        return sharedEngine;
+    });
+
     const actions = [];
 
-    const nativePlay = buildPlayAction(state, playerId, entity);
+    const nativePlay = buildPlayAction(state, playerId, entity, inHand, getEngine);
     if (nativePlay) actions.push(nativePlay);
 
-    const nativeAttack = buildAttackAction(state, playerId, entity);
+    const nativeAttack = buildAttackAction(state, playerId, entity, onBoard);
     if (nativeAttack) actions.push(nativeAttack);
 
     let hasSelectablePlayAction = false;
     let hasStalledMandatoryTargeting = false;
 
-    // We need these to safely validate automated effects
-    const inHand = isEntityInHand(state, playerId, entity);
-    const engine = new GameEngine(state);
+    const abilities = entity.abilities;
+    if (abilities && abilities.length > 0) {
+        let mandatoryTargetsByIndex = null;
 
-    if (entity.abilities) {
-        // Pre-scan for mandatory abilities that require targets but fail to build
-        entity.abilities.forEach(ab => {
-            if (inHand && ['ON_BE_PLAYED', 'PLAY'].includes(ab.trigger)) {
-                if (ab.activation?.method === 'PLAYER_CHOICE') {
-                    const targets = getValidAbilityTargets(state, playerId, entityId, ab.abilityId);
-                    if (targets.length === 0) {
-                        hasStalledMandatoryTargeting = true;
-                    }
-                } else if (entity.type === 'spell') {
-                    // For auto-cast / NONE activations, check logic tree and effect scopes ONLY for spells.
-                    // Units and equipment can always be played for their physical presence even if their automated ETB effects fizzle!
-                    if (ab.activation?.logicTree && !engine.evaluateLogicTree(ab.activation.logicTree, entity, entity, null)) {
-                        hasStalledMandatoryTargeting = true;
-                    } else if (!hasValidEffectTargets(engine, state, playerId, entity, ab)) {
-                        hasStalledMandatoryTargeting = true;
+        if (inHand) {
+            for (let i = 0; i < abilities.length; i++) {
+                const ab = abilities[i];
+                if (ab.trigger === 'ON_BE_PLAYED' || ab.trigger === 'PLAY') {
+                    if (ab.activation?.method === 'PLAYER_CHOICE') {
+                        const targets = getValidAbilityTargets(state, playerId, entityId, ab.abilityId, ab.instanceId, {
+                            entity,
+                            ability: ab,
+                            zone,
+                            getEngine
+                        });
+                        if (!mandatoryTargetsByIndex) mandatoryTargetsByIndex = new Map();
+                        mandatoryTargetsByIndex.set(i, targets);
+                        if (targets.length === 0) {
+                            hasStalledMandatoryTargeting = true;
+                        }
+                    } else if (entity.type === 'spell') {
+                        if (ab.activation?.logicTree && !getEngine().evaluateLogicTree(ab.activation.logicTree, entity, entity, null)) {
+                            hasStalledMandatoryTargeting = true;
+                        } else if (!hasValidEffectTargets(getEngine, state, playerId, entity, ab)) {
+                            hasStalledMandatoryTargeting = true;
+                        }
                     }
                 }
             }
-        });
+        }
 
-        entity.abilities.forEach(ab => {
-            const abilityAction = buildAbilityAction(state, playerId, entity, ab);
+        for (let i = 0; i < abilities.length; i++) {
+            const ab = abilities[i];
+            const preTargets = mandatoryTargetsByIndex ? (mandatoryTargetsByIndex.get(i) ?? null) : null;
+            const abilityAction = buildAbilityAction(state, playerId, entity, ab, inHand, zone, getEngine, preTargets);
             if (abilityAction) {
                 actions.push(abilityAction);
-
-                // Track if we successfully built ANY valid, selectable play-replacement actions
-                if (['ON_BE_PLAYED'].includes(ab.trigger) && !isAutoCast(ab)) {
+                if (ab.trigger === 'ON_BE_PLAYED' && !isAutoCast(ab)) {
                     hasSelectablePlayAction = true;
                 }
             }
-        });
+        }
     }
 
-    // If the card is in hand and has a mandatory play ability that cannot resolve,
-    // freeze the card by stripping ALL play actions (native_play and selectable play abilities).
     if (inHand && hasStalledMandatoryTargeting) {
         return actions.filter(a => !a.isPlayAbility);
     }
 
-    // Only suppress native play if there is a successful, selectable replacement available.
     if (hasSelectablePlayAction) {
         return actions.filter(a => a.abilityId !== 'native_play');
     }

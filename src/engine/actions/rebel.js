@@ -4,11 +4,11 @@ import { moveEntity } from '../utils.js';
 
 export class RebelAction extends Action {
     execute(engine) {
-        const { target, source } = this.payload;
+        const { target, source, actingPlayerId } = this.payload;
         const loc = findEntityLocation(engine, target);
         
-        let sourceOwnerId = engine.state.activePlayerId;
-        if (source) {
+        let sourceOwnerId = actingPlayerId || engine.state.activePlayerId;
+        if (!actingPlayerId && source) {
             const sourceLoc = findEntityLocation(engine, source);
             if (sourceLoc && sourceLoc.playerId) sourceOwnerId = sourceLoc.playerId;
             else if (source.ownerId) sourceOwnerId = source.ownerId;
