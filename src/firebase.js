@@ -12,6 +12,7 @@ import { getStorage, ref, uploadBytes, getDownloadURL } from 'https://www.gstati
 import { getAuth, signInAnonymously, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js';
 // NEW: Imported getToken and onMessage for profile.js notification refactor
 import { getMessaging, getToken, onMessage } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-messaging.js';
+import { normalizeGameRoom, removeUndefinedFields } from './firestore_utils.js';
 
 // Default Firebase Configuration
 const firebaseConfig = {
@@ -114,8 +115,8 @@ const isReadyForDB = () => {
 // ---------------------------------------------------------------------------
 
 export async function createGameRoom(gameId, state) {
-    const payload = {
-        gameId: state.gameId,
+    const payload = removeUndefinedFields({
+        gameId,
         status: state.status,
         isOpen: true,
         participants: [state.players.player1.name],
@@ -131,7 +132,7 @@ export async function createGameRoom(gameId, state) {
         action_log: state.action_log || [],
         history_log: state.history_log || [],
         updatedAt: Date.now()
-    };
+    });
 
     // Bypass Firebase completely for Sandbox test rooms
     if (gameId.startsWith('TEST_')) {
@@ -155,13 +156,16 @@ export async function createGameRoom(gameId, state) {
         return;
     }
 
-    if (await isReadyForDB()) {
-        try {
-            await setDoc(doc(db, "games", gameId), payload);
-            console.log("Game room created in Firestore");
-        } catch (e) {
-            console.error("Firestore createGameRoom failed:", e);
-        }
+    if (!(await isReadyForDB())) {
+        throw new Error("Cannot create match room: Firebase is unavailable.");
+    }
+
+    try {
+        await setDoc(doc(db, "games", gameId), payload);
+        console.log("Game room created in Firestore");
+    } catch (e) {
+        console.error("Firestore createGameRoom failed:", e);
+        throw e;
     }
 }
 
@@ -215,28 +219,31 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
     }
 
     try {
+        const firestoreActionPayload = removeUndefinedFields(actionPayload);
         const updateData = {
             updatedAt: Date.now()
         };
 
         // Fix: Reset the log array at the start of a new turn in Firebase
-        if (actionPayload.type === 'END_TURN' || actionPayload.type === 'PLAYER_JOINED') {
-            updateData.action_log = [actionPayload];
+        if (firestoreActionPayload.type === 'END_TURN' || firestoreActionPayload.type === 'PLAYER_JOINED') {
+            updateData.action_log = [firestoreActionPayload];
         } else {
-            updateData.action_log = arrayUnion(actionPayload);
+            updateData.action_log = arrayUnion(firestoreActionPayload);
         }
 
-        if (currentHistoryLog) updateData.history_log = currentHistoryLog;
+        if (currentHistoryLog) updateData.history_log = removeUndefinedFields(currentHistoryLog);
         if (updatedTurnStartState) updateData.turn_start_state = updatedTurnStartState;
-        if (actionPayload.type === 'PLAYER_JOINED') {
+        if (firestoreActionPayload.type === 'PLAYER_JOINED') {
             updateData.isOpen = false;
-            updateData.participants = arrayUnion(actionPayload.playerName);
+            if (firestoreActionPayload.playerName !== undefined) {
+                updateData.participants = arrayUnion(firestoreActionPayload.playerName);
+            }
         }
-        if (actionPayload.type === 'FORFEIT') {
+        if (firestoreActionPayload.type === 'FORFEIT') {
             updateData.status = 'finished';
             // The player who forfeited already knows the match ended; keep it visible for their opponent
-            if (actionPayload.playerName) {
-                updateData.viewedCompletedBy = arrayUnion(actionPayload.playerName);
+            if (firestoreActionPayload.playerName) {
+                updateData.viewedCompletedBy = arrayUnion(firestoreActionPayload.playerName);
             }
         }
 
@@ -308,7 +315,7 @@ export async function subscribeToGameRoom(gameId, callback) {
 // DELTA SYNC ENGINE (REAL-TIME CACHING)
 // ---------------------------------------------------------------------------
 
-let syncListeners = { cards: null, abilities: null, tribes: null };
+const syncListeners = { cards: null, abilities: null, tribes: null };
 
 function syncCollection(collectionName, cacheKey, type, idKey) {
     return new Promise(async (resolve) => {
@@ -327,7 +334,7 @@ function syncCollection(collectionName, cacheKey, type, idKey) {
             }
 
             // Delta Query: Only fetch documents modified after our newest local document
-            let q = maxUpdated > 0
+            const q = maxUpdated > 0
                 ? query(collection(db, collectionName), where("updatedAt", ">", maxUpdated))
                 : collection(db, collectionName);
 
@@ -696,7 +703,7 @@ export async function subscribeToActiveMatches(username, callback) {
                 if (data.status === 'finished' && viewedBy.includes(username)) {
                     return;
                 }
-                matches.push(data);
+                matches.push(normalizeGameRoom(data, docSnap.id));
             });
             callback(matches);
         }, (err) => console.error("Active matches subscription error:", err));

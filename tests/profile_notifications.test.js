@@ -1,16 +1,18 @@
 import { jest } from '@jest/globals';
 
 const mockSubscribeToFCMForeground = jest.fn();
+const mockRequestFCMToken = jest.fn(async () => 'token-123');
+const mockAddFCMTokenToProfile = jest.fn(async () => true);
 
 jest.unstable_mockModule('../src/firebase.js', () => ({
   fetchUserProfile: async () => null,
   createUserProfile: async () => true,
-  addFCMTokenToProfile: async () => true,
-  requestFCMToken: async () => 'token-123',
+  addFCMTokenToProfile: mockAddFCMTokenToProfile,
+  requestFCMToken: mockRequestFCMToken,
   subscribeToFCMForeground: mockSubscribeToFCMForeground,
 }));
 
-const { resolveNotificationTargetUrl, listenForForegroundNotifications } = await import('../src/profile.js');
+const { resolveNotificationTargetUrl, listenForForegroundNotifications, enableTurnNotifications } = await import('../src/profile.js');
 
 describe('Notification URL resolution', () => {
   test('resolves a game route from a relative path under localhost', () => {
@@ -33,6 +35,39 @@ describe('Notification URL resolution', () => {
     const result = resolveNotificationTargetUrl(absoluteUrl, baseUrl);
 
     expect(result).toBe(absoluteUrl);
+  });
+});
+
+describe('Notification service worker registration', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  test('requests the FCM token with the active registration returned by serviceWorker.ready', async () => {
+    const activeRegistration = {
+      scope: 'http://localhost:8080/',
+      active: { state: 'activated' },
+    };
+    const registered = {
+      scope: activeRegistration.scope,
+      active: { state: 'installing' },
+    };
+    global.Notification = {
+      requestPermission: jest.fn(async () => 'granted'),
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        serviceWorker: {
+          register: jest.fn(async () => registered),
+          ready: Promise.resolve(activeRegistration),
+        },
+      },
+    });
+
+    await expect(enableTurnNotifications('player-1')).resolves.toBe(true);
+    expect(mockRequestFCMToken).toHaveBeenCalledWith(expect.any(String), activeRegistration);
+    expect(mockAddFCMTokenToProfile).toHaveBeenCalledWith('player-1', 'token-123');
   });
 });
 

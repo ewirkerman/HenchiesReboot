@@ -95,8 +95,15 @@ export async function enableTurnNotifications(legacyMessaging, legacyDb, usernam
         // Explicitly register and wait for the Service Worker to be active
         console.log("[NOTIF-DEBUG] Registering Service Worker './firebase-messaging-sw.js'...");
         const firebaseScriptSw = './firebase-messaging-sw.js'
-        const registration = await navigator.serviceWorker.register(firebaseScriptSw);
-        await navigator.serviceWorker.ready;
+        const requestedRegistration = await navigator.serviceWorker.register(firebaseScriptSw);
+        const registration = await navigator.serviceWorker.ready;
+        if (
+            registration.scope !== requestedRegistration.scope ||
+            !registration.active ||
+            registration.active.state !== 'activated'
+        ) {
+            throw new Error("Firebase messaging service worker is not the active worker for this page.");
+        }
         console.log("[NOTIF-DEBUG] Service Worker is ready.");
 
         // Fetch Token entirely through the centralized firebase API

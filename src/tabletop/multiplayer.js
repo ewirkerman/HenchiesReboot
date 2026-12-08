@@ -586,6 +586,11 @@ export async function handleAcceptInvite(inviteId, gameId) {
 }
 
 export async function handleResumeMatch(gameId) {
+    if (typeof gameId !== 'string' || !gameId.trim() || ['undefined', 'null'].includes(gameId.trim().toLowerCase())) {
+        showToast('Cannot open this match because its room ID is invalid. Refresh the lobby and try again.', 'error');
+        return;
+    }
+
     const username = await validateAndGetDeck();
     if (!username) return;
 
