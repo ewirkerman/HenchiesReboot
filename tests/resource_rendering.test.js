@@ -33,6 +33,36 @@ describe('Resource Rendering', () => {
         expect(description).toContain(getIconSvg('power'));
     });
 
+    test('text and passive, evergreen, and manual costs share token wrapper structure', () => {
+        const description = formatCardText('Pay 2[STAT:power] and [RESOURCE:tent].');
+        const abilities = computeAbilitiesData({
+            type: 'unit',
+            abilities: [
+                { trigger: 'ON_BE_PLAYED', cost: { power: 2, carnie: 1 }, description: 'Draw a card.' },
+                { trigger: 'UNTRIGGERABLE', isKeyword: true, cost: { power: 2, carnie: 1 }, name: 'Evergreen' },
+                { trigger: 'MANUAL', cost: { power: 2, carnie: 1 }, description: 'Draw a card.' }
+            ]
+        }, {});
+        const costMarkup = [
+            abilities.bespoke[0].formattedDesc,
+            abilities.evergreen[0].costBadge,
+            abilities.active[0].costBadge
+        ];
+
+        const statTokenIndex = description.indexOf('<span class="game-token">');
+        expect(description.slice(0, statTokenIndex)).toMatch(/>Pay 2<\/span>$/);
+        expect(description.slice(statTokenIndex)).toMatch(/class="game-token">.*class="game-text-token".*stat-token-icon/s);
+        const costStatTokenIndex = abilities.evergreen[0].costBadge.indexOf('<span class="game-token">');
+        expect(abilities.evergreen[0].costBadge.slice(0, costStatTokenIndex)).toContain('>2</span>');
+        for (const html of costMarkup) {
+            expect(html).toContain('class="game-token game-token-group ability-cost-badge"');
+            expect(html).toContain('class="game-token"');
+            expect(html).toContain('game-text-token');
+            expect(html).toContain('stat-token-icon');
+            expect(html).toContain('resource-token-icon');
+        }
+    });
+
     test('cost modifiers use the gray cost badge fill regardless of duration', () => {
         const gameCard = new GameCard();
         const styleContext = { style: { border: 'border-black' }, hexBorder: '' };

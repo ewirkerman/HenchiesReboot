@@ -202,10 +202,10 @@ export function renderResourceTextTokens(text, options = {}) {
         const lowerName = normalizedName.toLowerCase();
         if (lowerName.startsWith('tribe_')) {
             const tribeStyle = options.tribeStyle || resolveTribeStyleForToken(normalizedName);
-            return renderTribeResourceToken(normalizedName, tribeStyle, iconSizeClass, colorClass);
+            return `<span class="game-token"><span class="game-text-token">${renderTribeResourceToken(normalizedName, tribeStyle, iconSizeClass, colorClass)}</span></span>`;
         }
 
-        return renderStandardResourceToken(lowerName, iconSizeClass, colorClass);
+        return `<span class="game-token"><span class="game-text-token">${renderStandardResourceToken(lowerName, iconSizeClass, colorClass)}</span></span>`;
     });
 }
 

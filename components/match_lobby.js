@@ -16,16 +16,16 @@ export class MatchLobby extends HTMLElement {
             <div class="bg-slate-900/50 p-4 rounded-xl border border-slate-700 flex flex-col sm:flex-row gap-4">
                 <div class="flex-1">
                     <div class="flex justify-between items-end mb-1">
-                        <label class="text-xs font-bold text-slate-300 block">Your Player Username</label>
+                        <label class="text-xs font-bold text-slate-300 block">Signed in as</label>
                         <!-- Added Turn Notification Subscribe Button -->
                         <button id="enable-notifications-btn" class="bg-sky-900/40 hover:bg-sky-800 border border-sky-700 text-sky-300 font-bold px-2 py-0.5 rounded text-[9px] shadow-sm transition">🔔 Notify on Turn</button>
                     </div>
-                    <input type="text" id="setup-username" value="Warlord Player" class="bg-slate-950 border border-slate-700 p-2.5 rounded-xl text-amber-300 font-extrabold text-sm w-full focus:outline-none focus:border-amber-500" />
+                    <p id="lobby-session-username" class="text-amber-300 font-extrabold text-sm"></p>
                 </div>
                 <div class="flex-1">
                     <label class="text-xs font-bold text-amber-400 block mb-1">Select Battle Deck (41 Cards)</label>
                     <select id="setup-deck-select" class="bg-slate-950 border border-slate-700 p-2.5 rounded-xl text-xs text-white font-bold w-full focus:outline-none focus:border-amber-500">
-                        <option value="">-- Enter Username to Load Decks --</option>
+                        <option value="">-- Loading your decks --</option>
                     </select>
                 </div>
             </div>
@@ -70,6 +70,11 @@ export class MatchLobby extends HTMLElement {
             </div>
         </div>
         `;
+
+        const sessionUsername = this.querySelector('#lobby-session-username');
+        if (sessionUsername) {
+            sessionUsername.textContent = window.HenchiesLocalSession?.getUser() || '';
+        }
     }
 }
 customElements.define('match-lobby', MatchLobby);

@@ -514,17 +514,50 @@
   vertical-align: baseline;
 }
 
-/* Inline Resource Tokens (Zero-Specificity White Default, Overrideable by Utility/Context) */
+.game-token {
+  display: inline-flex;
+  align-items: baseline;
+  vertical-align: baseline;
+  gap: 0.125em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.game-token-group {
+  line-height: inherit;
+}
+
+.game-text-token {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  height: 0.95em;
+  width: 0.95em;
+  margin: 0 0.05em;
+  position: relative;
+  top: -0.05em; /* Nudge for standard paragraph text */
+  flex-shrink: 0;
+  line-height: 0;
+}
+
+.game-text-token svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  /* Ensures no internal SVG padding causes "fake" width */
+  overflow: visible;
+}
+
+/* Zero-specificity defaults remain overrideable by utility/context classes */
 :where(.resource-token-icon, .resource-token-text) {
-  color: #ffffff;
+  color: var(--color-resource-token, #eab308);
 }
 
 .resource-token-icon {
-  display: inline-block;
-  width: 1em;
-  height: 1em;
-  vertical-align: middle;
-  transform: translateY(-0.1em);
+  display: flex;
+  width: 100%;
+  height: 100%;
   filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.4));
 }
 
@@ -539,19 +572,54 @@
 }
 
 .resource-token-text {
-  display: inline-block;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
   white-space: nowrap;
   font-weight: 700;
   filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.4));
 }
 
+.stat-token-icon {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  color: var(--color-stat-token, #fcd34d);
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.4));
+}
+
+.stat-token-icon--carnie,
+.stat-token-text--carnie {
+  color: #c084fc;
+}
+
+.stat-token-icon > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.stat-token-text {
+  color: var(--color-stat-token, #fcd34d);
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
 /* Inherit muted color when inside disabled/unusable ability contexts */
 .ability-text-unusable .resource-token-icon,
 .ability-text-unusable .resource-token-text,
+.ability-text-unusable .stat-token-icon,
+.ability-text-unusable .stat-token-text,
 .ability-name-unusable .resource-token-icon,
 .ability-name-unusable .resource-token-text,
+.ability-name-unusable .stat-token-icon,
+.ability-name-unusable .stat-token-text,
 .ability-evergreen-unusable .resource-token-icon,
-.ability-evergreen-unusable .resource-token-text {
+.ability-evergreen-unusable .resource-token-text,
+.ability-evergreen-unusable .stat-token-icon,
+.ability-evergreen-unusable .stat-token-text {
   color: inherit;
 }
 
@@ -577,29 +645,20 @@
 
 /* Inline Resource & Readiness Cost Badges */
 .ability-cost-badge {
-  display: inline-flex;
-  align-items: baseline;
   vertical-align: baseline;
-  gap: 0.125rem;
-  opacity: 0.9;
 }
 
-.ability-cost-badge > span {
-  vertical-align: baseline !important;
-  transform: translateY(0) !important;
+.ability-cost-badge .game-text-token {
+  /* Remove the nudge used for paragraph text to keep them centered in the badge */
+  top: 0;
+  /* Ensure icons in badges don't look smaller than the bold text next to them */
+  height: 1em;
+  width: 1em;
 }
 
-.ability-cost-badge > span:has(svg),
-.ability-cost-badge > svg {
-  width: 1em !important;
-  height: 1em !important;
-}
-
-.ability-cost-badge > span > svg,
-.ability-cost-badge > svg {
-  display: block;
-  width: 100%;
-  height: 100%;
+.ability-cost-badge .game-cost-symbol svg {
+  margin-left: 0;
+  transform: none;
 }
 
 /* Standard Card Ability Blocks */

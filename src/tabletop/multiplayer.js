@@ -416,9 +416,9 @@ function mergeHistoryTimeline(replayStates, data = null) {
 }
 
 export async function validateAndGetDeck() {
-    const username = document.getElementById('setup-username').value.trim();
+    const username = window.HenchiesLocalSession?.getUser()?.trim() || '';
     if (!username) {
-        showToast('You must enter a username!', 'error');
+        showToast('No signed-in username is available. Please sign in again.', 'error');
         return null;
     }
 
@@ -605,7 +605,6 @@ export async function connectToMatch(gameId, username) {
     ClientState.historyTimelineRoomCode = gameId;
     ClientState.historyPreview = null;
     await hydrateTimelineFromIDB(gameId);
-    localStorage.setItem('henchies_last_username', username);
     const deckSelect = document.getElementById('setup-deck-select');
     if (deckSelect && deckSelect.value) {
         localStorage.setItem('henchies_last_deck', deckSelect.value);
@@ -853,7 +852,7 @@ export function reconstructStateFromLog(data) {
         ClientState.replayStepIndex = Math.max(0, ClientState.localReplayStates.length - 1);
         updateUI();
 
-        const localUsername = document.getElementById('setup-username')?.value.trim() || localStorage.getItem('henchies_last_username');
+        const localUsername = window.HenchiesLocalSession?.getUser()?.trim() || '';
         checkTurnStateForNotification(ClientState.gameState, localUsername);
 
         // Persist completion + mark as viewed for this participant so the lobby hides it afterward

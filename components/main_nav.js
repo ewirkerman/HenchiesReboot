@@ -44,8 +44,21 @@ export class MainNav extends HTMLElement {
                 <nav id="mobile-nav-menu" class="hidden md:flex flex-col md:flex-row w-full md:w-auto items-start md:items-center gap-2 md:gap-4 text-xs font-bold uppercase tracking-wider mt-3 md:mt-0 border-t border-slate-800 md:border-none pt-2 md:pt-0">
                     ${navLinksHtml}
                 </nav>
+                <div class="flex items-center gap-2 text-[10px] font-bold">
+                    <span class="text-slate-400">Local session · <span data-session-username class="text-amber-300"></span></span>
+                    <button type="button" data-session-logout class="rounded border border-slate-700 px-2 py-1 text-slate-300 hover:border-red-500 hover:text-red-300">Log out</button>
+                </div>
             </header>
         `;
+
+        const sessionUsername = this.querySelector('[data-session-username]');
+        if (sessionUsername) {
+            sessionUsername.textContent = window.HenchiesLocalSession?.getUser() || '';
+        }
+
+        this.querySelector('[data-session-logout]')?.addEventListener('click', () => {
+            window.HenchiesLocalSession?.signOut();
+        });
 
         const toggleBtn = this.querySelector('#mobile-menu-toggle');
         if (toggleBtn) {

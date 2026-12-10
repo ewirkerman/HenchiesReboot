@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sign In - Henchies 2</title>
+  <script src="src/local_session.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4 font-sans">
+  <main class="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900/90 p-6 shadow-2xl sm:p-8">
+    <div class="mb-6 text-center">
+      <p class="text-xs font-black uppercase tracking-[0.3em] text-amber-400">Henchies 2</p>
+      <h1 class="mt-2 text-2xl font-black text-white">Welcome back</h1>
+      <p class="mt-2 text-sm text-slate-400">Sign in to enter the application.</p>
+    </div>
+
+    <form id="local-login-form" class="flex flex-col gap-4">
+      <div>
+        <label for="local-username" class="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-300">Username</label>
+        <input id="local-username" name="username" type="text" autocomplete="username" maxlength="64" required
+          class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none focus:border-amber-400"
+          placeholder="Your username">
+      </div>
+
+      <div>
+        <label for="local-password" class="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-300">Password</label>
+        <input id="local-password" name="password" type="password" autocomplete="current-password" required
+          class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none focus:border-amber-400"
+          placeholder="Any password for this prototype">
+      </div>
+
+      <label class="flex cursor-pointer items-center gap-2 text-sm text-slate-300">
+        <input id="remember-me" name="remember-me" type="checkbox"
+          class="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-amber-400">
+        Remember me for 30 days
+      </label>
+
+      <p id="login-error" role="alert" aria-live="polite" class="min-h-5 text-sm text-red-400"></p>
+
+      <button type="submit"
+        class="rounded-lg bg-amber-400 px-4 py-3 text-sm font-black uppercase tracking-wider text-slate-950 transition hover:bg-amber-300">
+        Sign in
+      </button>
+    </form>
+
+    <p class="mt-6 rounded-lg border border-yellow-700/60 bg-yellow-950/40 p-3 text-xs leading-relaxed text-yellow-200">
+      Prototype only: any non-empty username and password are accepted. This browser-only cookie is not secure authentication and does not protect data or server endpoints.
+    </p>
+  </main>
+  <script type="module" src="src/local_login.js"></script>
+</body>
+</html>

@@ -26,6 +26,10 @@ import '../../components/zone_viewer_modal.js';
 // Track usernames whose FCM token has been synced from THIS browser session
 const syncedNotificationUsers = new Set();
 
+function getSessionUsername() {
+    return window.HenchiesLocalSession?.getUser()?.trim() || '';
+}
+
 // Global Fallback Error Handlers
 window.onerror = function (msg, url, lineNo, columnNo, error) {
     console.error("[GLOBAL ERROR]", msg, url, lineNo, columnNo, error);
@@ -79,7 +83,7 @@ async function initializeApp() {
         const hashData = window.location.hash.replace('#', '');
         const isTestMode = hashData.startsWith('test_');
         const urlRoom = isTestMode ? hashData.replace('test_', '') : hashData;
-        const savedName = localStorage.getItem('henchies_last_username');
+        const savedName = getSessionUsername();
 
         if (isTestMode && urlRoom) {
             console.log("[INIT] Sandbox Test mode detected. Bypassing lobby.");
@@ -116,11 +120,6 @@ async function initializeApp() {
         } else {
             // MOUNT LOBBY
             await mountLobby();
-
-            if (savedName) {
-                const nameInput = document.getElementById('setup-username');
-                if (nameInput) nameInput.value = savedName;
-            }
 
             const undoCheckbox = document.getElementById('setup-allow-undo');
             if (undoCheckbox) {
@@ -167,12 +166,6 @@ async function mountLobby() {
         anchor.innerHTML = '<match-lobby></match-lobby>';
     }
 
-    let lobbyDebounce;
-    document.getElementById('setup-username')?.addEventListener('input', () => {
-        clearTimeout(lobbyDebounce);
-        lobbyDebounce = setTimeout(updateLobbyData, 500);
-    });
-
     document.getElementById('queue-match-btn')?.addEventListener('click', (e) => handleQueueMatch(e.target));
     document.getElementById('ai-match-btn')?.addEventListener('click', (e) => handleAIMatch(e.target));
     document.getElementById('send-challenge-btn')?.addEventListener('click', (e) => handleSendChallenge(e.target));
@@ -180,14 +173,11 @@ async function mountLobby() {
 }
 
 async function updateDeckDropdown() {
-    const usernameInput = document.getElementById('setup-username');
-    if (!usernameInput) return; // Abort safely if lobby isn't mounted
-
-    const username = usernameInput.value.trim();
+    const username = getSessionUsername();
     const select = document.getElementById('setup-deck-select');
 
     if (!username) {
-        select.innerHTML = '<option value="">-- Enter Username to Load Decks --</option>';
+        select.innerHTML = '<option value="">-- No signed-in username --</option>';
         select.disabled = true;
         return;
     }
@@ -226,7 +216,7 @@ let latestCompletedMatches = [];
  * dismissing them from the Active Games & Invites list.
  */
 async function handleClearInactiveMatches(btn) {
-    const username = document.getElementById('setup-username')?.value.trim();
+    const username = getSessionUsername();
     if (!username || latestCompletedMatches.length === 0) return;
 
     const toClear = [...latestCompletedMatches];
@@ -431,12 +421,9 @@ window.acceptAndJoinInvite = async (inviteId, gameId) => {
 };
 
 async function updateLobbyData() {
-    const usernameInput = document.getElementById('setup-username');
-    if (!usernameInput) return; // Abort safely if lobby isn't mounted
-
     await updateDeckDropdown();
 
-    const username = usernameInput.value.trim();
+    const username = getSessionUsername();
     if (invitesUnsub) { invitesUnsub(); invitesUnsub = null; }
     if (matchesUnsub) { matchesUnsub(); matchesUnsub = null; }
 
@@ -457,7 +444,7 @@ async function updateLobbyData() {
                 return;
             }
 
-            const currentUsername = document.getElementById('setup-username')?.value.trim() || username;
+            const currentUsername = getSessionUsername() || username;
             const isThisDeviceSynced = syncedNotificationUsers.has(currentUsername);
 
             console.log(`[NOTIF-DEBUG] UI Button State Update. Browser Permission: ${Notification.permission}, This Device Synced: ${isThisDeviceSynced}`);
@@ -506,7 +493,7 @@ async function updateLobbyData() {
                     console.warn(`[NOTIF-DEBUG] Auto-sync failed for ${username}. User can retry via Sync button.`);
                 }
                 // Only refresh button if the user hasn't switched to a different username
-                if (document.getElementById('setup-username')?.value.trim() === username) {
+                if (getSessionUsername() === username) {
                     updateBtnState();
                 }
             }).catch((err) => {
@@ -535,10 +522,9 @@ async function updateLobbyData() {
                 return;
             }
 
-            // Read live username from input so rapid edits before debounce never save to a stale profile
-            const activeUsername = document.getElementById('setup-username')?.value.trim() || username;
+            const activeUsername = getSessionUsername() || username;
             if (!activeUsername) {
-                showToast("Please enter a username first.", "error");
+                showToast("No signed-in username is available.", "error");
                 return;
             }
 
@@ -574,7 +560,7 @@ async function updateLobbyData() {
 
 window.handleForfeitFromLobby = async (gameId) => {
     if (!confirm("Are you sure you want to forfeit this match?")) return;
-    const username = document.getElementById('setup-username').value.trim();
+    const username = getSessionUsername();
     const actionPayload = { type: 'FORFEIT', playerName: username, actionIndex: Date.now() };
     await pushActionToLog(gameId, actionPayload, null, null);
     showToast("Match forfeited.", "info");

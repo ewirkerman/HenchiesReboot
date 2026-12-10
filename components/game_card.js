@@ -74,7 +74,7 @@ const CARD_GENUS_FALLBACK_EMOJI = {
     "Wolf": "🐺",
     "Xenode": "👾",
     "Zombie": "🧟"
-}
+};
 
 export const getFallbackArtEmoji = (cardType, cardGenus) => ((CARD_TYPE_FALLBACK_EMOJI[cardType] || '📜') + (CARD_GENUS_FALLBACK_EMOJI[cardGenus] || ''));
 
@@ -112,8 +112,9 @@ function getLiveTribeStyle(tribeName) {
 export function formatAbilityCostBadge(cost, cardTribe) {
     if (!cost) return '';
 
-    let badgeParts = [];
+    const badgeParts = [];
     const carnieCost = cost.carnie || cost.tent || 0;
+    const renderCostSymbol = symbol => `<span class="game-token"><span class="game-text-token game-cost-symbol">${symbol}</span></span>`;
 
     if (cost.power > 0) badgeParts.push(`${cost.power}[STAT:power]`);
 
@@ -127,7 +128,7 @@ export function formatAbilityCostBadge(cost, cardTribe) {
 
             if (!style.iconSvg) {
                 const tribeName = style.name ? style.name : tType;
-                badgeParts.push(`${tribeName.charAt(0).toUpperCase()}`);
+                badgeParts.push(renderCostSymbol(tribeName.charAt(0).toUpperCase()));
             }
         } else {
             badgeParts.push(...Array(cost.tribeAmount).fill('[RESOURCE:tribe_generic]'));
@@ -135,18 +136,17 @@ export function formatAbilityCostBadge(cost, cardTribe) {
     }
 
     if (carnieCost > 0) badgeParts.push(...Array(carnieCost).fill('[RESOURCE:tent]'));
-    if (cost.readinessCost === 'EXHAUSTS') badgeParts.push(SVG_EXHAUST);
-    if (cost.readinessCost === 'UNREADIES') badgeParts.push(SVG_UNREADY);
-    if (cost.freeAction) badgeParts.push(SVG_FREE);
+    if (cost.readinessCost === 'EXHAUSTS') badgeParts.push(renderCostSymbol(SVG_EXHAUST));
+    if (cost.readinessCost === 'UNREADIES') badgeParts.push(renderCostSymbol(SVG_UNREADY));
+    if (cost.freeAction) badgeParts.push(renderCostSymbol(SVG_FREE));
 
     const badgeText = badgeParts.join(' ').trim();
     if (!badgeText) return '';
 
     const badgeHtml = renderStatAndResourceTokens(badgeText, {
-        tribeStyle: getLiveTribeStyle(cost.tribeType || cardTribe || 'Generic'),
-        iconSizeClass: ''
+        tribeStyle: getLiveTribeStyle(cost.tribeType || cardTribe || 'Generic')
     });
-    return `<span class="ability-cost-badge">${badgeHtml}</span>`;
+    return `<span class="game-token game-token-group ability-cost-badge">${badgeHtml}</span>`;
 }
 
 export { formatCardText };
@@ -169,7 +169,7 @@ export function renderCardHTML(card, options = {}) {
         window.__GAME_CARD_CACHE.set(cacheId, card);
     }
 
-    let attrs = [`cache-id="${cacheId}"`, `data-instance-id="${card.instanceId || card.id}"`];
+    const attrs = [`cache-id="${cacheId}"`, `data-instance-id="${card.instanceId || card.id}"`];
 
     const toggleAttr = (condition, attrName, value = "true") => {
         if (condition) attrs.push(`${attrName}="${value}"`);
@@ -243,7 +243,7 @@ function checkAbilityUsable(card, ab, options, isAttack) {
 }
 
 export function computeAbilitiesData(card, options, allAbilitiesRegistry = []) {
-    let displayAbilities = card.abilities ? [...card.abilities] : [];
+    const displayAbilities = card.abilities ? [...card.abilities] : [];
     const isUnit = card.type === 'unit' || card.type === 'avatar';
 
     let globalCards = getGlobalList('allCards', 'cards');
@@ -334,7 +334,7 @@ export function computeAbilitiesData(card, options, allAbilitiesRegistry = []) {
 
 // --- Web Component Helpers ---
 function calculateNetStats(activeEffects) {
-    let net = { strength: 0, health: 0, power: 0, acts: 0, hasPositive: false, hasNegative: false };
+    const net = { strength: 0, health: 0, power: 0, acts: 0, hasPositive: false, hasNegative: false };
     if (!activeEffects || activeEffects.length === 0) return net;
 
     activeEffects.forEach(item => {
@@ -490,7 +490,7 @@ export class GameCard extends HTMLElement {
 
     _computeStatsContext(card, isAvatar, isUnit) {
         const hasStrength = isUnit && isValidStat(card.strength);
-        let displayHealth = isValidStat(card.currentHealth) ? card.currentHealth : (isValidStat(card.health) ? card.health : (isAvatar ? 20 : (isUnit ? 1 : null)));
+        const displayHealth = isValidStat(card.currentHealth) ? card.currentHealth : (isValidStat(card.health) ? card.health : (isAvatar ? 20 : (isUnit ? 1 : null)));
         const showHealth = isUnit && isValidStat(displayHealth);
         const hasArmor = isUnit && Number(card.armor) > 0;
 

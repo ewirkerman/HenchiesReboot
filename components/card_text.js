@@ -46,15 +46,16 @@ export function renderStatAndResourceTokens(text, resourceOptions = {}) {
     return withResources.replace(/((?:(?:gain|lose|heal|deal|take|pay|recover|harvest)\s*)?[+-]?\s*\d*\s*)\[\[?(?:STAT|RESOURCE|RESOURCES):([a-zA-Z]+)\]\]?/gi, (match, prefix, statName) => {
         const key = statName.toLowerCase();
         const iconKey = STAT_ICON_KEYS[key];
-        const tokenColor = key === 'carnie' || key === 'tent' ? 'text-purple-400' : 'text-amber-300';
         const prefixHtml = prefix ? `<span class="${getPrefixColor(prefix, 'stat')} font-bold drop-shadow-sm">${prefix}</span>` : '';
 
         if (!iconKey) {
-            return `<span class="whitespace-nowrap">${prefixHtml}<span class="font-bold ${tokenColor} uppercase">${statName}</span></span>`;
+            const tokenColor = key === 'carnie' || key === 'tent' ? ' stat-token-text--carnie' : '';
+            return `${prefixHtml}<span class="game-token"><span class="stat-token-text${tokenColor}">${statName}</span></span>`;
         }
 
         const icon = getIconSvg(iconKey);
-        return `<span class="whitespace-nowrap">${prefixHtml}<span class="inline-block w-[1.1em] h-[1.1em] align-middle -translate-y-[0.1em] ml-0.5 ${tokenColor} drop-shadow-md">${icon}</span></span>`;
+        const tokenColor = key === 'carnie' || key === 'tent' ? ' stat-token-icon--carnie' : '';
+        return `${prefixHtml}<span class="game-token"><span class="game-text-token"><span class="stat-token-icon${tokenColor}">${icon}</span></span></span>`;
     });
 }
 
@@ -68,7 +69,7 @@ export function formatCardText(text, allAbilitiesRegistry = [], paramX = 'X') {
     formatted = formatted.replace(/\bX\b(?!\s*\()/g, xDisplay);
     formatted = formatted.replace(/\*\*([\s\S]*?)\*\*/g, '<span class="font-black text-amber-400">$1</span>');
 
-    formatted = renderStatAndResourceTokens(formatted, { colorClass: 'text-purple-400' });
+    formatted = renderStatAndResourceTokens(formatted);
 
     formatted = formatted.replace(/((?:(?:move|return|shuffle|draw|discard|banish|trash)\s*)?(?:to|from|in|into)?\s*)\[BATTLELINE:([a-zA-Z_]+)\]/gi, (match, prefix, line) => {
         const svg = getLineIconSvg(line.toLowerCase());

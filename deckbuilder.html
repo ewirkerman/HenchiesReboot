@@ -4,6 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Henchies 2 - Deckbuilder Studio</title>
+  <style>html { visibility: hidden; }</style>
+  <script src="src/local_session.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -31,9 +33,9 @@
     <!-- LEFT: DECK CATALOG -->
     <div class="w-full xl:w-72 flex flex-col gap-4 shrink-0">
       <div class="glass-panel p-4 rounded-2xl border border-slate-800 shadow-xl">
-        <label class="text-[10px] font-black text-slate-400 uppercase tracking-wider block mb-1">Cloud Account (Username)</label>
-        <div class="flex gap-2">
-          <input type="text" id="deck-owner-input" placeholder="Your Username" class="bg-slate-900 border border-slate-700 text-xs font-bold px-3 py-2 rounded text-cyan-300 w-full focus:outline-none focus:border-cyan-500" />
+        <label class="text-[10px] font-black text-slate-400 uppercase tracking-wider block mb-1">Cloud Decks for</label>
+        <div class="flex items-center gap-2">
+          <span id="deck-owner-name" class="text-xs font-bold text-cyan-300 flex-1"></span>
           <button id="refresh-cloud-btn" class="bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs px-3 rounded shadow transition">🔄</button>
         </div>
       </div>
@@ -191,6 +193,10 @@
     let initialCatalogReady = false;
     let pendingAbilitySync = false;
 
+    function getDeckOwner() {
+      return window.HenchiesLocalSession?.getUser()?.trim() || '';
+    }
+
     window.inspectCard = (cardJson) => {
       openInspectionModal(JSON.parse(decodeURIComponent(cardJson)), allAbilitiesRegistry);
     };
@@ -332,18 +338,15 @@
         console.error("Failed to load custom cards:", e);
       }
       
-      const savedOwner = localStorage.getItem('henchies_deck_owner');
-      if (savedOwner) {
-          document.getElementById('deck-owner-input').value = savedOwner;
-          refreshLoadDropdown();
-      }
+      const owner = getDeckOwner();
+      document.getElementById('deck-owner-name').textContent = owner || 'No signed-in username';
+      await refreshLoadDropdown();
 
       document.getElementById('filter-tribe').addEventListener('change', renderCatalog);
       document.getElementById('filter-type').addEventListener('change', renderCatalog);
       document.getElementById('filter-sort').addEventListener('change', renderCatalog);
       document.getElementById('filter-search').addEventListener('input', renderCatalog);
       document.getElementById('filter-series-expansion').addEventListener('change', renderCatalog);
-      document.getElementById('deck-owner-input').addEventListener('input', () => localStorage.setItem('henchies_deck_owner', document.getElementById('deck-owner-input').value));
       document.getElementById('refresh-cloud-btn').addEventListener('click', refreshLoadDropdown);
       
       // Export & Import Deck Code
@@ -430,10 +433,14 @@
           }
 
           const deckName = document.getElementById('deck-name-input').value.trim();
-          const owner = document.getElementById('deck-owner-input').value.trim();
+          const owner = getDeckOwner();
 
-          if (!deckName || !owner) {
-              showToast('Please provide a Deck Name and Cloud Account (Username).', 'error');
+          if (!owner) {
+              showToast('No signed-in username is available. Please sign in again.', 'error');
+              return;
+          }
+          if (!deckName) {
+              showToast('Please provide a Deck Name.', 'error');
               return;
           }
 
@@ -445,7 +452,6 @@
 
           if (success) {
               // Set the active deck for the lobby to pick up
-              localStorage.setItem('henchies_last_username', owner);
               localStorage.setItem('henchies_last_deck', deckName);
               
               // Redirect to the tabletop with an auto-start flag
@@ -832,10 +838,14 @@
         }
 
         const deckName = document.getElementById('deck-name-input').value.trim();
-        const owner = document.getElementById('deck-owner-input').value.trim();
+        const owner = getDeckOwner();
 
-        if (!deckName || !owner) {
-            showToast('Please provide a Deck Name and Cloud Account (Username).', 'error');
+        if (!owner) {
+            showToast('No signed-in username is available. Please sign in again.', 'error');
+            return;
+        }
+        if (!deckName) {
+            showToast('Please provide a Deck Name.', 'error');
             return;
         }
 
@@ -872,7 +882,11 @@
 
     async function deleteDeck() {
         if (!currentEditingId) return;
-        const owner = document.getElementById('deck-owner-input').value.trim();
+        const owner = getDeckOwner();
+        if (!owner) {
+            showToast('No signed-in username is available. Please sign in again.', 'error');
+            return;
+        }
         
         const topbar = document.getElementById('studio-topbar');
         if (topbar && topbar.setLoading) topbar.setLoading('delete', true);
@@ -891,7 +905,7 @@
     }
 
     async function refreshLoadDropdown() {
-      const owner = document.getElementById('deck-owner-input').value.trim();
+      const owner = getDeckOwner();
       if (!owner) {
           allDecks = [];
           renderDeckCatalog();
