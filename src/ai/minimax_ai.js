@@ -1,5 +1,7 @@
+// Minimax AI Engine
 import { BaseAIEngine, getActionEntityId, getFreeActionKey } from './base.js';
 import { executeSacrificeDecision } from '../engine/flow.js';
+import { resolveTargetById } from '../engine/index.js';
 import {
   nowMs,
   getOpponentId,
@@ -20,6 +22,7 @@ import {
   evaluateStateWithProfile,
   captureMinRolloutPreSnapshot,
   evaluateMinRolloutScore,
+  isDominatedTacticalOption,
   orderActionsForPop
 } from './minimax/heuristics.js';
 import {
@@ -31,6 +34,7 @@ import {
   rebaseSubtreeAsRoot,
   isActionSameSignature,
   backpropagate,
+  recomputeMaxSubtreeScores,
   pickBestMaxNode,
   findCurrentWinningMaxLeaf
 } from './minimax/tree.js';
@@ -42,7 +46,7 @@ import {
 } from './minimax/logger.js';
 import { MinimaxWorkerPool } from './minimax/worker_pool.js';
 import { normalizeSearchConfig } from './minimax/config.js';
-import { MoveSimulator } from './minimax/move_simulator.js';
+import { MoveSimulator, pickConservativeSampleState } from './minimax/move_simulator.js';
 
 export {
   AI_PROFILES,
@@ -204,7 +208,8 @@ export class MinimaxAI extends BaseAIEngine {
     maxSamples = this.rngSamples,
     visitedHashes = null,
     candidateDepth = Infinity,
-    phaseLabel = 'SIM'
+    phaseLabel = 'SIM',
+    sampleOffset = 0
   ) {
     return this.moveSimulator.simulateAndEvaluateMove(
       baseState,
@@ -215,22 +220,47 @@ export class MinimaxAI extends BaseAIEngine {
       maxSamples,
       visitedHashes,
       candidateDepth,
-      phaseLabel
+      phaseLabel,
+      sampleOffset
     );
   }
 
   refineTopNonDeterministicChildren(simState, rootNode, opponentId) {
-    if (this.unfair || this.rngSamples <= this.ply1RngSamples) return 0;
+    const clearCachedSamples = () => {
+      for (const c of rootNode.children) {
+        c._sampleRecords = null;
+      }
+    };
+
+    if (this.unfair || this.rngSamples <= this.ply1RngSamples) {
+      clearCachedSamples();
+      return 0;
+    }
 
     let bestPly1 = -Infinity;
     for (const c of rootNode.children) {
       if (c.staticScore > bestPly1) bestPly1 = c.staticScore;
     }
 
-    const contenders = rootNode.children
-      .filter((c) => c.nonDeterministic && c.sampleCount < this.rngSamples && c.staticScore >= bestPly1 - 35)
+    // Always refine deck-drawing root options to full `rngSamples` (since 1-ply
+    // card draw has small immediate board delta compared to unit plays/kills, and
+    // leaving it at 2 samples forces `conservativeIdx = 0` worst-of-2 state!),
+    // plus the top 3 other non-deterministic contenders within 35 pts of `bestPly1`.
+    const deckContenders = rootNode.children.filter(
+      (c) => c.nonDeterministic && c.deckChanged && c.sampleCount < this.rngSamples
+    );
+    const otherContenders = rootNode.children
+      .filter(
+        (c) =>
+          c.nonDeterministic &&
+          !c.deckChanged &&
+          c.sampleCount < this.rngSamples &&
+          c.staticScore >= bestPly1 - 35
+      )
       .sort((a, b) => b.staticScore - a.staticScore)
       .slice(0, 3);
+
+    const contenders = [...deckContenders, ...otherContenders];
 
     let extraSamples = 0;
     for (const child of contenders) {
@@ -246,20 +276,36 @@ export class MinimaxAI extends BaseAIEngine {
         needed,
         null,
         1,
-        'Ply1-Refine'
+        'Ply1-Refine',
+        child.sampleCount
       );
       if (!more.success) continue;
 
       const prevRaw = child.staticScore + ACTION_COST_PER_STEP;
       const totalCount = child.sampleCount + more.samples;
-      const blendedRaw = ((prevRaw * child.sampleCount) + (more.rawScore * more.samples)) / totalCount;
+      const combinedRecords = (Array.isArray(child._sampleRecords) && Array.isArray(more.sampleRecords))
+        ? [...child._sampleRecords, ...more.sampleRecords]
+        : null;
 
-      child.staticScore = blendedRaw - ACTION_COST_PER_STEP;
+      let blendedRaw;
+      if (combinedRecords && combinedRecords.length > 0 && combinedRecords.every((r) => r.lethal)) {
+        blendedRaw = 99999;
+      } else {
+        blendedRaw = ((prevRaw * child.sampleCount) + (more.rawScore * more.samples)) / totalCount;
+      }
+
+      if (combinedRecords && combinedRecords.length > 0) {
+        child.state = pickConservativeSampleState(combinedRecords, child.state);
+        child.stateHash = hashGameState(child.state);
+      }
+
+      child.staticScore = blendedRaw >= 90000 ? 99999 : (blendedRaw - ACTION_COST_PER_STEP);
       child.sampleCount = totalCount;
       extraSamples += more.samples;
     }
 
-    if (extraSamples > 0) backpropagate(rootNode);
+    clearCachedSamples();
+    if (extraSamples > 0) recomputeMaxSubtreeScores(rootNode);
     return extraSamples;
   }
 
@@ -267,13 +313,26 @@ export class MinimaxAI extends BaseAIEngine {
   // Tree Node Expansion & Progressive Ping-Pong Search
   // ==========================================================================
 
-  deduplicateOptions(state, options) {
+  deduplicateOptions(state, options, actorId = null) {
     const baseDeduped = super.deduplicateOptions
       ? super.deduplicateOptions(state, options)
       : options;
-    if (!Array.isArray(baseDeduped) || baseDeduped.length <= 1) {
+    if (!Array.isArray(baseDeduped) || baseDeduped.length === 0) {
       return baseDeduped;
     }
+
+    const effectiveActorId = actorId || state?.activePlayerId || this.playerId;
+    const effectiveDefenderId = getOpponentId(state, effectiveActorId);
+    const entityCache = new Map();
+    const resolveEntity = (id) => {
+      if (!id) return null;
+      let cached = entityCache.get(id);
+      if (cached === undefined) {
+        cached = resolveTargetById(state, id) || null;
+        entityCache.set(id, cached);
+      }
+      return cached;
+    };
 
     const seen = new Set();
     const sigCache = new Map();
@@ -297,6 +356,10 @@ export class MinimaxAI extends BaseAIEngine {
           seen.add('PASS');
           deduped.push(opt);
         }
+        continue;
+      }
+
+      if (isDominatedTacticalOption(state, opt, effectiveActorId, effectiveDefenderId, resolveEntity)) {
         continue;
       }
 
@@ -334,7 +397,7 @@ export class MinimaxAI extends BaseAIEngine {
       includeHand
     });
     const expanded = this.getExpandedOptions(legalActions, false);
-    return this.deduplicateOptions(state, expanded);
+    return this.deduplicateOptions(state, expanded, actorId);
   }
 
   ensurePassMinChild(maxNode, opponentId) {
@@ -434,7 +497,7 @@ export class MinimaxAI extends BaseAIEngine {
         const expanded = this.getExpandedOptions(legalActions, false);
         expandedLen = expanded.length;
         tDedup0 = nowMs();
-        options = this.deduplicateOptions(queryTargetState, expanded);
+        options = this.deduplicateOptions(queryTargetState, expanded, opponentId);
       }
 
       const tOrder0 = nowMs();
@@ -654,7 +717,7 @@ export class MinimaxAI extends BaseAIEngine {
         includeHand: this.unfair
       });
       const expanded0 = this.getExpandedOptions(legal0, false);
-      passMin._step0Options = this.deduplicateOptions(passMin.state, expanded0);
+      passMin._step0Options = this.deduplicateOptions(passMin.state, expanded0, opponentId);
       passMin._step0OptionsHash = passMin.rolloutStateHash;
     }
 
@@ -679,6 +742,10 @@ export class MinimaxAI extends BaseAIEngine {
         controlSkip
       ];
     } else if (!this.runSingleMinRollout(passMin, opponentId, 'FULL_CONTROL', stats, deadline, passMin._step0Options)) {
+      if (faceRollout?.complete) {
+        passMin.minimaxScore = Math.min(passMin.staticScore, faceRollout.score);
+        backpropagate(passMin);
+      }
       return false;
     }
 
@@ -692,6 +759,9 @@ export class MinimaxAI extends BaseAIEngine {
         passMin.staticScore,
         ...passMin.minRollouts.map((rollout) => rollout.score)
       );
+      if (passMin.parent) {
+        recomputeMaxSubtreeScores(passMin.parent);
+      }
       backpropagate(passMin);
     }
     return complete;
@@ -837,6 +907,25 @@ export class MinimaxAI extends BaseAIEngine {
     const maxCutoff = Math.max(nowMs(), deadline - this.minReserveMs);
     let activeMaxDepth = Math.max(this.baselineMaxDepth, initialMaxDepth);
 
+    // Establish baseline Delta_MIN(root) up front so every unverified Ply-1 child
+    // and deeper MAX node inherits a realistic opponent-turn prior immediately.
+    if (
+      opponentId &&
+      !isMaxLeafVerified(rootNode, opponentId, this.minVerificationChecks) &&
+      nowMs() < deadline
+    ) {
+      const rootMinStart = nowMs();
+      const rootMinEnd = Math.min(deadline, rootMinStart + Math.max(40, this.minSliceMs));
+      const rootPassMin = this.ensurePassMinChild(rootNode, opponentId);
+      const rootComplete = this.runGreedyMinRollouts(rootPassMin, opponentId, stats, rootMinEnd);
+      stats.minMs += nowMs() - rootMinStart;
+      if (rootComplete) {
+        stats.minStopReason = `verified (${rootPassMin.totalMinExpansions}/2 rollouts)`;
+      } else {
+        stats.minStopReason = `time-cap (${rootPassMin.totalMinExpansions}/2 rollouts)`;
+      }
+    }
+
     while (nowMs() < deadline) {
       const now = nowMs();
       const currentLeader = findCurrentWinningMaxLeaf(rootNode);
@@ -894,7 +983,7 @@ export class MinimaxAI extends BaseAIEngine {
         continue;
       }
 
-      // --- MIN Verification Burst on whichever MAX leaf is currently winning ---
+      // --- Multi-Leaf MIN Verification Burst until the active leader is verified ---
       const inReserveWindow = nowMs() >= maxCutoff;
       const maxCompletelyDone = maxFrontier.length === 0;
       const minStart = nowMs();
@@ -902,21 +991,50 @@ export class MinimaxAI extends BaseAIEngine {
         ? deadline
         : Math.min(deadline, minStart + this.minSliceMs);
 
-      const winningLeaf = findCurrentWinningMaxLeaf(rootNode);
-      const passMin = this.ensurePassMinChild(winningLeaf, opponentId);
-      const rolloutsComplete = this.runGreedyMinRollouts(passMin, opponentId, stats, minSliceEnd);
+      let leaderVerified = false;
+      let rolloutFailed = false;
+      let lastPassMin = null;
+
+      while (nowMs() < minSliceEnd) {
+        const winningLeaf = findCurrentWinningMaxLeaf(rootNode);
+        if (!winningLeaf || isMaxLeafVerified(winningLeaf, opponentId, this.minVerificationChecks)) {
+          leaderVerified = true;
+          lastPassMin = winningLeaf?.passChild || lastPassMin;
+          break;
+        }
+
+        const passMin = this.ensurePassMinChild(winningLeaf, opponentId);
+        lastPassMin = passMin;
+        const rolloutsComplete = this.runGreedyMinRollouts(passMin, opponentId, stats, minSliceEnd);
+        if (!rolloutsComplete) {
+          if (passMin.minRollouts?.some((rollout) =>
+            rollout.status === 'action-failed' || rollout.status === 'no-successful-actions'
+          )) {
+            rolloutFailed = true;
+          }
+          break;
+        }
+
+        const nextLeader = findCurrentWinningMaxLeaf(rootNode);
+        if (isMaxLeafVerified(nextLeader, opponentId, this.minVerificationChecks)) {
+          leaderVerified = true;
+          lastPassMin = nextLeader?.passChild || passMin;
+          break;
+        }
+      }
+
       stats.minMs += nowMs() - minStart;
-      if (rolloutsComplete) {
-        stats.minStopReason = `verified (${passMin.totalMinExpansions}/2 rollouts)`;
+      if (rolloutFailed) {
+        stats.minStopReason = `rollout-failed (${lastPassMin?.totalMinExpansions ?? 0}/2 completed)`;
+        break;
+      }
+      if (leaderVerified) {
+        stats.minStopReason = `verified (${lastPassMin?.totalMinExpansions ?? 2}/2 rollouts)`;
         if (maxFrontier.length > 0 && nowMs() < deadline) continue;
         break;
       }
 
-      stats.minStopReason = `time-cap (${passMin.totalMinExpansions}/2 rollouts)`;
-      if (passMin.minRollouts?.some((rollout) => rollout.status === 'no-successful-actions')) {
-        stats.minStopReason = `rollout-failed (${passMin.totalMinExpansions}/2 completed)`;
-        break;
-      }
+      stats.minStopReason = `time-cap (${lastPassMin?.totalMinExpansions ?? 0}/2 rollouts)`;
       if (nowMs() >= deadline) break;
     }
 
@@ -932,23 +1050,38 @@ export class MinimaxAI extends BaseAIEngine {
     this.cachedSubtreeSkipReason = null;
     if (this.debug) console.log(`\n[MinimaxAI ${this.playerId}] --- EVALUATING SACRIFICE ---`);
     const player = state.players[this.playerId];
+    const hand = Array.isArray(player?.hand) ? player.hand : [];
     const candidates = [{ action: 'SKIP', cardId: null, detail: 'Skipped', card: null }];
 
-    if (player?.hand) {
-      for (const card of player.hand) {
-        candidates.push({
-          action: 'OPTION_A',
-          cardId: card.instanceId || card.id,
-          detail: card.name,
-          card
-        });
-      }
+    for (const card of hand) {
+      if (!card) continue;
+      candidates.push({
+        action: 'OPTION_A',
+        cardId: card.instanceId || card.id,
+        detail: card.name,
+        card
+      });
     }
 
     const targetResourcesByTribe = computeTargetResourcesByTribe(state, player);
     const currentMaxResByTribe = getPlayerMaxResByTribe(player);
     const totalMissingResources = computeTotalMissingResources(currentMaxResByTribe, targetResourcesByTribe);
     const needsResources = totalMissingResources > 0;
+
+    // Sum all card costs currently in hand by tribe to detect when the player
+    // can already cast every card in hand simultaneously without sacrificing.
+    const totalHandCostByTribe = {};
+    for (const card of hand) {
+      if (!card) continue;
+      const costByTribe = getCardCostByTribe(state, player, card);
+      for (const [tribe, cost] of Object.entries(costByTribe)) {
+        totalHandCostByTribe[tribe] = (totalHandCostByTribe[tribe] || 0) + cost;
+      }
+    }
+    const preHandShortfall = computeTotalMissingResources(currentMaxResByTribe, totalHandCostByTribe);
+    const canAffordEntireHand = preHandShortfall === 0;
+    const lowHandConservationBonus = hand.length <= 3 ? (4 - Math.max(1, hand.length)) * 10 : 0;
+    const skipConservationBonus = 20 + lowHandConservationBonus;
 
     if (this.debug) {
       const allTribes = new Set([
@@ -962,7 +1095,8 @@ export class MinimaxAI extends BaseAIEngine {
         return `${tribe}: ${current}/${target}${missing > 0 ? ` (-${missing})` : ''}`;
       });
       console.log(
-        `[MinimaxAI] Resource Check: ${resourceLines.join(', ') || 'none'} | Missing Total: ${totalMissingResources}`
+        `[MinimaxAI] Resource Check: ${resourceLines.join(', ') || 'none'} | ` +
+        `Missing Total: ${totalMissingResources} | FullHandAffordable: ${canAffordEntireHand}`
       );
     }
 
@@ -971,7 +1105,7 @@ export class MinimaxAI extends BaseAIEngine {
 
     for (const cand of candidates) {
       const simState = cloneSimBranchState(baseSim);
-      if (cand.cardId) {
+      if (cand.cardId || simState.turnPhase === 'SACRIFICE_DECISION') {
         executeSacrificeDecision(simState, cand.action, cand.cardId);
       }
 
@@ -980,8 +1114,24 @@ export class MinimaxAI extends BaseAIEngine {
       }).total;
       if (Number.isNaN(score)) continue;
 
+      const simPlayer = simState.players?.[this.playerId];
+      const simMaxResByTribe = getPlayerMaxResByTribe(simPlayer);
+      const newMissing = computeTotalMissingResources(simMaxResByTribe, targetResourcesByTribe);
+
+      // Apply the post-decision missing-resource penalty uniformly to all candidates
+      // so sacrificing an already-capped tribe gets no curve advantage over SKIP.
+      score -= 25 * newMissing;
+
       if (cand.action === 'SKIP') {
-        score += needsResources ? -(25 * totalMissingResources) : 20;
+        if (!needsResources || (canAffordEntireHand && newMissing === totalMissingResources)) {
+          score += skipConservationBonus;
+        }
+      } else {
+        const postHandShortfall = computeTotalMissingResources(simMaxResByTribe, totalHandCostByTribe);
+        if (newMissing >= totalMissingResources && postHandShortfall >= preHandShortfall) {
+          // Guard against burning a card solely for excess off-tribe resource points.
+          score -= 20;
+        }
       }
 
       scoredCandidates.push({ option: cand, score });
@@ -1058,7 +1208,7 @@ export class MinimaxAI extends BaseAIEngine {
     const currentScore = baselineEval.total;
 
     const options = this.getExpandedOptions(legalActions, true);
-    const dedupedOptions = this.deduplicateOptions(simState, options);
+    const dedupedOptions = this.deduplicateOptions(simState, options, this.playerId);
 
     if (this.debug) console.log(`[MinimaxAI] Expanded to ${dedupedOptions.length} unique tactical options.`);
 
@@ -1232,13 +1382,15 @@ export class MinimaxAI extends BaseAIEngine {
         nonDeterministic: sim.nonDeterministic,
         sampleCount: sim.samples
       });
+      childNode.deckChanged = Boolean(sim.deckChanged);
+      childNode._sampleRecords = sim.sampleRecords || null;
 
       rootNode.children.push(childNode);
       maxFrontier.push(childNode);
     }
 
     ply1RngSamples += this.refineTopNonDeterministicChildren(simState, rootNode, opponentId);
-    backpropagate(rootNode);
+    recomputeMaxSubtreeScores(rootNode);
     const ply1Ms = nowMs() - startTime;
 
     // Immediately execute any legal, already-proven multi-step lethal preserved by

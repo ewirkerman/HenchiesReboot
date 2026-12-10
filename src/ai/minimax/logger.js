@@ -18,6 +18,7 @@ const DETAIL_DISPLAY_NAMES = {
   hpDiff: 'Avatar Health',
   handAdvantage: 'Hand Advantage',
   boardAdvantage: 'Board Presence',
+  equatorAdvantage: 'Equator Control',
   threatAndDefense: 'Threat/Bodyguard',
   resourceAdvantage: 'Resources'
 };

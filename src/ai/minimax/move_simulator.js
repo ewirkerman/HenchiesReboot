@@ -1,5 +1,8 @@
+import { resolveTargetById } from '../../engine/index.js';
+import { getActionEntityId } from '../base.js';
 import {
   hashString32,
+  getOpponentId,
   isPlayerDead,
   prepareFairSampleState,
   reseedFairStateInPlace,
@@ -7,13 +10,110 @@ import {
   didDecksChangeFromSnapshot,
   diagnoseMoveNonDeterminism,
   cloneSimBranchState,
-  hashGameState
+  hashGameState,
+  getCardCostByTribe
 } from './state_utils.js';
 import {
   evaluateStateWithProfile,
   evaluateCrackBackScore
 } from './heuristics.js';
 import { formatMoveDescription } from './logger.js';
+
+/**
+ * Builds a depth-invariant Common Random Numbers (CRN) key keyed strictly by
+ * causal action identity, per-entity activation count, and the acting player's
+ * deck progress (never `candidateDepth`, `targetLine`, or `otherDeckLen`).
+ * Prevents the search from inserting filler actions, milling enemies, or switching
+ * placement lines before `DRAW_CARD` / RNG effects to fish for a better roll.
+ */
+function buildCausalCrnStepKey(state, actorPlayerId, move, isOpponentMove) {
+  const action = move?.action;
+  const actionId = action?.abilityId || action?.cardId || action?.type || '';
+  const sourceId = getActionEntityId(action);
+  const sourceEntity = (sourceId && state) ? resolveTargetById(state, sourceId) : null;
+  const sourceCardKey = sourceEntity?.id || actionId;
+  const actCount = (actionId && sourceEntity?.acts?.[actionId]) || 0;
+  const targetEntity = (move?.targetId && state) ? resolveTargetById(state, move.targetId) : null;
+  const targetKey = targetEntity?.id || move?.targetId || '';
+  const actorDeckLen = state?.players?.[actorPlayerId]?.deck?.length ?? 0;
+
+  return [
+    isOpponentMove ? 'MIN' : 'MAX',
+    actorPlayerId || '',
+    sourceCardKey || '',
+    actionId,
+    targetKey,
+    `A:${actCount}`,
+    `DK:${actorDeckLen}`
+  ].join('|');
+}
+
+function getActionSampleSeed(baseSeed, sampleIndex) {
+  const mixed = (baseSeed + Math.imul(sampleIndex + 1, 0x85EBCA6B)) >>> 0;
+  return mixed || 1;
+}
+
+/**
+ * Estimates immediately-castable hand card quality using the acting player's
+ * current remaining resources this turn so multi-sample draws can rank lucky
+ * playable topdeck combos above modest draws when 1-ply `scoreHand` ties.
+ */
+function computePlayableHandQuality(state, playerId) {
+  const player = state?.players?.[playerId];
+  const hand = player?.hand;
+  if (!player || !Array.isArray(hand) || hand.length === 0) return 0;
+
+  let quality = 0;
+  for (let i = 0; i < hand.length; i++) {
+    const card = hand[i];
+    if (!card) continue;
+    const costByTribe = getCardCostByTribe(state, player, card);
+    let totalCost = 0;
+    let canAffordNow = true;
+
+    for (const [tribe, req] of Object.entries(costByTribe)) {
+      totalCost += req;
+      const availNow = player.resources?.[tribe]?.current ?? 0;
+      if (req > availNow) {
+        canAffordNow = false;
+      }
+    }
+
+    const statsImpact =
+      totalCost +
+      ((Number(card.strength) || 0) * 0.75) +
+      ((Number(card.health) || 0) * 0.4) +
+      (Array.isArray(card.abilities) ? card.abilities.length * 0.5 : 0) +
+      1;
+
+    quality += canAffordNow ? (statsImpact * 2.0) : (statsImpact * 0.35);
+  }
+
+  return quality;
+}
+
+/**
+ * Selects a conservative lower-tertile (`floor((N - 1) / 3)`) sample state for
+ * downstream child expansion, breaking near-ties in 1-ply static score (e.g.
+ * identical `scoreHand` buckets) by `playableQuality` so a single lucky topdeck
+ * roll cannot over-promise a multi-card combo before the draw resolves.
+ */
+export function pickConservativeSampleState(sampleRecords, fallbackState = null) {
+  if (!Array.isArray(sampleRecords) || sampleRecords.length === 0) {
+    return fallbackState;
+  }
+
+  const sorted = sampleRecords.slice().sort((a, b) => {
+    const scoreDiff = a.score - b.score;
+    if (Math.abs(scoreDiff) > 0.75) return scoreDiff;
+    const qualDiff = (a.playableQuality || 0) - (b.playableQuality || 0);
+    if (Math.abs(qualDiff) > 1e-6) return qualDiff;
+    return scoreDiff;
+  });
+
+  const conservativeIdx = Math.floor((sorted.length - 1) / 3);
+  return sorted[conservativeIdx]?.state || fallbackState;
+}
 
 export class MoveSimulator {
   constructor(ai) {
@@ -42,7 +142,8 @@ export class MoveSimulator {
 
   /**
    * Executes and evaluates a single greedy MIN rollout step directly on `currentState`
-   * without cloning, skipping `hashGameState` when `skipHash` is enabled.
+   * without cloning, ensuring hidden decks in Fair mode are canonically shuffled
+   * without ever peeking at live topdeck order.
    */
   simulateMinStepInPlace(
     currentState,
@@ -56,13 +157,32 @@ export class MoveSimulator {
     currentState.history_log = [];
     currentState._irreversibleActionOccurred = false;
 
-    // Handle Fair-mode non-undoable actions in place on the rollout's private state
-    // so RNG/deck-touching steps do not force a full branch clone.
-    if (!ai.unfair && move?.action?.undoable === false) {
-      const actionId = move?.action?.abilityId || move?.action?.cardId || move?.action?.type || '';
-      const stepKey = `MIN|${candidateDepth}|${opponentId}|${actionId}|${move?.targetId || ''}|${move?.targetLine || ''}`;
-      const baseSeed = ((ai.currentSearchSeed || 0x9E3779B9) ^ hashString32(stepKey)) >>> 0;
-      reseedFairStateInPlace(currentState, baseSeed, true);
+    if (!ai.unfair) {
+      const searchSeed = (ai.currentSearchSeed || 0x9E3779B9) >>> 0;
+      const stepKey = buildCausalCrnStepKey(currentState, opponentId, move, true);
+      const baseSeed = (searchSeed ^ hashString32(stepKey)) >>> 0;
+      const sampleSeed = getActionSampleSeed(baseSeed, 0);
+      const needsDeckShuffle =
+        !currentState._fairDecksInitialized || Boolean(currentState._fairDeckDirty);
+
+      if (needsDeckShuffle) {
+        reseedFairStateInPlace(currentState, sampleSeed, true, {
+          searchSeed,
+          sampleIndex: 0
+        });
+        Object.defineProperty(currentState, '_fairDecksInitialized', {
+          value: true,
+          enumerable: false,
+          configurable: true
+        });
+        Object.defineProperty(currentState, '_fairDeckDirty', {
+          value: false,
+          enumerable: false,
+          configurable: true
+        });
+      } else {
+        currentState.rngSeed = sampleSeed;
+      }
     }
 
     const preRngSeed = currentState.rngSeed;
@@ -83,6 +203,14 @@ export class MoveSimulator {
     }
 
     const deckChanged = didDecksChangeFromSnapshot(preDeckSnap, currentState);
+    if (!ai.unfair && deckChanged) {
+      Object.defineProperty(currentState, '_fairDeckDirty', {
+        value: true,
+        enumerable: false,
+        configurable: true
+      });
+    }
+
     const diag = diagnoseMoveNonDeterminism(move, preRngSeed, currentState, res, deckChanged);
     const nonDeterministic = diag.needsResampling;
     this.recordRngDiagnostic(phaseLabel, currentState, move, diag, 1);
@@ -111,15 +239,22 @@ export class MoveSimulator {
     maxSamples = this.ai.rngSamples,
     visitedHashes = null,
     candidateDepth = Infinity,
-    phaseLabel = 'SIM'
+    phaseLabel = 'SIM',
+    sampleOffset = 0
   ) {
     const ai = this.ai;
-    const actionId = move?.action?.abilityId || move?.action?.cardId || move?.action?.type || '';
-    const stepKey = `${isOpponentMove ? 'MIN' : 'MAX'}|${candidateDepth}|${actorPlayerId}|${actionId}|${move?.targetId || ''}|${move?.targetLine || ''}`;
-    const baseSeed = ((ai.currentSearchSeed || 0x9E3779B9) ^ hashString32(stepKey)) >>> 0;
+    const searchSeed = (ai.currentSearchSeed || 0x9E3779B9) >>> 0;
+    const stepKey = buildCausalCrnStepKey(
+      baseState,
+      actorPlayerId,
+      move,
+      isOpponentMove
+    );
+    const baseSeed = (searchSeed ^ hashString32(stepKey)) >>> 0;
 
     const preKnownNonUndoable = move?.action?.undoable === false;
     const targetSamples = Math.max(1, maxSamples);
+    const startSampleIdx = Math.max(0, sampleOffset);
 
     const scoreSingleState = (st) => {
       let raw = evaluateStateWithProfile(st, ai.playerId, ai.profile, false).total;
@@ -130,8 +265,12 @@ export class MoveSimulator {
       return { score: raw, lethal: false };
     };
 
+    const firstSampleSeed = getActionSampleSeed(baseSeed, startSampleIdx);
     const firstState = (!ai.unfair && preKnownNonUndoable)
-      ? prepareFairSampleState(baseState, baseSeed, true)
+      ? prepareFairSampleState(baseState, firstSampleSeed, true, {
+        searchSeed,
+        sampleIndex: startSampleIdx
+      })
       : cloneSimBranchState(baseState);
 
     const preRngSeed = firstState.rngSeed;
@@ -159,7 +298,9 @@ export class MoveSimulator {
     const instantLethal = !isOpponentMove &&
       Boolean(opponentId && isPlayerDead(firstState, opponentId));
 
-    if (ai.unfair || !nonDeterministic || targetSamples <= 1) {
+    // Only take the fast single-state return in Fair mode if the move was deterministic
+    // OR `firstState` was already Fair-shuffled (`preKnownNonUndoable === true`).
+    if (ai.unfair || !nonDeterministic || (targetSamples <= 1 && preKnownNonUndoable)) {
       this.recordRngDiagnostic(phaseLabel, baseState, move, diag, 1);
 
       if (instantLethal) {
@@ -172,7 +313,8 @@ export class MoveSimulator {
           lethal: true,
           nonDeterministic,
           deckChanged,
-          samples: 1
+          samples: 1,
+          sampleRecords: null
         };
       }
 
@@ -189,7 +331,8 @@ export class MoveSimulator {
             lethal: false,
             nonDeterministic: false,
             deckChanged,
-            samples: 1
+            samples: 1,
+            sampleRecords: null
           };
         }
       }
@@ -205,7 +348,8 @@ export class MoveSimulator {
         lethal: false,
         nonDeterministic,
         deckChanged,
-        samples: 1
+        samples: 1,
+        sampleRecords: null
       };
     }
 
@@ -218,13 +362,23 @@ export class MoveSimulator {
 
     if (preKnownNonUndoable) {
       if (instantLethal) {
-        sampleRecords.push({ state: firstState, score: 1500 });
+        sampleRecords.push({
+          state: firstState,
+          score: 1500,
+          playableQuality: 0,
+          lethal: true
+        });
         totalScore += 1500;
         validSamples++;
       } else {
         const firstEval = scoreSingleState(firstState);
         if (firstEval) {
-          sampleRecords.push({ state: firstState, score: firstEval.score });
+          sampleRecords.push({
+            state: firstState,
+            score: firstEval.score,
+            playableQuality: deckChanged ? computePlayableHandQuality(firstState, actorPlayerId) : 0,
+            lethal: false
+          });
           allLethal = false;
           totalScore += firstEval.score;
           validSamples++;
@@ -232,10 +386,15 @@ export class MoveSimulator {
       }
     }
 
+    const alreadyUsedFirstIndex = preKnownNonUndoable ? 1 : 0;
     const needed = targetSamples - validSamples;
     for (let s = 0; s < needed; s++) {
-      const sampleSeed = (baseSeed + Math.imul(s + 1, 0x85EBCA6B)) >>> 0;
-      const sampleState = prepareFairSampleState(baseState, sampleSeed, deckChanged);
+      const sampleIdx = startSampleIdx + alreadyUsedFirstIndex + s;
+      const sampleSeed = getActionSampleSeed(baseSeed, sampleIdx);
+      const sampleState = prepareFairSampleState(baseState, sampleSeed, deckChanged, {
+        searchSeed,
+        sampleIndex: sampleIdx
+      });
 
       let res;
       try {
@@ -250,7 +409,12 @@ export class MoveSimulator {
       }
 
       if (!isOpponentMove && opponentId && isPlayerDead(sampleState, opponentId)) {
-        sampleRecords.push({ state: sampleState, score: 1500 });
+        sampleRecords.push({
+          state: sampleState,
+          score: 1500,
+          playableQuality: 0,
+          lethal: true
+        });
         totalScore += 1500;
         validSamples++;
         continue;
@@ -259,7 +423,12 @@ export class MoveSimulator {
       const evalRes = scoreSingleState(sampleState);
       if (!evalRes) continue;
 
-      sampleRecords.push({ state: sampleState, score: evalRes.score });
+      sampleRecords.push({
+        state: sampleState,
+        score: evalRes.score,
+        playableQuality: deckChanged ? computePlayableHandQuality(sampleState, actorPlayerId) : 0,
+        lethal: false
+      });
       allLethal = false;
       totalScore += evalRes.score;
       validSamples++;
@@ -274,15 +443,7 @@ export class MoveSimulator {
     }
 
     const meanScore = totalScore / validSamples;
-    let chosenState = firstState;
-    let bestMeanDiff = Infinity;
-    for (const rec of sampleRecords) {
-      const diff = Math.abs(rec.score - meanScore);
-      if (diff < bestMeanDiff) {
-        bestMeanDiff = diff;
-        chosenState = rec.state;
-      }
-    }
+    const chosenState = pickConservativeSampleState(sampleRecords, sampleRecords[0]?.state || firstState);
 
     this.recordRngDiagnostic(phaseLabel, baseState, move, diag, validSamples);
 
@@ -295,7 +456,8 @@ export class MoveSimulator {
       lethal: allLethal,
       nonDeterministic: true,
       deckChanged,
-      samples: validSamples
+      samples: validSamples,
+      sampleRecords
     };
   }
 }
