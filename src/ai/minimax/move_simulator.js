@@ -2,8 +2,6 @@ import { resolveTargetById } from '../../engine/index.js';
 import { getActionEntityId } from '../base.js';
 import {
   hashString32,
-  getOpponentId,
-  isPlayerDead,
   prepareFairSampleState,
   reseedFairStateInPlace,
   snapshotPlayerDecks,
@@ -11,12 +9,14 @@ import {
   diagnoseMoveNonDeterminism,
   cloneSimBranchState,
   hashGameState,
-  getCardCostByTribe
+  getCardCostByTribe,
+  isPlayerDead
 } from './state_utils.js';
 import {
   evaluateStateWithProfile,
   evaluateCrackBackScore
 } from './heuristics.js';
+import { buildMaxTranspositionKey } from './tree.js';
 import { formatMoveDescription } from './logger.js';
 
 /**
@@ -225,6 +225,7 @@ export class MoveSimulator {
       stateHash: skipHash ? null : hashGameState(currentState),
       rawScore: raw,
       nonDeterministic,
+      transpositionSafe: Boolean(ai.unfair || !nonDeterministic),
       deckChanged,
       samples: 1
     };
@@ -309,9 +310,11 @@ export class MoveSimulator {
           cacheHit: false,
           state: firstState,
           stateHash: null,
+          transpositionKey: null,
           rawScore: 99999,
           lethal: true,
           nonDeterministic,
+          transpositionSafe: false,
           deckChanged,
           samples: 1,
           sampleRecords: null
@@ -319,17 +322,27 @@ export class MoveSimulator {
       }
 
       const stateHash = hashGameState(firstState);
-      if (!nonDeterministic && visitedHashes) {
-        const prevDepth = visitedHashes.get(stateHash);
+      // In UNFAIR mode, deck order and PRNG state are deterministic on the known state,
+      // so single-sample deck-drawing branches (`Whee`, `Dividends`, `Disenchanted Offering`)
+      // can safely deduplicate via `visitedMaxHashes`.
+      const canCacheTransposition = Boolean(ai.unfair || !nonDeterministic);
+      const transpositionKey = canCacheTransposition
+        ? buildMaxTranspositionKey(firstState, stateHash, ai.unfair)
+        : null;
+
+      if (canCacheTransposition && visitedHashes) {
+        const prevDepth = visitedHashes.get(transpositionKey);
         if (prevDepth !== undefined && prevDepth <= candidateDepth) {
           return {
             success: true,
             cacheHit: true,
             state: firstState,
             stateHash,
+            transpositionKey,
             rawScore: 0,
             lethal: false,
-            nonDeterministic: false,
+            nonDeterministic,
+            transpositionSafe: canCacheTransposition,
             deckChanged,
             samples: 1,
             sampleRecords: null
@@ -344,9 +357,11 @@ export class MoveSimulator {
         cacheHit: false,
         state: firstState,
         stateHash,
+        transpositionKey,
         rawScore: evalRes.score,
         lethal: false,
         nonDeterministic,
+        transpositionSafe: canCacheTransposition,
         deckChanged,
         samples: 1,
         sampleRecords: null
@@ -452,9 +467,11 @@ export class MoveSimulator {
       cacheHit: false,
       state: chosenState,
       stateHash: hashGameState(chosenState),
+      transpositionKey: null,
       rawScore: allLethal ? 99999 : meanScore,
       lethal: allLethal,
       nonDeterministic: true,
+      transpositionSafe: false,
       deckChanged,
       samples: validSamples,
       sampleRecords

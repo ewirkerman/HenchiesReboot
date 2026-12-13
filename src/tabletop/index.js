@@ -185,15 +185,24 @@ async function updateDeckDropdown() {
 
     const username = usernameInput.value.trim();
     const select = document.getElementById('setup-deck-select');
+    const aiSelect = document.getElementById('setup-ai-deck-select');
 
     if (!username) {
         select.innerHTML = '<option value="">-- Enter Username to Load Decks --</option>';
         select.disabled = true;
+        if (aiSelect) {
+            aiSelect.innerHTML = '<option value="">🪞 Mirror My Deck</option>';
+            aiSelect.disabled = true;
+        }
         return;
     }
 
     select.innerHTML = '<option value="">-- Loading Decks from Cloud... --</option>';
     select.disabled = true;
+    if (aiSelect) {
+        aiSelect.innerHTML = '<option value="">Loading Decks...</option>';
+        aiSelect.disabled = true;
+    }
 
     ClientState.loadedUserDecks = await fetchUserDecks(username);
     const deckNames = Object.keys(ClientState.loadedUserDecks);
@@ -201,16 +210,41 @@ async function updateDeckDropdown() {
     if (deckNames.length === 0) {
         select.innerHTML = '<option value="">No valid decks found for this username</option>';
         select.disabled = true;
+        if (aiSelect) {
+            aiSelect.innerHTML = '<option value="">🪞 Mirror My Deck</option>';
+            aiSelect.disabled = true;
+        }
     } else {
         select.innerHTML = '';
         deckNames.forEach(name => {
-            select.innerHTML += `<option value="${name}">${name}</option>`;
+            const opt = document.createElement('option');
+            opt.value = name;
+            opt.textContent = name;
+            select.appendChild(opt);
         });
         select.disabled = false;
 
         const savedDeck = localStorage.getItem('henchies_last_deck');
         if (savedDeck && deckNames.includes(savedDeck)) {
             select.value = savedDeck;
+        }
+
+        if (aiSelect) {
+            aiSelect.innerHTML = '<option value="">🪞 Mirror My Deck</option>';
+            deckNames.forEach(name => {
+                const opt = document.createElement('option');
+                opt.value = name;
+                opt.textContent = name;
+                aiSelect.appendChild(opt);
+            });
+            aiSelect.disabled = false;
+
+            const savedAiDeck = localStorage.getItem('henchies_last_ai_deck');
+            if (savedAiDeck && deckNames.includes(savedAiDeck)) {
+                aiSelect.value = savedAiDeck;
+            } else {
+                aiSelect.value = '';
+            }
         }
     }
 }
@@ -573,7 +607,6 @@ async function updateLobbyData() {
 }
 
 window.handleForfeitFromLobby = async (gameId) => {
-    if (!confirm("Are you sure you want to forfeit this match?")) return;
     const username = document.getElementById('setup-username').value.trim();
     const actionPayload = { type: 'FORFEIT', playerName: username, actionIndex: Date.now() };
     await pushActionToLog(gameId, actionPayload, null, null);

@@ -9,9 +9,10 @@ import {
   cloneEntityFast,
   cloneGameState
 } from '../../engine/index.js';
+import { CARD_CATALOG, instantiateEntity } from '../../engine/utils.js';
 import { sweepTurnEffects } from '../../engine/actions/core.js';
 import { executeSacrificeDecision } from '../../engine/flow.js';
-import { shuffleArray } from '../../engine/prandom.js';
+import { generateId, shuffleArray } from '../../engine/prandom.js';
 import { getEntitySignature } from '../base.js';
 
 const NON_RESOURCE_COST_KEYS = new Set([
@@ -117,6 +118,61 @@ export function getUnitReadiness(unit) {
   return unit?.readiness !== undefined ? Number(unit.readiness) : 1;
 }
 
+/**
+ * Structural check for manual Avatar Taunt abilities (`SELF` `SET_STAT` `line = 'taunt'`).
+ */
+export function isAvatarTauntAbility(ability) {
+  if (!ability || typeof ability !== 'object') return false;
+  const trigger = String(ability.trigger || '').toUpperCase();
+  if (trigger !== 'MANUAL' && trigger !== 'ACTIVATE') return false;
+  if (!Array.isArray(ability.effects)) return false;
+
+  return ability.effects.some(
+    (group) =>
+      group?.targetMethod === 'SELF' &&
+      Array.isArray(group.payloads) &&
+      group.payloads.some(
+        (p) =>
+          p?.type === 'SET_STAT' &&
+          p?.stat === 'line' &&
+          String(p?.amount || '').toLowerCase() === 'taunt'
+      )
+  );
+}
+
+/**
+ * Checks whether an ability grants an ability to the opposing Avatar (e.g. Base `Taunt`
+ * granting `Taunt (Dueled)` to `ENEMY_AVATAR`).
+ */
+export function grantsAbilityToEnemyAvatar(ability) {
+  if (!Array.isArray(ability?.effects)) return false;
+  return ability.effects.some(
+    (group) =>
+      (group?.targetMethod === 'ENEMY_AVATAR' || group?.targetMethod === 'ENEMY') &&
+      Array.isArray(group.payloads) &&
+      group.payloads.some((p) => p?.type === 'GRANT_ABILITY')
+  );
+}
+
+/**
+ * Identifies strictly improved Avatar Taunt variants like `Taunt (Dueled)`:
+ * reduced cooldown (`readinessCost !== 'EXHAUSTS'`) and no `Dueled` grant to `ENEMY_AVATAR`.
+ */
+export function isImprovedAvatarTauntAbility(ability) {
+  return (
+    isAvatarTauntAbility(ability) &&
+    ability?.cost?.readinessCost !== 'EXHAUSTS' &&
+    !grantsAbilityToEnemyAvatar(ability)
+  );
+}
+
+export function avatarHasImprovedTaunt(avatar) {
+  return Boolean(
+    Array.isArray(avatar?.abilities) &&
+    avatar.abilities.some((ab) => isImprovedAvatarTauntAbility(ab))
+  );
+}
+
 // ============================================================================
 // Slim Simulation Cloning, Opponent Turn Prep & Fair RNG Sampling
 // ============================================================================
@@ -131,13 +187,67 @@ function configureSilentSimulation(simState) {
 }
 
 /**
+ * Isolates pre-setup fields (`unplayedDeck`, `unplayedAvatar`, and cached `avatar`
+ * pointers) that `cloneGameState` may copy by reference, preventing Turn-1 MIN
+ * lookahead from mutating or draining `liveState` or sibling search branches.
+ */
+function isolateUnplayedPlayerFields(sourceState, targetState) {
+  if (!targetState?.players) return targetState;
+  const fromLiveState = !sourceState?.simulation;
+
+  for (const pid of Object.keys(targetState.players)) {
+    const targetPlayer = targetState.players[pid];
+    if (!targetPlayer) continue;
+    const sourcePlayer = sourceState?.players?.[pid];
+
+    if (targetPlayer.unplayedAvatar && typeof targetPlayer.unplayedAvatar === 'object') {
+      if (fromLiveState || !sourcePlayer || targetPlayer.unplayedAvatar === sourcePlayer.unplayedAvatar) {
+        targetPlayer.unplayedAvatar = cloneEntityFast(targetPlayer.unplayedAvatar, null);
+      }
+    }
+
+    if (Array.isArray(targetPlayer.unplayedDeck)) {
+      if (fromLiveState || !sourcePlayer || targetPlayer.unplayedDeck === sourcePlayer.unplayedDeck) {
+        const rawDeck = targetPlayer.unplayedDeck;
+        const clonedDeck = new Array(rawDeck.length);
+        for (let i = 0; i < rawDeck.length; i++) {
+          const card = rawDeck[i];
+          if (fromLiveState && card && typeof card === 'object') {
+            const clonedCard = cloneEntityFast(card, null);
+            clonedCard._cowPile = true;
+            clonedDeck[i] = clonedCard;
+          } else {
+            clonedDeck[i] = card;
+          }
+        }
+        targetPlayer.unplayedDeck = clonedDeck;
+      }
+    }
+
+    if (targetPlayer.avatar && typeof targetPlayer.avatar === 'object') {
+      const boardAvatar = getAvatar(targetState, pid);
+      if (boardAvatar) {
+        targetPlayer.avatar = boardAvatar;
+      } else if (targetPlayer.unplayedAvatar) {
+        targetPlayer.avatar = targetPlayer.unplayedAvatar;
+      } else if (fromLiveState || !sourcePlayer || targetPlayer.avatar === sourcePlayer.avatar) {
+        targetPlayer.avatar = cloneEntityFast(targetPlayer.avatar, null);
+      }
+    }
+  }
+
+  return targetState;
+}
+
+/**
  * Clones a live game state into a silent simulation root and marks idle pile
- * cards (`deck`, `discard`, `banish`) as copy-on-write so downstream branch
- * clones only shallow-copy those pile arrays until a card is actually touched.
+ * cards (`deck`, `discard`, `banish`, `unplayedDeck`) as copy-on-write so downstream
+ * branch clones only shallow-copy those pile arrays until a card is actually touched.
  */
 export function prepareSimState(state) {
   const simState = cloneGameState(state);
   configureSilentSimulation(simState);
+  isolateUnplayedPlayerFields(state, simState);
   if (simState.players) {
     for (const pid in simState.players) {
       const p = simState.players[pid];
@@ -157,9 +267,9 @@ export function prepareSimState(state) {
 }
 
 /**
- * Preserves non-enumerable search metadata (`_curveNeedsByPlayer`, `_aiUnfair`)
- * across cloned simulation branches so downstream MAX/MIN nodes and turn-start
- * simulations retain cached curve targets and Fair/Unfair mode flags.
+ * Preserves non-enumerable search metadata (`_curveNeedsByPlayer`, `_aiUnfair`,
+ * `_myopicHeuristics`, and turn-handover sets) across cloned simulation branches
+ * so downstream MAX/MIN nodes retain cached curve targets and difficulty flags.
  */
 function copySimMetadata(sourceState, targetState) {
   if (!sourceState || !targetState) return targetState;
@@ -177,9 +287,23 @@ function copySimMetadata(sourceState, targetState) {
       configurable: true
     });
   }
+  if (sourceState._myopicHeuristics !== undefined) {
+    Object.defineProperty(targetState, '_myopicHeuristics', {
+      value: sourceState._myopicHeuristics,
+      enumerable: false,
+      configurable: true
+    });
+  }
   if (sourceState._handedOverReadyEquatorIds !== undefined) {
     Object.defineProperty(targetState, '_handedOverReadyEquatorIds', {
       value: sourceState._handedOverReadyEquatorIds,
+      enumerable: false,
+      configurable: true
+    });
+  }
+  if (sourceState._handedOverDueledAvatarIds !== undefined) {
+    Object.defineProperty(targetState, '_handedOverDueledAvatarIds', {
+      value: sourceState._handedOverDueledAvatarIds,
       enumerable: false,
       configurable: true
     });
@@ -189,10 +313,11 @@ function copySimMetadata(sourceState, targetState) {
 
 /**
  * Clones an already-prepared simulation branch state while keeping simulation
- * flags, silent logging, and non-enumerable search metadata intact.
+ * flags, silent logging, isolated pre-setup decks/avatars, and search metadata intact.
  */
 export function cloneSimBranchState(simState) {
   const branch = cloneGameState(simState);
+  isolateUnplayedPlayerFields(simState, branch);
   copySimMetadata(simState, branch);
   return configureSilentSimulation(branch);
 }
@@ -575,6 +700,109 @@ function simulateFastOpponentSacrifice(oppState, opponentId) {
   oppState.turnPhase = 'ACTION_PHASE';
 }
 
+/**
+ * Mirrors `startTurn`'s first-turn `!player.setupComplete` sequence in `flow.js`:
+ * deploys `unplayedAvatar`, initializes & shuffles `unplayedDeck` (in UNFAIR mode,
+ * preserving bit-for-bit PRNG sequence with `flow.js`), grants `+1` Avatar tribe
+ * resource, summons `player2`'s `Target Dummy` in `mid`, and populates `player.avatar`.
+ */
+function applyOpponentFirstTurnSetup(oppState, opponentId, opponent, unfair) {
+  let hasUnplayedDeck = false;
+  opponent.setupComplete = true;
+
+  if (opponent.unplayedAvatar) {
+    const deployedAvatar = cloneEntityFast(opponent.unplayedAvatar, null);
+    if (!opponent.lines) opponent.lines = {};
+    if (!Array.isArray(opponent.lines.avatar)) opponent.lines.avatar = [];
+    opponent.lines.avatar.push(deployedAvatar);
+    delete opponent.unplayedAvatar;
+  }
+
+  if (unfair && Array.isArray(opponent.unplayedDeck)) {
+    hasUnplayedDeck = true;
+    const rawUnplayed = opponent.unplayedDeck;
+    delete opponent.unplayedDeck;
+
+    // Clone every card before assigning instanceIds and shuffling so sibling MAX
+    // nodes keep pristine template cards and advance `oppState.rngSeed` identically.
+    const clonedDeck = new Array(rawUnplayed.length);
+    for (let i = 0; i < rawUnplayed.length; i++) {
+      const rawCard = rawUnplayed[i];
+      const c = (rawCard && typeof rawCard === 'object')
+        ? cloneEntityFast(rawCard, null)
+        : rawCard;
+      if (c && typeof c === 'object') {
+        c._cowPile = true;
+        if (!c.instanceId) {
+          c.instanceId = `${opponentId}_c_${generateId(oppState, 6)}_${i}`;
+          c.ownerId = opponentId;
+          c.originalOwnerId = opponentId;
+        }
+      }
+      clonedDeck[i] = c;
+    }
+    opponent.deck = clonedDeck;
+
+    shuffleArray(oppState, opponent.deck);
+  }
+
+  const avatar = getAvatar(oppState, opponentId);
+  if (avatar) {
+    avatar.isDeployed = true;
+    const tTribe = resolveResourceKey(oppState, opponent, avatar.tribe);
+    if (!opponent.resources) opponent.resources = {};
+    if (tTribe !== 'Carnie' && tTribe !== 'Generic') {
+      if (!opponent.resources[tTribe]) opponent.resources[tTribe] = { current: 0, max: 0 };
+      opponent.resources[tTribe].max += 1;
+    } else if (tTribe === 'Carnie') {
+      if (!opponent.resources['Carnie']) opponent.resources['Carnie'] = { current: 0, max: 0 };
+      opponent.resources['Carnie'].max += 1;
+    }
+  }
+
+  if (opponentId === 'player2') {
+    const catalogDummy =
+      oppState.catalog?.find((c) => c.id === 'target_dummy' || c.name === 'Target Dummy') ||
+      CARD_CATALOG.find((c) => c.id === 'target_dummy' || c.name === 'Target Dummy');
+    const dummy = catalogDummy
+      ? instantiateEntity(catalogDummy, oppState.abilityCatalog || [], null, opponentId)
+      : {
+        id: 'target_dummy',
+        name: 'Target Dummy',
+        type: 'unit',
+        tribe: 'Robot',
+        health: 1,
+        maxHealth: 1,
+        strength: 1,
+        readiness: 0,
+        abilities: []
+      };
+    dummy.instanceId = 'p2_dum_' + generateId(oppState, 6);
+    dummy.ownerId = opponentId;
+    dummy.originalOwnerId = opponentId;
+    dummy.readiness = 0;
+    dummy.defaultLine = 'mid';
+    dummy.line = 'mid';
+    if (dummy.health === undefined) dummy.health = dummy.maxHealth || 1;
+
+    if (!opponent.lines) opponent.lines = {};
+    if (!Array.isArray(opponent.lines.mid)) opponent.lines.mid = [];
+    opponent.lines.mid.push(dummy);
+  }
+
+  if (oppState.players) {
+    for (const pid of Object.keys(oppState.players)) {
+      const pScan = oppState.players[pid];
+      if (pScan && !pScan.avatar) {
+        const av = getAvatar(oppState, pid);
+        if (av) pScan.avatar = av;
+      }
+    }
+  }
+
+  return hasUnplayedDeck;
+}
+
 function getTriggerHookBit(trigger) {
   if (typeof trigger !== 'string' || trigger.length === 0) return 0;
   let bit = TRIGGER_HOOK_BIT_CACHE.get(trigger);
@@ -677,6 +905,8 @@ function scanTurnTransitionHooks(state, endingPlayerId, wantedMask) {
 /**
  * Prepares a cloned state for simulating the opponent's turn in MIN, matching `flow.js`:
  * runs `TURN_ENDING`, `sweepTurnEffects`, and `TURN_ENDED` for the ending player,
+ * mirrors Turn-1 `!opponent.setupComplete` setup (Avatar deploy, `+1` tribe resource,
+ * `player2` `Target Dummy`, `GAME_STARTING`, and UNFAIR `unplayedDeck` + opening hand),
  * emits `TURN_STARTING`, refreshes readiness (including shared Equator artifacts),
  * draws 2 cards from `opponent.deck.pop()` and simulates opponent sacrifice in UNFAIR mode,
  * refreshes resources, emits `TURN_STARTED`, and transitions into `ACTION_PHASE`.
@@ -700,6 +930,22 @@ export function prepareOpponentTurnState(simState, opponentId, options = {}) {
   }
   Object.defineProperty(oppState, '_handedOverReadyEquatorIds', {
     value: handedOverReadyEquatorIds,
+    enumerable: false,
+    configurable: true
+  });
+
+  // Snapshot opposing Avatars holding `Taunt (Dueled)` at turn handover so
+  // MIN rollouts preserve exact baseline score continuity with maxNode.staticScore.
+  const handedOverDueledAvatarIds = new Set();
+  if (opponentId) {
+    const oppAvatar = getAvatar(simState, opponentId);
+    if (oppAvatar && avatarHasImprovedTaunt(oppAvatar)) {
+      const oppAvatarId = oppAvatar.instanceId || oppAvatar.id;
+      if (oppAvatarId) handedOverDueledAvatarIds.add(oppAvatarId);
+    }
+  }
+  Object.defineProperty(oppState, '_handedOverDueledAvatarIds', {
+    value: handedOverDueledAvatarIds,
     enumerable: false,
     configurable: true
   });
@@ -733,9 +979,61 @@ export function prepareOpponentTurnState(simState, opponentId, options = {}) {
     hooks = null;
   }
 
-  oppState.turnPhase = 'SACRIFICE_DECISION';
   oppState.activePlayerId = opponentId;
+  if (opponentId === 'player1' && typeof oppState.turnNumber === 'number') {
+    oppState.turnNumber += 1;
+  }
+  oppState.turnPhase = 'SACRIFICE_DECISION';
   oppState.abilityUses = {};
+
+  const opponent = oppState.players?.[opponentId];
+  const isFirstTurn = Boolean(opponent && !opponent.setupComplete);
+  let hasUnplayedDeck = false;
+
+  const popCardToOpponentHand = () => {
+    if (!opponent || !Array.isArray(opponent.deck) || !Array.isArray(opponent.hand)) return false;
+    if (opponent.deck.length === 0) return false;
+    let drawn = opponent.deck.pop();
+    if (drawn && drawn._cowPile) {
+      drawn = cloneEntityFast(drawn, null);
+      drawn._cowPile = false;
+    }
+    if (drawn) {
+      drawn.readiness = 0;
+      opponent.hand.push(drawn);
+      return true;
+    }
+    return false;
+  };
+
+  if (isFirstTurn) {
+    hasUnplayedDeck = applyOpponentFirstTurnSetup(oppState, opponentId, opponent, unfair);
+
+    // Refresh opponent's cached curve needs now that `unplayedDeck` has moved to `deck`.
+    if (hasUnplayedDeck && oppState._curveNeedsByPlayer) {
+      const existingCurve = oppState._curveNeedsByPlayer[opponentId];
+      if (!existingCurve || Object.keys(existingCurve).length === 0) {
+        Object.defineProperty(oppState, '_curveNeedsByPlayer', {
+          value: {
+            ...oppState._curveNeedsByPlayer,
+            [opponentId]: computeFallbackCurveNeeds(oppState, opponent)
+          },
+          enumerable: false,
+          configurable: true
+        });
+      }
+    }
+
+    getEngine().emit('GAME_STARTING', { playerId: opponentId });
+    hooks = null;
+
+    if (unfair && hasUnplayedDeck && Array.isArray(opponent.hand)) {
+      const openingHandSize = opponentId === 'player1' ? 4 : 5;
+      while (opponent.hand.length < openingHandSize && popCardToOpponentHand()) {
+        // Opening hand cards drawn in exact `flow.js` order
+      }
+    }
+  }
 
   if (ensureHooks(HOOK_TURN_STARTING | HOOK_TURN_STARTED) & HOOK_TURN_STARTING) {
     getEngine().emit('TURN_STARTING', { playerId: opponentId });
@@ -744,20 +1042,11 @@ export function prepareOpponentTurnState(simState, opponentId, options = {}) {
 
   refreshPlayerEntitiesForTurn(oppState, opponentId);
 
-  const opponent = oppState.players?.[opponentId];
   if (opponent) {
     // Match `flow.js` startTurn: draw 2 cards from `deck.pop()` in UNFAIR lookahead
-    if (unfair && Array.isArray(opponent.deck) && Array.isArray(opponent.hand)) {
-      for (let i = 0; i < 2 && opponent.deck.length > 0; i++) {
-        let drawn = opponent.deck.pop();
-        if (drawn && drawn._cowPile) {
-          drawn = cloneEntityFast(drawn, null);
-          drawn._cowPile = false;
-        }
-        if (drawn) {
-          drawn.readiness = 0;
-          opponent.hand.push(drawn);
-        }
+    if (unfair) {
+      for (let i = 0; i < 2; i++) {
+        if (!popCardToOpponentHand()) break;
       }
     }
 

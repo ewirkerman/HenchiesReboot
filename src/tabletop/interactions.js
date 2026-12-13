@@ -1130,6 +1130,32 @@ window.addEventListener('contextmenu', handleContextMenu, { capture: true, passi
 
 let isAIRunning = false;
 
+/**
+ * Ensures ClientState.aiInstance matches the given AI player's role, class,
+ * profile, and difficulty—cleaning up any prior worker pool when settings change.
+ */
+function ensureAIInstance(aiPlayer) {
+    const AIClass = aiPlayer.isPassOnlyAI ? PassAI : MinimaxAI;
+    const profileKey = (aiPlayer.aiProfile || 'BALANCED').toUpperCase();
+    const difficultyKey = (aiPlayer.aiDifficulty || 'HARD').toUpperCase();
+    const current = ClientState.aiInstance;
+
+    const needsNewInstance =
+        !current ||
+        current.playerId !== aiPlayer.id ||
+        !(current instanceof AIClass) ||
+        (AIClass === MinimaxAI && (current.profileKey !== profileKey || current.difficultyKey !== difficultyKey));
+
+    if (needsNewInstance) {
+        current?.terminateWorkerPool?.();
+        ClientState.aiInstance = AIClass === MinimaxAI
+            ? new MinimaxAI(aiPlayer.id, profileKey, difficultyKey)
+            : new AIClass(aiPlayer.id);
+    }
+
+    return ClientState.aiInstance;
+}
+
 export function ponderUpcomingAITurn(state) {
     const currentAI = ClientState.aiInstance;
     if (!state || state.status === 'finished') {
@@ -1151,10 +1177,8 @@ export function ponderUpcomingAITurn(state) {
         return;
     }
 
-    if (!(currentAI instanceof MinimaxAI) || currentAI.playerId !== aiPlayer.id) {
-        ClientState.aiInstance = new MinimaxAI(aiPlayer.id);
-    }
-    ClientState.aiInstance.ponderOpponentTurnEnd(state);
+    const ai = ensureAIInstance(aiPlayer);
+    ai.ponderOpponentTurnEnd(state);
 }
 
 export async function triggerAILoop() {
@@ -1172,10 +1196,7 @@ export async function triggerAILoop() {
         state = ClientState.gameState;
         if (!state || state.status === 'finished' || state.activePlayerId !== activePlayer.id) return;
 
-        const AIClass = activePlayer.isPassOnlyAI ? PassAI : MinimaxAI;
-        if (!ClientState.aiInstance || ClientState.aiInstance.playerId !== state.activePlayerId || !(ClientState.aiInstance instanceof AIClass)) {
-            ClientState.aiInstance = new AIClass(state.activePlayerId);
-        }
+        ensureAIInstance(activePlayer);
         if (ClientState.aiTurnNumber !== state.turnNumber) {
             ClientState.aiInstance.resetTurn();
             ClientState.aiTurnNumber = state.turnNumber;

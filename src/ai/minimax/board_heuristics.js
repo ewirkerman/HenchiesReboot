@@ -7,7 +7,8 @@ import {
 import {
   getAvatarInfo,
   forEachBoardUnit,
-  getUnitReadiness
+  getUnitReadiness,
+  avatarHasImprovedTaunt
 } from './state_utils.js';
 import {
   BAD_PASSIVE_FLAGS,
@@ -38,6 +39,9 @@ export {
   hasSelfDestructEffect,
   isSacrificeUnit
 };
+
+const REACTIVE_EXPOSED_TRIGGER_REGEX =
+  /^(?:(?:ON|WOULD|MODIFY)_)?(BE_ATTACKED|BE_HIT|BE_KILLED|BE_TRASHED|BE_UNFIELDED)$/;
 
 // ============================================================================
 // Component Sub-Evaluators & Power Helpers
@@ -101,8 +105,9 @@ export function scoreUnitPassiveFlags(unit, effectiveStrength) {
   if (!unit.abilities) return 0;
 
   const hasManual = hasManualActivatedAbility(unit);
+  const hasPositiveOffense = effectiveStrength > 0;
   const canFight =
-    effectiveStrength > 0 ||
+    hasPositiveOffense ||
     (unit.strength || 0) > 0 ||
     unit.abilities.some((ab) => typeof ab === 'object' && !isTemporaryAbility(unit, ab) && isAttackAbility(ab));
 
@@ -114,15 +119,15 @@ export function scoreUnitPassiveFlags(unit, effectiveStrength) {
       if (flag === 'BLOCK_ACT') {
         if (hasManual) flagScore -= 2.5;
       } else if (flag === 'BLOCK_AVATAR_TARGET' || flag === 'BLOCK_TARGET_AVATAR') {
-        if (canFight) {
+        if (hasPositiveOffense) {
           const timidPenalty = Math.min(1.5, Math.max(0.5, effectiveStrength * 0.4));
           flagScore -= timidPenalty;
         }
       } else if (BAD_PASSIVE_FLAGS.has(flag)) {
-        const combatPenalty = canFight
-          ? Math.min(1.5, Math.max(0.5, effectiveStrength * 0.5))
-          : 0.25;
-        flagScore -= combatPenalty;
+        if (hasPositiveOffense) {
+          const combatPenalty = Math.min(1.5, Math.max(0.5, effectiveStrength * 0.5));
+          flagScore -= combatPenalty;
+        }
       } else if (GOOD_PASSIVE_FLAGS.has(flag) || flag.startsWith('IGNORE_')) {
         const combatScale = flag === 'STRIKE_FAST' && !canFight ? 0.25 : 1;
         flagScore += 5 * combatScale;
@@ -182,44 +187,135 @@ export function isPersonalBeAttackedDeterrent(ability) {
   return PERSONAL_BE_ATTACKED_TRIGGERS.has(String(ability.trigger || '').toUpperCase());
 }
 
-export function hasNonAvatarUnitsInBackLine(player) {
+/**
+ * Identifies personal reactive/death triggers (`BE_ATTACKED`, `BE_HIT`, `BE_KILLED`,
+ * `BE_TRASHED`, `BE_UNFIELDED`) that matter most when a unit is in an exposed position.
+ */
+export function isReactiveExposedTrigger(ability) {
+  if (!ability || typeof ability !== 'object') return false;
+  if ((ability.triggerScope || 'PERSONAL') !== 'PERSONAL') return false;
+  const trigger = String(ability.trigger || '').toUpperCase();
+  return PERSONAL_BE_ATTACKED_TRIGGERS.has(trigger) || REACTIVE_EXPOSED_TRIGGER_REGEX.test(trigger);
+}
+
+/**
+ * Summarizes which main battlelines (`front`, `mid`, `back`, `protected`) contain
+ * at least one non-avatar, non-temporary-summon unit.
+ */
+export function getOccupiedBattlelines(player) {
   const lines = player?.lines;
-  if (!lines) return false;
-  for (const key of ['back', 'backline']) {
-    const units = lines[key];
-    if (Array.isArray(units) && units.some((u) => u && u.type !== 'avatar' && !isTemporarySummon(u))) {
-      return true;
+  if (!lines) {
+    return { hasFront: false, hasMid: false, hasBack: false, hasProtected: false };
+  }
+
+  const hasLiveUnit = (keys) => {
+    for (let k = 0; k < keys.length; k++) {
+      const units = lines[keys[k]];
+      if (
+        Array.isArray(units) &&
+        units.some((u) => u && u.type !== 'avatar' && !isTemporarySummon(u))
+      ) {
+        return true;
+      }
     }
+    return false;
+  };
+
+  return {
+    hasFront: hasLiveUnit(['front', 'frontline']),
+    hasMid: hasLiveUnit(['mid', 'midline']),
+    hasBack: hasLiveUnit(['back', 'backline']),
+    hasProtected: hasLiveUnit(['protected'])
+  };
+}
+
+export function hasNonAvatarUnitsInBackLine(player) {
+  return getOccupiedBattlelines(player).hasBack;
+}
+
+/**
+ * Determines whether an exposed unit in `lineName` actually gates attacks against
+ * units or the Avatar behind it (`taunt`/`bodyguard` sit at the top of the same
+ * battleline hierarchy; `sideline` never blocks).
+ */
+export function isBlockingOrProtectingLine(lineName, occupiedLines) {
+  if (!lineName) return true;
+  const line = String(lineName).toLowerCase();
+  if (line === 'bodyguard' || line === 'taunt') return true;
+  if (line === 'sideline' || line === 'protected') return false;
+
+  const hasFront = Boolean(occupiedLines?.hasFront);
+  const hasMid = Boolean(occupiedLines?.hasMid);
+  const hasBack = Boolean(occupiedLines?.hasBack);
+  const hasProtected = Boolean(occupiedLines?.hasProtected);
+
+  if (line === 'front' || line === 'frontline') {
+    return hasMid || hasBack || hasProtected;
+  }
+  if (line === 'mid' || line === 'midline') {
+    return !hasFront && (hasBack || hasProtected);
+  }
+  if (line === 'back' || line === 'backline') {
+    return !hasFront && !hasMid && hasProtected;
   }
   return false;
 }
 
-export function isBlockingOrProtectingBackLine(lineName, hasOccupiedBackLine) {
-  if (!lineName) return true;
-  if (lineName === 'bodyguard' || lineName === 'taunt') return true;
-  if (
-    hasOccupiedBackLine &&
-    (lineName === 'front' || lineName === 'mid' || lineName === 'frontline' || lineName === 'midline')
-  ) {
-    return true;
+export function isBlockingOrProtectingBackLine(lineName, occupiedOrHasBack) {
+  if (occupiedOrHasBack && typeof occupiedOrHasBack === 'object') {
+    return isBlockingOrProtectingLine(lineName, occupiedOrHasBack);
+  }
+  return isBlockingOrProtectingLine(lineName, {
+    hasFront: false,
+    hasMid: false,
+    hasBack: Boolean(occupiedOrHasBack),
+    hasProtected: false
+  });
+}
+
+/**
+ * Returns `true` when `lineName` is protected behind an occupied forward battleline
+ * (`mid` behind `front`, `back` behind `front`/`mid`, or `protected` behind any
+ * occupied forward line). When `front` is occupied, `mid` and `back` are equally protected.
+ */
+export function isUnitProtectedByBattleline(lineName, occupiedLines) {
+  if (!lineName || !occupiedLines) return false;
+  const line = String(lineName).toLowerCase();
+  if (line === 'mid' || line === 'midline') {
+    return Boolean(occupiedLines.hasFront);
+  }
+  if (line === 'back' || line === 'backline') {
+    return Boolean(occupiedLines.hasFront || occupiedLines.hasMid);
+  }
+  if (line === 'protected') {
+    return Boolean(occupiedLines.hasFront || occupiedLines.hasMid || occupiedLines.hasBack);
   }
   return false;
 }
 
 /**
- * Scores non-play abilities while discounting self-destruct (`Sacrifice`) abilities,
- * skipping spent personal field-entry triggers and pure self-attack strength modifiers
- * (which are accounted for directly in unit offense), penalizing harmful `SELF`
- * debuff abilities (e.g. `Burning`), discounting unpositioned personal `ON_BE_ATTACKED`
- * deterrents, and rewarding permanent `paramX` scaling.
+ * Decomposes a unit's permanent non-play abilities into independent capability buckets:
+ * - `manualScore`: activated `MANUAL`/`ACTIVATE` abilities (gated by `!BLOCK_ACT`, boosted when protected).
+ * - `proactivePassiveScore`: non-combat/offensive triggered passives & auras (boosted when protected).
+ * - `reactivePassiveScore`: personal `BE_ATTACKED`/`BE_HIT`/`BE_KILLED`/`BE_TRASHED`/`BE_UNFIELDED` triggers (valued most when exposed).
+ * - `harmfulPassiveScore`: self-harm debuffs like `Burning` (always penalized).
+ * - `hasTapManual`: whether the unit has a readiness-gated manual ability.
  */
-export function scoreNonPlayAbilities(unit, positionCtx = null, state = null) {
-  if (!Array.isArray(unit?.abilities)) return 0;
-  let score = 0;
+export function analyzeUnitAbilities(unit, state = null) {
+  const result = {
+    manualScore: 0,
+    proactivePassiveScore: 0,
+    reactivePassiveScore: 0,
+    harmfulPassiveScore: 0,
+    hasTapManual: false
+  };
+  if (!Array.isArray(unit?.abilities)) return result;
+
   for (let i = 0; i < unit.abilities.length; i++) {
     const ab = unit.abilities[i];
     if (
       !ab ||
+      typeof ab !== 'object' ||
       isTemporaryAbility(unit, ab) ||
       ab.abilityId === 'native_attack' ||
       ab.abilityId === 'native_play' ||
@@ -235,23 +331,53 @@ export function scoreNonPlayAbilities(unit, positionCtx = null, state = null) {
     if (harmfulSelfMag > 0) {
       const permX = getPermanentAbilityParamX(unit, ab);
       const durationScale = permX > 0 ? Math.min(3.0, Math.sqrt(permX)) : 1.0;
-      score -= Math.min(4.5, harmfulSelfMag * 0.9 * durationScale);
+      result.harmfulPassiveScore -= Math.min(4.5, harmfulSelfMag * 0.9 * durationScale);
       continue;
     }
 
-    const baseVal = hasSelfDestructEffect(ab) ? 0.35 : 2.0;
+    const isSelfDestruct = hasSelfDestructEffect(ab);
+    const baseVal = isSelfDestruct ? 0.35 : 2.0;
     const permX = getPermanentAbilityParamX(unit, ab);
     const permXBonus = permX > 0 ? Math.min(2.5, Math.sqrt(permX) * 0.8) : 0;
-    const deterrentScale = (
-      positionCtx &&
-      !positionCtx.isActiveDeterrentLine &&
-      isPersonalBeAttackedDeterrent(ab)
-    )
-      ? 0.25
-      : 1.0;
-    score += (baseVal + permXBonus) * deterrentScale;
+    const val = baseVal + permXBonus;
+    const trigger = String(ab.trigger || '').toUpperCase();
+
+    if (trigger === 'MANUAL' || trigger === 'ACTIVATE') {
+      result.manualScore += val;
+      if (!isSelfDestruct) {
+        const cost = ab.cost;
+        const isFreeOrNoReadiness = Boolean(
+          cost?.freeAction ||
+          cost?.requiresNoReadiness ||
+          cost?.readinessCost === 'NONE'
+        );
+        if (!isFreeOrNoReadiness) {
+          result.hasTapManual = true;
+        }
+      }
+    } else if (isReactiveExposedTrigger(ab)) {
+      result.reactivePassiveScore += val;
+    } else {
+      result.proactivePassiveScore += val;
+    }
   }
-  return score;
+
+  return result;
+}
+
+/**
+ * Scores non-play abilities using the decoupled ability breakdown (preserving
+ * compatibility with static MVV-LVA callers in `action_ordering.js`).
+ */
+export function scoreNonPlayAbilities(unit, positionCtx = null, state = null) {
+  const analysis = analyzeUnitAbilities(unit, state);
+  const canAct = !state || !hasEngineFlag(state, unit, 'BLOCK_ACT');
+  const manualVal = canAct ? analysis.manualScore : 0;
+  const reactiveScale = (positionCtx && !positionCtx.isActiveDeterrentLine) ? 0.35 : 1.0;
+  return manualVal +
+    analysis.proactivePassiveScore +
+    (analysis.reactivePassiveScore * reactiveScale) +
+    analysis.harmfulPassiveScore;
 }
 
 /**
@@ -318,76 +444,200 @@ export function getEntityPower(state, player, entity) {
   return 0;
 }
 
-export function scoreBoardSide(state, player, ownerId, isOpponent, boardWeight, oppHpWeight, avatarHp, details, collectDetails) {
+/**
+ * Evaluates all permanent non-avatar units on `player`'s side of the board.
+ * `targetHpWeight` is the HP weight of the opposing Avatar threatened by `player`'s units
+ * (`oppHpWeight` when `isOpponent === false`, `selfHpWeight` when `isOpponent === true`).
+ */
+export function scoreBoardSide(
+  state,
+  player,
+  ownerId,
+  isOpponent,
+  boardWeight,
+  targetHpWeight,
+  avatarHp,
+  details,
+  collectDetails
+) {
   let total = 0;
-  const mult = (boardWeight || 0) * (isOpponent ? -1 : 1);
-  const hasOccupiedBackLine = hasNonAvatarUnitsInBackLine(player);
+  const sign = isOpponent ? -1 : 1;
+  const mult = (boardWeight || 0) * sign;
+  const occupiedLines = getOccupiedBattlelines(player);
 
   forEachBoardUnit(player, (unit, lineName) => {
     if (isTemporarySummon(unit)) return;
 
     const permStats = getPermanentUnitStats(unit);
+    const line = String(lineName || '').toLowerCase();
+    const isSideline = line === 'sideline';
+    const isProtected = !isSideline && isUnitProtectedByBattleline(line, occupiedLines);
+    const isExposed = !isProtected;
+    const isBlocking = isBlockingOrProtectingLine(line, occupiedLines);
+
+    // 1. Independent capability flags
     const hasBlockAttack = hasEngineFlag(state, unit, 'BLOCK_ATTACK');
+    const hasBlockAct = hasEngineFlag(state, unit, 'BLOCK_ACT');
+    const hasBlockRetaliate = hasEngineFlag(state, unit, 'BLOCK_RETALIATE');
     const hasBlockTargetAvatar =
       hasEngineFlag(state, unit, 'BLOCK_TARGET_AVATAR') ||
       hasEngineFlag(state, unit, 'BLOCK_AVATAR_TARGET');
-    const unitCanAttack = !hasBlockAttack && canUnitAttack(unit);
-    const attackTriggerStr = unitCanAttack ? getAttackTriggerStrengthBonus(unit, true) : 0;
-    const activeStrength = unitCanAttack ? (permStats.strength + attackTriggerStr) : 0;
+
+    const canAttack = !hasBlockAttack && canUnitAttack(unit);
+    const canAct = !hasBlockAct;
     const canRetaliate =
-      !unitCanAttack &&
+      !hasBlockRetaliate &&
       unit.strength !== null &&
       unit.strength !== undefined &&
-      !hasEngineFlag(state, unit, 'BLOCK_RETALIATE');
-    const retaliationStrength = canRetaliate ? permStats.strength * 0.4 : 0;
+      permStats.strength > 0;
 
-    const isSacrificeFodder = isSacrificeUnit(unit);
-    const readiness = getUnitReadiness(unit);
-    const rawPower = permStats.power;
-    const rawOffense = activeStrength + rawPower;
-    const concentrationBonus = (!hasBlockTargetAvatar && activeStrength > 1)
+    // 2. Attacking, Acting, Power, Retaliating & Passives
+    const attackTriggerStr = canAttack ? getAttackTriggerStrengthBonus(unit, true) : 0;
+    const activeStrength = canAttack ? (permStats.strength + attackTriggerStr) : 0;
+    const concentrationBonus = (canAttack && !hasBlockTargetAvatar && activeStrength > 1)
       ? Math.min(8, ((activeStrength - 1) * 0.6) + (Math.max(0, activeStrength - 2) * 0.2))
       : 0;
-    const offenseVal = rawOffense + concentrationBonus + retaliationStrength;
+    const attackScore = activeStrength + concentrationBonus;
+    const powerScore = (canAttack || canAct) ? permStats.power : 0;
+    const offenseVal = attackScore + powerScore;
 
-    const nonPlayAbilScore = scoreNonPlayAbilities(
-      unit,
-      { isActiveDeterrentLine: isBlockingOrProtectingBackLine(lineName, hasOccupiedBackLine) },
-      state
+    let retaliationScore = 0;
+    if (canRetaliate) {
+      const durabilityHits = Math.min(3, Math.max(1, permStats.health + permStats.armor));
+      const isDirectGuard = line === 'bodyguard' || line === 'taunt';
+      if (!canAttack) {
+        if (!isExposed) {
+          retaliationScore = permStats.strength * 0.10;
+        } else if (isSideline) {
+          retaliationScore = permStats.strength * 0.15;
+        } else if (isDirectGuard) {
+          retaliationScore = permStats.strength * (0.45 + (0.20 * durabilityHits));
+        } else {
+          retaliationScore = permStats.strength * (0.35 + (0.15 * durabilityHits));
+        }
+      } else if (isExposed && !isSideline) {
+        if (isDirectGuard) {
+          retaliationScore = permStats.strength * (0.20 + (0.22 * durabilityHits));
+        } else if (isBlocking) {
+          retaliationScore = permStats.strength * (0.10 + (0.12 * durabilityHits));
+        } else {
+          retaliationScore = permStats.strength * (0.08 + (0.06 * durabilityHits));
+        }
+      }
+    }
+
+    const abilAnalysis = analyzeUnitAbilities(unit, state);
+    const actingScore = canAct ? abilAnalysis.manualScore : 0;
+    const proactivePassiveScore = abilAnalysis.proactivePassiveScore;
+    const reactivePassiveScale = (isExposed && !isSideline)
+      ? (isBlocking ? 1.15 : 1.0)
+      : 0.35;
+    const reactivePassiveScore = abilAnalysis.reactivePassiveScore * reactivePassiveScale;
+    const harmfulPassiveScore = abilAnalysis.harmfulPassiveScore;
+    const passiveFlagScore = scoreUnitPassiveFlags(unit, activeStrength);
+    const abilitiesVal =
+      actingScore +
+      proactivePassiveScore +
+      reactivePassiveScore +
+      harmfulPassiveScore +
+      passiveFlagScore;
+
+    // 3. Protected boost for attacking, acting, power, and proactive passives
+    const protectedValue =
+      attackScore +
+      actingScore +
+      powerScore +
+      Math.max(0, proactivePassiveScore);
+    const protectedBonus = isProtected
+      ? Math.min(2.0, protectedValue * 0.15)
+      : 0;
+
+    // 4. Emergent role check & exposed durability (attachments valued strictly by their effects)
+    const hasEnemyAttachment = Boolean(
+      Array.isArray(unit.attachments) &&
+      unit.attachments.some((att) => att && (att.ownerId || ownerId) !== ownerId)
     );
-    const abilityBonus = nonPlayAbilScore + scoreUnitPassiveFlags(unit, activeStrength);
-    const isPurePassiveFodder = isSacrificeFodder && activeStrength === 0 && nonPlayAbilScore <= 0.5;
+    const hasRole =
+      attackScore > 0 ||
+      actingScore > 0 ||
+      powerScore > 0 ||
+      proactivePassiveScore > 0 ||
+      reactivePassiveScore > 0 ||
+      retaliationScore > 0 ||
+      isBlocking ||
+      hasEnemyAttachment;
 
-    let attachmentBonus = 0;
-    if (Array.isArray(unit.attachments) && unit.attachments.length > 0) {
-      for (let ai = 0; ai < unit.attachments.length; ai++) {
-        const att = unit.attachments[ai];
-        if (!att || att.type === 'debuff') continue;
-        const attOwner = att.ownerId || ownerId;
-        if (attOwner === ownerId) attachmentBonus += 0.5;
-      }
+    const isSacrificeFodder = isSacrificeUnit(unit);
+    const isPurePassiveFodder =
+      isSacrificeFodder &&
+      activeStrength === 0 &&
+      (actingScore + proactivePassiveScore + reactivePassiveScore) <= 0.5;
+
+    const healthVal = permStats.health;
+    let healthScore = 0;
+    let armorScore = 0;
+    let aliveBonus = 0;
+    let minBodyStats = 0;
+
+    if (hasRole) {
+      const exposedDurabilityScale = (isExposed && !isSideline) ? 1.15 : 1.0;
+      const healthMultiplier = (isPurePassiveFodder ? 0.65 : 1.25) * exposedDurabilityScale;
+      const armorMultiplier = (isPurePassiveFodder ? 0.5 : 0.9) * exposedDurabilityScale;
+      healthScore = healthVal * healthMultiplier;
+      armorScore = permStats.armor * armorMultiplier;
+
+      const isZeroOffenseBody = activeStrength === 0 && powerScore === 0;
+      aliveBonus = isPurePassiveFodder
+        ? 0.25
+        : (isSacrificeFodder ? 0.5 : (isZeroOffenseBody ? 1.0 : 2.5));
+      minBodyStats = isSacrificeFodder ? 0.5 : 1.25;
+    } else if (isPurePassiveFodder) {
+      healthScore = healthVal * 0.40;
+      armorScore = permStats.armor * 0.30;
+      aliveBonus = 0.15;
+      minBodyStats = 0.35;
+    } else {
+      // Non-sacrifice units pacified to 0 offense (e.g. Sideline Drackel hit by Fear)
+      // retain their base 1x body durability and zero-offense alive presence (can still
+      // be buffed, cleansed, moved via Blocker, or sacrificed), avoiding a phantom-kill cliff.
+      healthScore = healthVal * 1.25;
+      armorScore = permStats.armor * 0.90;
+      aliveBonus = isSacrificeFodder ? 0.5 : 1.0;
+      minBodyStats = isSacrificeFodder ? 0.5 : 1.0;
     }
 
-    let kpMod = 0;
-    if (hasAttackOrTapAbility(unit, activeStrength)) {
+    // 5. Readiness gated strictly on attacking or acting, signed symmetrically per side:
+    //    - Ready ally (+0.5) / ready enemy (-0.5)
+    //    - Tapped ally (-1.0) / tapped enemy (+1.0)
+    //    - Stunned ally (< -1.0) / stunned enemy (> +1.0)
+    //    Caps the per-turn stun cost so total R1 -> R-1 drop (kpMod + pThreat + pCrackBack)
+    //    never exceeds realized face damage (`activeStrength * targetHpWeight`), preventing
+    //    slow 1-attack units in CONTROL (e.g. Jumbo) from passing up free open-board hits.
+    const readiness = getUnitReadiness(unit);
+    let rawKpMod = 0;
+    if ((canAttack && activeStrength > 0) || (canAct && abilAnalysis.hasTapManual)) {
       if (readiness > 0) {
-        kpMod = 0.5;
+        rawKpMod = 0.5;
       } else if (readiness === 0) {
-        kpMod = -1.0;
+        rawKpMod = -1.0;
       } else {
-        // Keep total readiness + pThreat drop of R1 -> R-1 strictly below realized
-        // face damage (`activeStrength * oppHpWeight`) so slow attackers like Jumbo
-        // take safe open-board hits while MIN still punishes unsafe tap-outs.
         const stunTurns = Math.min(3, -readiness);
-        const stunOffensePenalty = !isOpponent && activeStrength > 0
-          ? activeStrength * Math.min((boardWeight || 0) * 0.05, (oppHpWeight || 0) * 0.15)
+        const hpWeight = Math.max(0, targetHpWeight || 0);
+        const rawOffensePenalty = activeStrength > 0
+          ? activeStrength * Math.min((boardWeight || 0) * 0.05, hpWeight * 0.15)
           : 0;
-        kpMod = -1.0 - (stunTurns * (0.5 + stunOffensePenalty));
+        let perTurnStunCost = 0.5 + rawOffensePenalty;
+        if (activeStrength > 0 && hpWeight > 0) {
+          const maxSafeStunCost = Math.max(0.25, (activeStrength * hpWeight * 0.35) - 1.5);
+          perTurnStunCost = Math.min(perTurnStunCost, maxSafeStunCost);
+        }
+        rawKpMod = -1.0 - (stunTurns * perTurnStunCost);
       }
     }
+    const kpMod = rawKpMod * sign;
 
     let positionPenalty = 0;
-    if (!isOpponent && (lineName === 'bodyguard' || lineName === 'taunt')) {
+    if (!isOpponent && (line === 'bodyguard' || line === 'taunt')) {
       const isFragileEngine =
         activeStrength <= 2 &&
         permStats.health <= 3 &&
@@ -398,40 +648,42 @@ export function scoreBoardSide(state, player, ownerId, isOpponent, boardWeight, 
       }
     }
 
-    const healthVal = permStats.health;
-    const healthMultiplier = isPurePassiveFodder ? 0.65 : 1.25;
-    const armorBonus = permStats.armor * (isPurePassiveFodder ? 0.5 : 0.9);
-    const isZeroOffenseBody = activeStrength === 0 && rawPower === 0;
-    const aliveBonus = isPurePassiveFodder
-      ? 0.25
-      : (isSacrificeFodder ? 0.5 : (isZeroOffenseBody ? 1.0 : 2.5));
-    const minBodyStats = isSacrificeFodder ? 0.5 : 1.25;
-    const baseBodyStats = Math.max(
-      minBodyStats,
-      offenseVal + abilityBonus + (healthVal * healthMultiplier) + armorBonus + attachmentBonus + aliveBonus
-    );
-    const stats = isOpponent
-      ? baseBodyStats
-      : baseBodyStats + positionPenalty;
+    const rawBodyStats =
+      offenseVal +
+      retaliationScore +
+      abilitiesVal +
+      healthScore +
+      armorScore +
+      aliveBonus;
+    const baseBodyStats = Math.max(minBodyStats, rawBodyStats);
+    const positionMod = positionPenalty + protectedBonus;
+    const stats = baseBodyStats + positionMod;
 
     let finalScore = (stats * mult) + kpMod;
-    if (!isOpponent && mult > 0) {
+    if (!isOpponent && mult > 0 && hasRole) {
       const minAllyFloor = isSacrificeFodder ? (boardWeight || 1.0) * 0.4 : (boardWeight || 1.0);
       finalScore = Math.max(minAllyFloor, finalScore);
+    } else if (isOpponent && mult < 0 && hasRole) {
+      const minEnemyFloor = isSacrificeFodder ? (boardWeight || 1.0) * 0.4 : (boardWeight || 1.0);
+      finalScore = Math.min(-minEnemyFloor, finalScore);
+    } else if (abilAnalysis.harmfulPassiveScore === 0) {
+      // Never let a live unit without self-harm debuffs evaluate worse than dead for its owner.
+      if (!isOpponent && mult > 0) finalScore = Math.max(0.25 * (boardWeight || 1.0), finalScore);
+      else if (isOpponent && mult < 0) finalScore = Math.min(-0.25 * (boardWeight || 1.0), finalScore);
     }
 
     if (collectDetails) {
       const uKey = unit.instanceId || unit.id;
       details.unitScores[uKey] = finalScore;
-      details.unitLabels[uKey] = `${isOpponent ? 'Enemy' : 'Ally'} ${unit.name} (S:${activeStrength}|P:${rawPower}|H:${healthVal}|A:${permStats.armor}|R:${readiness})`;
+      details.unitLabels[uKey] = `${isOpponent ? 'Enemy' : 'Ally'} ${unit.name} (S:${activeStrength}|P:${powerScore}|H:${healthVal}|A:${permStats.armor}|R:${readiness})`;
       details.unitBreakdown[uKey] = {
         Offense: offenseVal * mult,
-        Abilities: abilityBonus * mult,
-        Health: (healthVal * healthMultiplier) * mult,
-        Armor: armorBonus * mult,
-        Attachments: attachmentBonus * mult,
+        Retaliation: retaliationScore * mult,
+        Abilities: abilitiesVal * mult,
+        Health: healthScore * mult,
+        Armor: armorScore * mult,
         Readiness: kpMod,
-        Position: positionPenalty * mult,
+        Position: positionMod * mult,
         AliveBonus: aliveBonus * mult
       };
     }
@@ -459,33 +711,201 @@ export function getActiveThreat(state, player) {
   return threat;
 }
 
-export function getBodyguardHP(player, endingPlayerId = null) {
+/**
+ * Sums currently ready (`readiness >= 1`) attack threat on `player`'s board so
+ * temporary enemy `Blocker` bodyguards expiring at end of turn only block attacks
+ * that can still be declared before passing.
+ */
+export function getReadyThreat(state, player) {
+  let threat = 0;
+  forEachBoardUnit(player, (unit) => {
+    if (isTemporarySummon(unit)) return;
+    if (!hasEngineFlag(state, unit, 'BLOCK_ATTACK') && canUnitAttack(unit)) {
+      if (getUnitReadiness(unit) >= 1) {
+        const permStats = getPermanentUnitStats(unit);
+        const atkBonus = getAttackTriggerStrengthBonus(unit, true);
+        const atk = permStats.strength + atkBonus + permStats.power;
+        const avatarScale = hasEngineFlag(state, unit, 'BLOCK_TARGET_AVATAR') ? 0.4 : 1.0;
+        threat += atk * avatarScale;
+      }
+    }
+  });
+  return threat;
+}
+
+/**
+ * Returns true when `unit` is only in `bodyguard` via a temporary `activeEffects`
+ * `line = 'bodyguard'` modifier expiring when `endingPlayerId` ends their turn
+ * (as opposed to innate bodyguards like `Knuckles` or `Timber Wolf`).
+ */
+export function hasExpiringBodyguardEffect(unit, endingPlayerId) {
+  if (!unit || !endingPlayerId) return false;
+  if (String(unit.defaultLine || '').toLowerCase() === 'bodyguard') return false;
+  if (!Array.isArray(unit.activeEffects) || unit.activeEffects.length === 0) return false;
+
+  return unit.activeEffects.some(
+    (ef) =>
+      ef &&
+      ef.stat === 'line' &&
+      String(ef.amount || '').toLowerCase() === 'bodyguard' &&
+      ef.expiresAt === endingPlayerId
+  );
+}
+
+export function getBodyguardHP(player, endingPlayerId = null, options = {}) {
   const bodyguards = player?.lines?.bodyguard;
   if (!Array.isArray(bodyguards)) return 0;
+  const excludeExpiring = Boolean(options?.excludeExpiring && endingPlayerId);
 
   let hp = 0;
   for (const unit of bodyguards) {
     if (unit.type !== 'avatar' && !isBriefSummon(unit, endingPlayerId)) {
+      if (excludeExpiring && hasExpiringBodyguardEffect(unit, endingPlayerId)) {
+        continue;
+      }
       hp += getPermanentUnitStats(unit).health;
     }
   }
   return hp;
 }
 
+const POTENTIAL_BLOCKER_LINES = [
+  'front',
+  'frontline',
+  'mid',
+  'midline',
+  'back',
+  'backline'
+];
+
+/**
+ * Checks whether an Avatar has a manual `Blocker` ability (`SET_STAT` `line = 'bodyguard'`
+ * or ability name/ID `'blocker'`).
+ */
+function avatarHasBlockerAbility(avatar) {
+  if (!Array.isArray(avatar?.abilities)) return false;
+  for (let i = 0; i < avatar.abilities.length; i++) {
+    const ab = avatar.abilities[i];
+    if (!ab || typeof ab !== 'object') continue;
+    const idOrName = `${ab.abilityId || ''} ${ab.name || ''}`.toLowerCase();
+    if (/(^|[^a-z])blocker([^a-z]|$)/.test(idOrName)) return true;
+
+    const trigger = String(ab.trigger || '').toUpperCase();
+    if (trigger !== 'MANUAL' && trigger !== 'ACTIVATE') continue;
+    if (
+      Array.isArray(ab.effects) &&
+      ab.effects.some(
+        (group) =>
+          Array.isArray(group?.payloads) &&
+          group.payloads.some(
+            (p) =>
+              p?.type === 'SET_STAT' &&
+              p?.stat === 'line' &&
+              String(p?.amount || '').toLowerCase() === 'bodyguard'
+          )
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Sums permanent HP of non-avatar, non-brief units in `front`/`mid`/`back` that
+ * will have `readiness >= 0` on `playerId`'s turn and can move into `bodyguard`
+ * via `Blocker`. Accounts for `playerId`'s start-of-turn `+1` readiness refresh
+ * and expiring Avatar Taunts when evaluated during the opposing player's turn.
+ */
+export function getPotentialBlockerHP(state, player, playerId, endingPlayerId = null) {
+  if (!state || !player?.lines || !playerId) return 0;
+
+  const isDefendersTurn = state.activePlayerId === playerId;
+  const { avatar: defAvatarLive, isTaunting: defAvatarTaunting } = getAvatarInfo(state, playerId);
+  const defAvatar = defAvatarLive || (!player.setupComplete ? player.unplayedAvatar : null);
+
+  if (defAvatarTaunting) {
+    const tauntExpiresOnPass =
+      !isDefendersTurn &&
+      Boolean(state.activePlayerId) &&
+      Array.isArray(defAvatar?.activeEffects) &&
+      defAvatar.activeEffects.some(
+        (ef) =>
+          ef &&
+          ef.stat === 'line' &&
+          String(ef.amount || '').toLowerCase() === 'taunt' &&
+          ef.expiresAt === state.activePlayerId
+      );
+    if (!tauntExpiresOnPass) return 0;
+  }
+
+  if (!defAvatar || hasEngineFlag(state, defAvatar, 'BLOCK_ACT') || !avatarHasBlockerAbility(defAvatar)) {
+    return 0;
+  }
+
+  let hp = 0;
+  for (let li = 0; li < POTENTIAL_BLOCKER_LINES.length; li++) {
+    const units = player.lines[POTENTIAL_BLOCKER_LINES[li]];
+    if (!Array.isArray(units) || units.length === 0) continue;
+    for (let i = 0; i < units.length; i++) {
+      const unit = units[i];
+      if (!unit || unit.type === 'avatar') continue;
+      if (isBriefSummon(unit, endingPlayerId)) continue;
+      const readinessOnDefTurn = isDefendersTurn
+        ? getUnitReadiness(unit)
+        : (getUnitReadiness(unit) + 1);
+      if (readinessOnDefTurn < 0) continue;
+      hp += getPermanentUnitStats(unit).health;
+    }
+  }
+
+  // Include units currently in `bodyguard` via an expiring `Blocker` effect that
+  // will sweep back to `front`/`mid`/`back` and untap to `R >= 0` on `playerId`'s turn.
+  if (!isDefendersTurn && state.activePlayerId && Array.isArray(player.lines.bodyguard)) {
+    const bgUnits = player.lines.bodyguard;
+    for (let i = 0; i < bgUnits.length; i++) {
+      const unit = bgUnits[i];
+      if (!unit || unit.type === 'avatar') continue;
+      if (isBriefSummon(unit, endingPlayerId)) continue;
+      if (!hasExpiringBodyguardEffect(unit, state.activePlayerId)) continue;
+      if ((getUnitReadiness(unit) + 1) < 0) continue;
+      hp += getPermanentUnitStats(unit).health;
+    }
+  }
+
+  return hp;
+}
+
 /**
  * Computes how much unblocked avatar damage `attackerPlayerId`'s surviving board
  * threatens when its units untap (`readiness + 1 >= 1`), accounting for `IGNORE_BATTLELINES`
- * and defender bodyguards unless the defender's Avatar is taunting.
+ * and defender bodyguards unless the defender's Avatar remains taunting on their turn.
+ * Excludes defender `Blocker` placements that expire at the end of `attackerPlayerId`'s
+ * current turn so `unblockedDamage` and `unstoppableDamage` stay continuous across `PASS`.
  */
-export function computeUnblockedNextTurnDamage(state, attackerPlayerId, defenderPlayerId) {
+export function computeUnblockedNextTurnDamage(state, attackerPlayerId, defenderPlayerId, options = {}) {
   const attacker = state?.players?.[attackerPlayerId];
   const defender = state?.players?.[defenderPlayerId];
   if (!attacker || !defender) {
-    return { unblockedDamage: 0, defenderHealth: 0 };
+    return { unblockedDamage: 0, unstoppableDamage: 0, potentialBlockerHp: 0, defenderHealth: 0 };
   }
 
-  const { avatar: defAvatarLive, isTaunting: defAvatarTaunting } = getAvatarInfo(state, defenderPlayerId);
+  const isDefendersTurn = state.activePlayerId === defenderPlayerId;
+  const { avatar: defAvatarLive, isTaunting: rawDefTaunting } = getAvatarInfo(state, defenderPlayerId);
   const defAvatar = defAvatarLive || (!defender.setupComplete ? defender.unplayedAvatar : null);
+  const tauntExpiresOnPass =
+    rawDefTaunting &&
+    !isDefendersTurn &&
+    Boolean(state.activePlayerId) &&
+    Array.isArray(defAvatar?.activeEffects) &&
+    defAvatar.activeEffects.some(
+      (ef) =>
+        ef &&
+        ef.stat === 'line' &&
+        String(ef.amount || '').toLowerCase() === 'taunt' &&
+        ef.expiresAt === state.activePlayerId
+    );
+  const defAvatarTaunting = rawDefTaunting && !tauntExpiresOnPass;
   const defenderHealth = defAvatar?.health || 0;
 
   let directDamage = 0;
@@ -516,9 +936,17 @@ export function computeUnblockedNextTurnDamage(state, attackerPlayerId, defender
     }
   });
 
-  const defBodyguardHp = defAvatarTaunting ? 0 : getBodyguardHP(defender, state.activePlayerId);
+  const excludeExpiringDefBg = state.activePlayerId === attackerPlayerId;
+  const defBodyguardHp = defAvatarTaunting
+    ? 0
+    : getBodyguardHP(defender, state.activePlayerId, { excludeExpiring: excludeExpiringDefBg });
   const unblockedDamage = directDamage + Math.max(0, blockableDamage - defBodyguardHp);
-  return { unblockedDamage, defenderHealth };
+  const potentialBlockerHp = (options.includePotentialBlockers && !defAvatarTaunting)
+    ? getPotentialBlockerHP(state, defender, defenderPlayerId, state.activePlayerId)
+    : 0;
+  const unstoppableDamage = directDamage + Math.max(0, blockableDamage - (defBodyguardHp + potentialBlockerHp));
+
+  return { unblockedDamage, unstoppableDamage, potentialBlockerHp, defenderHealth };
 }
 
 export function scoreBodyguardDefense(bgHp, avatarHp, incomingThreat, hpWeight) {
@@ -544,6 +972,86 @@ export function scoreBodyguardDefense(bgHp, avatarHp, incomingThreat, hpWeight) 
   // Only reward bodyguard HP up to actual incoming threat (no excess over-blocking credit).
   const usefulHp = Math.min(bgHp, incomingThreat);
   return usefulHp * (weight * blockMultiplier);
+}
+
+function avatarHasReadinessManualAbility(avatar) {
+  if (!Array.isArray(avatar?.abilities)) return false;
+  for (let i = 0; i < avatar.abilities.length; i++) {
+    const ab = avatar.abilities[i];
+    if (!ab || typeof ab !== 'object') continue;
+    const trigger = String(ab.trigger || '').toUpperCase();
+    if (trigger !== 'MANUAL' && trigger !== 'ACTIVATE') continue;
+    const cost = ab.cost;
+    if (cost?.freeAction || cost?.requiresNoReadiness || cost?.readinessCost === 'NONE') {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function scoreSingleAvatarReadiness(avatar, hpWeight) {
+  if (!avatar || !avatarHasReadinessManualAbility(avatar)) return 0;
+  const readiness = getUnitReadiness(avatar);
+  if (readiness >= 1) return 0;
+  if (readiness === 0) return -0.75;
+  // Multi-turn cooldown (`EXHAUSTS`, e.g. Base `Taunt` dropping readiness to -1)
+  // leaves the Avatar unable to taunt or use readiness abilities on its next turn.
+  const stunTurns = Math.min(3, -readiness);
+  const cappedWeight = Math.min(12, Math.max(0, hpWeight || 0));
+  return -0.75 - (stunTurns * (1.75 + (cappedWeight * 0.25)));
+}
+
+/**
+ * Symmetrically evaluates Avatar tactical readiness (`EXHAUSTS` multi-turn cooldown vs
+ * `UNREADIES` 1-turn tap) and `Taunt (Dueled)` handover across turns:
+ * - Penalizes exhausting your Avatar to `R-1` via Base `Taunt` (`~4.5–5.0` pts) vs
+ *   `Taunt (Dueled)` (`R0`, `-0.75` pts).
+ * - Penalizes gifting `Taunt (Dueled)` to the opposing Avatar (`-1.50` pts), maintaining
+ *   exact `0.00` horizon continuity across `prepareOpponentTurnState` via `_handedOverDueledAvatarIds`.
+ */
+export function scoreAvatarTacticalState(
+  state,
+  playerId,
+  opponentId,
+  pAvatar,
+  oAvatar,
+  selfHpWeight,
+  oppHpWeight
+) {
+  const pReadinessScore = scoreSingleAvatarReadiness(pAvatar, selfHpWeight);
+  const oReadinessScore = scoreSingleAvatarReadiness(oAvatar, oppHpWeight);
+
+  let dueledScore = 0;
+  const handedOverDueled = state?._handedOverDueledAvatarIds;
+
+  if (oAvatar && opponentId) {
+    const oAvatarId = oAvatar.instanceId || oAvatar.id;
+    const oppHoldsCarryoverDueled = state?.activePlayerId === playerId
+      ? avatarHasImprovedTaunt(oAvatar)
+      : Boolean(
+        state?.activePlayerId === opponentId &&
+        oAvatarId &&
+        handedOverDueled?.has(oAvatarId) &&
+        avatarHasImprovedTaunt(oAvatar)
+      );
+    if (oppHoldsCarryoverDueled) {
+      dueledScore -= 1.5;
+    }
+  }
+
+  // Symmetrically credit `playerId` if `opponentId` newly gifts `Taunt (Dueled)`
+  // to `pAvatar` by firing Base `Taunt` during a MIN rollout.
+  if (
+    pAvatar &&
+    opponentId &&
+    state?.activePlayerId === opponentId &&
+    avatarHasImprovedTaunt(pAvatar)
+  ) {
+    dueledScore += 1.5;
+  }
+
+  return (pReadinessScore - oReadinessScore) + dueledScore;
 }
 
 /**

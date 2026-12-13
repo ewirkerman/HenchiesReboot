@@ -415,23 +415,15 @@ function mergeHistoryTimeline(replayStates, data = null) {
     savePersistedTimeline(currentRoom, ClientState.historyTimeline);
 }
 
-export async function validateAndGetDeck() {
-    const username = document.getElementById('setup-username').value.trim();
-    if (!username) {
-        showToast('You must enter a username!', 'error');
-        return null;
-    }
-
-    const deckOption = document.getElementById('setup-deck-select').value;
-    if (!deckOption) {
-        showToast('You must construct and select a valid 41-card deck to play!', 'error');
-        return null;
-    }
-
+/**
+ * Hydrates and validates a 41-card deck from ClientState.loadedUserDecks.
+ * Reusable for both the local player's deck and a custom AI opponent deck.
+ */
+function hydrateAndValidateDeck(deckOption, deckLabel = 'Deck') {
     const loadedData = ClientState.loadedUserDecks[deckOption]?.deckData;
 
     if (!loadedData || loadedData.length !== 41) {
-        showToast('The selected deck is invalid or corrupted!', 'error');
+        showToast(`${deckLabel} is invalid or corrupted!`, 'error');
         return null;
     }
 
@@ -463,7 +455,7 @@ export async function validateAndGetDeck() {
         }
 
         if (missingCards > 0) {
-            showToast(`Error: Deck is missing ${missingCards} cards that were deleted from the studio. Please edit your deck.`, 'error');
+            showToast(`Error: ${deckLabel} is missing ${missingCards} cards that were deleted from the studio. Please edit the deck.`, 'error');
             return null;
         }
 
@@ -471,7 +463,7 @@ export async function validateAndGetDeck() {
         const standardCards = hydratedDeck.filter(c => c.type !== 'avatar');
 
         if (avatars.length !== 1 || standardCards.length !== 40) {
-            showToast(`Invalid Deck! Must contain exactly 1 Avatar and 40 cards.`, 'error');
+            showToast(`Invalid ${deckLabel}! Must contain exactly 1 Avatar and 40 cards.`, 'error');
             return null;
         }
 
@@ -481,16 +473,35 @@ export async function validateAndGetDeck() {
         const exactlyFour = Object.values(counts).filter(cnt => cnt === 4);
 
         if (overFour.length > 0 || exactlyFour.length > 1) {
-            showToast('Invalid Deck! Violates copy limits.', 'error');
+            showToast(`Invalid ${deckLabel}! Violates copy limits.`, 'error');
             return null;
         }
 
-        ClientState.activeBattleDeck = hydratedDeck;
-        return username;
+        return hydratedDeck;
     } catch (e) {
-        console.warn("[LAUNCH] Failed to hydrate deck:", e);
+        console.warn(`[LAUNCH] Failed to hydrate ${deckLabel}:`, e);
         return null;
     }
+}
+
+export async function validateAndGetDeck() {
+    const username = document.getElementById('setup-username').value.trim();
+    if (!username) {
+        showToast('You must enter a username!', 'error');
+        return null;
+    }
+
+    const deckOption = document.getElementById('setup-deck-select').value;
+    if (!deckOption) {
+        showToast('You must construct and select a valid 41-card deck to play!', 'error');
+        return null;
+    }
+
+    const hydratedDeck = hydrateAndValidateDeck(deckOption, 'Selected deck');
+    if (!hydratedDeck) return null;
+
+    ClientState.activeBattleDeck = hydratedDeck;
+    return username;
 }
 
 export async function handleQueueMatch(btn) {
@@ -511,6 +522,40 @@ export async function handleAIMatch(btn) {
     const username = await validateAndGetDeck();
     if (!username) return;
 
+    // Resolve optional custom AI deck (defaults to mirroring the player's deck)
+    const aiDeckOption = document.getElementById('setup-ai-deck-select')?.value || '';
+    let aiBattleDeck = ClientState.activeBattleDeck;
+    if (aiDeckOption) {
+        const hydratedAIDeck = hydrateAndValidateDeck(aiDeckOption, `AI deck "${aiDeckOption}"`);
+        if (!hydratedAIDeck) return;
+        aiBattleDeck = hydratedAIDeck;
+    }
+    localStorage.setItem('henchies_last_ai_deck', aiDeckOption);
+
+    // Resolve and validate selected AI difficulty and profile
+    const validDifficulties = ['EASY', 'MEDIUM', 'HARD', 'UNFAIR'];
+    const validProfiles = ['AGGRO', 'CONTROL', 'BALANCED'];
+
+    const rawDifficulty = (
+        document.getElementById('setup-ai-difficulty')?.value ||
+        localStorage.getItem('henchies_ai_difficulty') ||
+        'HARD'
+    ).toUpperCase();
+    const rawProfile = (
+        document.getElementById('setup-ai-profile')?.value ||
+        localStorage.getItem('henchies_ai_profile') ||
+        'BALANCED'
+    ).toUpperCase();
+
+    const difficultyKey = validDifficulties.includes(rawDifficulty) ? rawDifficulty : 'HARD';
+    const profileKey = validProfiles.includes(rawProfile) ? rawProfile : 'BALANCED';
+
+    localStorage.setItem('henchies_ai_difficulty', difficultyKey);
+    localStorage.setItem('henchies_ai_profile', profileKey);
+
+    const formatLabel = (key) => key.charAt(0) + key.slice(1).toLowerCase();
+    const aiDisplayName = `AI (${formatLabel(difficultyKey)} • ${formatLabel(profileKey)})`;
+
     btn.innerHTML = '⏳ Loading...';
     btn.disabled = true;
 
@@ -525,8 +570,11 @@ export async function handleAIMatch(btn) {
     ClientState.gameState = initGame(gameId, username, ClientState.activeBattleDeck, ClientState.allAbilitiesRegistry, ClientState.allCardsRegistry, ClientState.customTribesList);
     ClientState.gameState.players.player1.startingDeck = [...ClientState.activeBattleDeck];
 
-    ClientState.gameState = joinGame(ClientState.gameState, "AI Opponent", ClientState.activeBattleDeck);
+    ClientState.gameState = joinGame(ClientState.gameState, aiDisplayName, aiBattleDeck);
+    ClientState.gameState.players.player2.startingDeck = [...aiBattleDeck];
     ClientState.gameState.players.player2.isAI = true;
+    ClientState.gameState.players.player2.aiDifficulty = difficultyKey;
+    ClientState.gameState.players.player2.aiProfile = profileKey;
 
     const allowUndoChk = document.getElementById('setup-allow-undo');
     if (allowUndoChk) ClientState.gameState.rules.allowUndo = allowUndoChk.checked;

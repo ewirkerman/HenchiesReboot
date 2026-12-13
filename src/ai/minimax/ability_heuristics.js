@@ -1,12 +1,18 @@
 import {
   LINES,
+  getAvatar,
   getOwnerId,
   hasEngineFlag,
   isAttackAbility,
   resolveTargetById
 } from '../../engine/index.js';
 import { getActionEntityId } from '../base.js';
-import { getUnitReadiness } from './state_utils.js';
+import {
+  getUnitReadiness,
+  isAvatarTauntAbility,
+  grantsAbilityToEnemyAvatar,
+  isImprovedAvatarTauntAbility
+} from './state_utils.js';
 import {
   BAD_PASSIVE_FLAGS,
   PLAY_ONLY_TRIGGERS,
@@ -333,14 +339,101 @@ export function resolvePayloadAmount(payload, ability) {
   return Number.isFinite(raw) ? raw : 0;
 }
 
-export function lookupCatalogAbility(state, abilityId) {
-  if (!abilityId || !state?.abilityCatalog) return null;
-  if (Array.isArray(state.abilityCatalog)) {
-    return state.abilityCatalog.find(
-      (ab) => ab && (ab.abilityId === abilityId || ab.name?.toLowerCase() === String(abilityId).toLowerCase())
+export function lookupCatalogAbility(state, abilityId, target = null) {
+  if (!abilityId) return null;
+  const needle = String(abilityId).toLowerCase();
+
+  const findInList = (list) => {
+    if (!Array.isArray(list)) return null;
+    return list.find(
+      (ab) =>
+        ab &&
+        (ab.abilityId === abilityId ||
+          ab.instanceId === abilityId ||
+          ab.name?.toLowerCase() === needle)
     ) || null;
+  };
+
+  const onTarget = findInList(target?.abilities);
+  if (onTarget) return onTarget;
+
+  if (state?.abilityCatalog) {
+    if (Array.isArray(state.abilityCatalog)) {
+      const found = findInList(state.abilityCatalog);
+      if (found) return found;
+    } else if (state.abilityCatalog[abilityId]) {
+      return state.abilityCatalog[abilityId];
+    }
   }
-  return state.abilityCatalog[abilityId] || null;
+
+  // Fallback scan across live Avatars so `Taunt` / `Taunt (Dueled)` always resolve
+  // even in headless worker simulations without `state.abilityCatalog`.
+  if (state?.players) {
+    for (const pid of Object.keys(state.players)) {
+      const av = getAvatar(state, pid) || state.players[pid]?.unplayedAvatar;
+      const found = findInList(av?.abilities);
+      if (found) return found;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Estimates the intrinsic value of a granted or removed ability on an entity,
+ * accounting for harmful `SELF` debuffs, `readinessCost` (`EXHAUSTS` vs `UNREADIES` vs `NONE`),
+ * and downsides like Base `Taunt` gifting `Taunt (Dueled)` to `ENEMY_AVATAR`.
+ */
+export function estimateAbilityIntrinsicValue(ability, state = null, depth = 0) {
+  if (!ability || typeof ability !== 'object') return 2.0;
+  if (isHarmfulAbility(ability, state, depth)) {
+    return -Math.max(2.0, getHarmfulSelfAbilityMagnitude(ability, state, depth));
+  }
+
+  let val = 2.0;
+  const trigger = String(ability.trigger || '').toUpperCase();
+  if (trigger === 'MANUAL' || trigger === 'ACTIVATE') {
+    const cost = ability.cost;
+    if (cost?.freeAction || cost?.requiresNoReadiness || cost?.readinessCost === 'NONE') {
+      val += 0.5;
+    } else if (cost?.readinessCost === 'EXHAUSTS') {
+      val -= 0.75;
+    }
+  }
+
+  if (grantsAbilityToEnemyAvatar(ability)) {
+    val -= 0.75;
+  } else if (isImprovedAvatarTauntAbility(ability)) {
+    val += 0.25;
+  }
+
+  return Math.max(0.5, val);
+}
+
+/**
+ * Classifies an option as an Avatar Taunt action (`{ isTaunt, isImproved }`) so
+ * `deduplicateOptions` can prune Base `Taunt` whenever `Taunt (Dueled)` is also legal.
+ */
+export function classifyAvatarTauntOption(state, option, resolveEntity = null) {
+  const act = option?.action;
+  if (!act || act.type === 'PASS' || isCardPlayAction(act)) {
+    return { isTaunt: false, isImproved: false };
+  }
+  const sourceId = getActionEntityId(act);
+  const source = sourceId
+    ? (resolveEntity ? resolveEntity(sourceId) : resolveTargetById(state, sourceId))
+    : null;
+  if (!source || source.type !== 'avatar') {
+    return { isTaunt: false, isImproved: false };
+  }
+  const ability = resolveActionAbility(state, act, resolveEntity);
+  if (!ability || !isAvatarTauntAbility(ability)) {
+    return { isTaunt: false, isImproved: false };
+  }
+  return {
+    isTaunt: true,
+    isImproved: isImprovedAvatarTauntAbility(ability)
+  };
 }
 
 export function isSpentEntryAbility(ability) {
@@ -713,14 +806,27 @@ export function classifyCleanseTarget(state, target, depth = 0) {
         else if (ef.amount < ef.originalValue) debuffRemoved += (ef.originalValue - ef.amount);
       }
     } else if (ef.type === 'GRANT_ABILITY') {
-      const grantedAb = lookupCatalogAbility(state, ef.grantedAbilityId);
-      if (grantedAb && isHarmfulAbility(grantedAb, state, depth + 1)) {
-        debuffRemoved += Math.max(2, getHarmfulSelfAbilityMagnitude(grantedAb, state, depth + 1));
+      const grantedAb =
+        ef.grantedAbility ||
+        lookupCatalogAbility(state, ef.grantedAbilityId || ef.grantedAbilityInstanceId, target);
+      if (grantedAb) {
+        const val = estimateAbilityIntrinsicValue(grantedAb, state, depth + 1);
+        if (val < 0) debuffRemoved += Math.abs(val);
+        else benefitRemoved += val;
       } else {
         benefitRemoved += 2;
       }
     } else if (ef.type === 'REMOVE_ABILITY') {
-      debuffRemoved += 2;
+      const removedAb =
+        ef.removedAbility ||
+        lookupCatalogAbility(state, ef.grantedAbilityId || ef.removedAbilityId || ef.abilityId, target);
+      if (removedAb) {
+        const val = estimateAbilityIntrinsicValue(removedAb, state, depth + 1);
+        if (val < 0) benefitRemoved += Math.abs(val);
+        else debuffRemoved += val;
+      } else {
+        debuffRemoved += 2;
+      }
     } else if (ef.type === 'TRANSFORM') {
       benefitRemoved += 1.5;
     }
@@ -922,14 +1028,26 @@ export function classifyPayload(
   }
 
   if (type === 'GRANT_ABILITY') {
-    const grantedAb = lookupCatalogAbility(state, payload.grantedAbilityId);
-    if (grantedAb && isHarmfulAbility(grantedAb, state, depth + 1)) {
-      return {
-        kind: 'BAD_SOFT',
-        mag: Math.max(2, getHarmfulSelfAbilityMagnitude(grantedAb, state, depth + 1))
-      };
+    const grantedAb = lookupCatalogAbility(state, payload.grantedAbilityId, target);
+    if (grantedAb) {
+      const val = estimateAbilityIntrinsicValue(grantedAb, state, depth + 1);
+      if (val < 0) {
+        return { kind: 'BAD_SOFT', mag: Math.abs(val) };
+      }
+      return { kind: 'GOOD', mag: Math.max(1, val * 0.6) };
     }
     return { kind: 'GOOD', mag: 1 };
+  }
+
+  if (type === 'REMOVE_ABILITY' && payload.grantedAbilityId) {
+    const removedAb = lookupCatalogAbility(state, payload.grantedAbilityId, target);
+    if (removedAb) {
+      const val = estimateAbilityIntrinsicValue(removedAb, state, depth + 1);
+      if (val < 0) {
+        return { kind: 'GOOD', mag: Math.abs(val) };
+      }
+      return { kind: 'BAD_SOFT', mag: Math.max(0.5, val * 0.6) };
+    }
   }
 
   if (type === 'CUSTOM_SCRIPT' && typeof payload.script === 'string') {
@@ -948,8 +1066,8 @@ export function classifyPayload(
 /**
  * Returns `true` for strictly dominated pure `CLEANSE` or pure enemy `Sideline`
  * options that should be hard-pruned before search expansion:
- * - Pure `CLEANSE` on a friendly target with `debuffRemoved <= 0` (e.g. cleansing own `Taunt`/buffs/summon).
- * - Pure `CLEANSE` on an enemy target with `!isDismissal && benefitRemoved <= 0` (cleansing debuffs off enemies).
+ * - Pure `CLEANSE` on a friendly target with `(debuffRemoved - benefitRemoved) <= 0` (e.g. cleansing own `Taunt (Dueled)`/buffs/summon).
+ * - Pure `CLEANSE` on an enemy target with `!isDismissal && (benefitRemoved - debuffRemoved) < 1.0`.
  * - Pure enemy `SET_STAT(line = 'sideline')` when neither pulling a protector nor pulling a protectee.
  * Never prunes cards with bodies (units/artifacts) or spells that carry additional payloads.
  */
@@ -962,15 +1080,15 @@ export function isDominatedTacticalOption(state, option, actorId = null, defende
     ? (resolveEntity ? resolveEntity(sourceId) : resolveTargetById(state, sourceId))
     : null;
 
-  // Never prune playing a card that puts a permanent body on board (unit/artifact/equipment).
+  // Never prune playing a card that puts a permanent body on board (unit/artifact/equipment/avatar).
   if (isCardPlayAction(act)) {
-    const isSpell = Boolean(
-      source &&
-      String(source.type || '').toLowerCase() === 'spell' &&
-      source.health == null &&
-      source.strength == null
-    );
-    if (!isSpell) return false;
+    const cardType = String(source?.type || '').toLowerCase();
+    const putsBodyOnBoard =
+      cardType === 'unit' ||
+      cardType === 'artifact' ||
+      cardType === 'avatar' ||
+      cardType === 'equipment';
+    if (putsBodyOnBoard) return false;
   }
 
   const abilities = resolveActionAbilities(state, act, resolveEntity);
@@ -1015,8 +1133,8 @@ export function isDominatedTacticalOption(state, option, actorId = null, defende
           trackedCount++;
           const info = classifyCleanseTarget(state, target);
           const dominated = isAllyTarget
-            ? info.debuffRemoved <= 0
-            : (!info.isDismissal && info.benefitRemoved <= 0);
+            ? (info.debuffRemoved - info.benefitRemoved) <= 0
+            : (!info.isDismissal && (info.benefitRemoved - info.debuffRemoved) < 1.0);
           if (!dominated) allDominated = false;
         } else if (
           payload.type === 'SET_STAT' &&
@@ -1177,6 +1295,9 @@ export function scoreAbilityEffects(state, opt, actorId, defenderId, rolloutType
 
   for (const ability of abilities) {
     if (!Array.isArray(ability?.effects) || ability.effects.length === 0) continue;
+    if (!isAttackAbility(ability) && ability.cost?.readinessCost === 'EXHAUSTS') {
+      score -= 35;
+    }
     const actAlign = ability?.activation?.quickTargeting?.alignment;
     const isFriendlySacrificeAbility = Boolean(
       ability?.activation?.method === 'PLAYER_CHOICE' &&

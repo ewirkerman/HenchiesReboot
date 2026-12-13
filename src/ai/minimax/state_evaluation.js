@@ -18,12 +18,15 @@ import {
   getEntityPower,
   scoreBoardSide,
   getActiveThreat,
+  getReadyThreat,
   getFairHiddenThreat,
   scoreBodyguardDefense,
+  scoreAvatarTacticalState,
   scoreResources,
   scoreEquator,
   computeUnblockedNextTurnDamage,
-  getBodyguardHP
+  getBodyguardHP,
+  getPotentialBlockerHP
 } from './board_heuristics.js';
 
 // ============================================================================
@@ -94,7 +97,7 @@ export function evaluateStateWithProfile(state, playerId, profile, collectDetail
 
   details.boardAdvantage =
     scoreBoardSide(state, player, playerId, false, boardWeight, oppHpWeight, pHealth, details, collectDetails) +
-    scoreBoardSide(state, opponent, opponentId, true, boardWeight, oppHpWeight, oHealth, details, collectDetails) +
+    scoreBoardSide(state, opponent, opponentId, true, boardWeight, selfHpWeight, oHealth, details, collectDetails) +
     avatarPowerDiff;
 
   details.equatorAdvantage = scoreEquator(
@@ -112,17 +115,60 @@ export function evaluateStateWithProfile(state, playerId, profile, collectDetail
   const oThreat = getActiveThreat(state, opponent);
   const pBgHP = getBodyguardHP(player, state.activePlayerId);
   const oBgHP = getBodyguardHP(opponent, state.activePlayerId);
+  const myopic = Boolean(state._myopicHeuristics);
 
-  // Continuous low-HP crack-back pressure shared identically across MAX, oppDepth 0, and oppDepth >= 1
-  const { unblockedDamage: pUnblockedNext } = computeUnblockedNextTurnDamage(state, playerId, opponentId);
-  const projectedOppHp = oHealth - pUnblockedNext;
-  const pCrackBackPressure = (pUnblockedNext > 0 && projectedOppHp <= 6)
-    ? pUnblockedNext * (oppHpWeight * 0.35)
-    : 0;
+  let pCrackBackPressure = 0;
+  let pUnstoppableLethalBonus = 0;
+  let oEffectiveBgHP = 0;
+
+  if (myopic) {
+    // EASY novice blind spots: evaluate only active bodyguards currently on board,
+    // without projecting next-turn crack-back traps or potential enemy Blocker reserves.
+    oEffectiveBgHP = oAvatarTaunting ? 0 : oBgHP;
+  } else {
+    // Continuous low-HP crack-back pressure + unstoppable lethal bonus shared identically
+    // across MAX 1-ply, oppDepth === 0, MIN rollout steps, and post-turn telemetry.
+    const {
+      unblockedDamage: pUnblockedNext,
+      unstoppableDamage: pUnstoppableNext,
+      potentialBlockerHp: oPotentialBlockerHP
+    } = computeUnblockedNextTurnDamage(state, playerId, opponentId, { includePotentialBlockers: true });
+    const projectedOppHp = oHealth - pUnblockedNext;
+    pCrackBackPressure = (pUnblockedNext > 0 && projectedOppHp <= 6)
+      ? pUnblockedNext * (oppHpWeight * 0.35)
+      : 0;
+    pUnstoppableLethalBonus = (oHealth > 0 && pUnstoppableNext >= oHealth)
+      ? (60 + Math.min(25, (pUnstoppableNext - oHealth) * 4))
+      : 0;
+
+    // Handover-continuous opponent bodyguard HP:
+    // - Temporary opponent `Blocker` units expiring when `playerId` passes only block
+    //   `playerId`'s remaining ready (`R >= 1`) attackers this turn.
+    // - Smoothly credits opponent's `oPotentialBlockerHP` reserve across `PASS` -> `oppState`
+    //   and throughout MIN rollouts (which skip `Blocker` actions), eliminating phantom
+    //   `+70..+177` handover jumps when expiring bodyguards sweep back to `mid`.
+    const oReserveScale = oHealth <= 8 ? 0.85 : (oHealth <= 12 ? 0.65 : 0.35);
+    if (!oAvatarTaunting) {
+      if (state.activePlayerId === playerId) {
+        const oPermBgHP = getBodyguardHP(opponent, playerId, { excludeExpiring: true });
+        const oExpiringBgHP = Math.max(0, oBgHP - oPermBgHP);
+        const pReadyThreatNow = oExpiringBgHP > 0 ? getReadyThreat(state, player) : 0;
+        const oActiveNowBg = oPermBgHP + Math.min(oExpiringBgHP, pReadyThreatNow);
+        const oProjectedNextBg = oPermBgHP + (oPotentialBlockerHP * oReserveScale);
+        oEffectiveBgHP = Math.max(oActiveNowBg, oProjectedNextBg);
+      } else {
+        oEffectiveBgHP = oBgHP + (oPotentialBlockerHP * oReserveScale);
+      }
+    }
+  }
 
   const effectiveSelfDefenseWeight = (pHealth > 0 && pHealth <= 8) ? dangerSelfHpWeight : selfHpWeight;
-  const fairHiddenThreat = getFairHiddenThreat(state, opponent);
+  const fairHiddenThreat = myopic ? 0 : getFairHiddenThreat(state, opponent);
   const effectiveIncomingThreat = oThreat + fairHiddenThreat;
+  const selfBgDefenseScale = (myopic && pHealth > 10) ? 0.25 : 1.0;
+  const selfBodyguardScore =
+    scoreBodyguardDefense(pAvatarTaunting ? 0 : pBgHP, pHealth, effectiveIncomingThreat, effectiveSelfDefenseWeight) *
+    selfBgDefenseScale;
   const tauntExposureMultiplier = pHealth <= 6 ? 0.45 : 0.25;
   const lowHpTauntExposure = (pAvatarTaunting && pHealth > 0 && pHealth <= 12 && effectiveIncomingThreat > 0)
     ? -(Math.min(pHealth, effectiveIncomingThreat) * effectiveSelfDefenseWeight * tauntExposureMultiplier)
@@ -130,15 +176,26 @@ export function evaluateStateWithProfile(state, playerId, profile, collectDetail
   const tauntBodyguardBypassPenalty = (pAvatarTaunting && pBgHP > 0 && effectiveIncomingThreat > 0)
     ? -(Math.min(pBgHP, effectiveIncomingThreat) * effectiveSelfDefenseWeight * 0.75)
     : 0;
+  const avatarTacticalScore = scoreAvatarTacticalState(
+    state,
+    playerId,
+    opponentId,
+    pAvatar,
+    oAvatar,
+    selfHpWeight,
+    oppHpWeight
+  );
 
   details.threatAndDefense =
     -(oThreat * (effectiveSelfDefenseWeight * 0.5)) +
     (pThreat * (oppHpWeight * 0.2)) +
     pCrackBackPressure +
-    scoreBodyguardDefense(pAvatarTaunting ? 0 : pBgHP, pHealth, effectiveIncomingThreat, effectiveSelfDefenseWeight) +
+    pUnstoppableLethalBonus +
+    selfBodyguardScore +
     lowHpTauntExposure +
-    tauntBodyguardBypassPenalty -
-    scoreBodyguardDefense(oAvatarTaunting ? 0 : oBgHP, oHealth, pThreat, oppHpWeight);
+    tauntBodyguardBypassPenalty +
+    avatarTacticalScore -
+    scoreBodyguardDefense(oEffectiveBgHP, oHealth, pThreat, oppHpWeight);
 
   const useHandOnlyCurve = Boolean(options.sacrificeEval || state.turnPhase === 'SACRIFICE_DECISION');
   const cachedCurves = !useHandOnlyCurve ? state._curveNeedsByPlayer : null;
@@ -168,90 +225,35 @@ export function evaluateStateWithProfile(state, playerId, profile, collectDetail
 }
 
 /**
- * Crack-back lethal check for opponent (MIN) states (both `oppDepth === 0` and `oppDepth >= 1`):
- * Flags opponent lines that leave `opponentId` dead to our untap (`unblockedDamage >= oHealth`),
- * applying a lethal-pressure bonus/floor without ever clamping an already-winning `rawScore` down.
+ * Pass-through compatibility wrapper now that `pUnstoppableLethalBonus` is
+ * evaluated directly inside `evaluateStateWithProfile` across both MAX and MIN.
  */
 export function evaluateCrackBackScore(minState, rawScore, playerId, opponentId) {
-  if (rawScore <= -90000 || rawScore >= 90000) return rawScore;
-
-  const { unblockedDamage, defenderHealth: oHealth } = computeUnblockedNextTurnDamage(
-    minState,
-    playerId,
-    opponentId
-  );
-  if (oHealth <= 0) return 99999;
-
-  if (unblockedDamage >= oHealth) {
-    const overkillBonus = Math.min(100, (unblockedDamage - oHealth) * 4);
-    const lethalFloor = 400 + overkillBonus + (rawScore * 0.01);
-    const boostedScore = rawScore + 120 + overkillBonus;
-    return Math.min(80000, Math.max(boostedScore, lethalFloor));
-  }
-
   return rawScore;
 }
 
 /**
- * Captures the scalar defender/pressure metrics needed by `evaluateMinRolloutScore`
- * prior to an in-place MIN step mutation, avoiding full state clones per step.
+ * Retained as a fast O(1) no-op for caller compatibility now that `FULL_FACE`
+ * move ordering is driven statically by `orderActionsForPop` and rollout
+ * prefix/outcome scoring uses unified `evaluateStateWithProfile` scores.
  */
 export function captureMinRolloutPreSnapshot(state, playerId, opponentId, rolloutType) {
-  if (rolloutType !== 'FULL_FACE') return null;
-  const { avatar, isTaunting } = getAvatarInfo(state, playerId);
-  return {
-    avatarHealth: avatar?.health || 0,
-    wasTaunting: isTaunting,
-    bodyguardHp: isTaunting ? 0 : getBodyguardHP(state.players?.[playerId]),
-    pressure: computeUnblockedNextTurnDamage(state, opponentId, playerId).unblockedDamage
-  };
+  return null;
 }
 
-export function evaluateMinRolloutScore(state, previousStateOrSnap, rawScore, playerId, opponentId, profile, rolloutType) {
-  if (rolloutType !== 'FULL_FACE' || rawScore <= -90000 || rawScore >= 90000) {
-    return rawScore;
-  }
-
-  let prevAvatarHp;
-  let wasTaunting;
-  let prevBodyguardHp;
-  let previousPressure;
-
-  if (previousStateOrSnap && typeof previousStateOrSnap.avatarHealth === 'number') {
-    prevAvatarHp = previousStateOrSnap.avatarHealth;
-    wasTaunting = previousStateOrSnap.wasTaunting;
-    prevBodyguardHp = previousStateOrSnap.bodyguardHp;
-    previousPressure = previousStateOrSnap.pressure;
-  } else {
-    const { avatar: previousAvatar, isTaunting: prevTaunt } = getAvatarInfo(previousStateOrSnap, playerId);
-    prevAvatarHp = previousAvatar?.health || 0;
-    wasTaunting = prevTaunt;
-    prevBodyguardHp = prevTaunt ? 0 : getBodyguardHP(previousStateOrSnap?.players?.[playerId]);
-    previousPressure = computeUnblockedNextTurnDamage(
-      previousStateOrSnap,
-      opponentId,
-      playerId
-    ).unblockedDamage;
-  }
-
-  const { avatar: avatar, isTaunting } = getAvatarInfo(state, playerId);
-  const avatarDamage = Math.max(0, prevAvatarHp - (avatar?.health || 0));
-  const currentBodyguardHp = isTaunting ? 0 : getBodyguardHP(state.players?.[playerId]);
-  const bodyguardDamage = Math.max(0, prevBodyguardHp - currentBodyguardHp);
-  const currentPressure = computeUnblockedNextTurnDamage(
-    state,
-    opponentId,
-    playerId
-  ).unblockedDamage;
-  const newPressure = Math.max(0, currentPressure - previousPressure);
-  const lethalPressure = avatar?.health > 0 && currentPressure >= avatar.health;
-  const { selfHpWeight, dangerSelfHpWeight } = getProfileHpWeights(profile);
-  const hpWeight = (avatar?.health > 0 && avatar.health <= 8) ? dangerSelfHpWeight : selfHpWeight;
-
-  return rawScore -
-    (avatarDamage * hpWeight * 0.5) -
-    (bodyguardDamage * hpWeight * 0.25) -
-    (Number(wasTaunting && !isTaunting) * hpWeight * 2) -
-    (newPressure * hpWeight * 0.35) -
-    (Number(lethalPressure) * hpWeight * 10);
+/**
+ * Returns `rawScore` directly so MIN rollouts (`FULL_FACE` and `FULL_CONTROL`)
+ * evaluate outcomes in the exact same `evaluateStateWithProfile` currency as MAX,
+ * avoiding double-counted synthetic penalties and positive `MIN_DRIFT` overshoots.
+ */
+export function evaluateMinRolloutScore(
+  state,
+  previousStateOrSnap,
+  rawScore,
+  playerId,
+  opponentId,
+  profile,
+  rolloutType
+) {
+  return rawScore;
 }

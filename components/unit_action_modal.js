@@ -95,8 +95,8 @@ export class UnitActionModal extends HTMLElement {
             const buttonVariantClass = ACTION_BUTTON_VARIANT_CLASSES[act.type] || ACTION_BUTTON_VARIANT_CLASSES.ABILITY;
             const bonusClass = act.type === 'ABILITY' && act.origin === 'bonus' ? ' action-button-bonus' : '';
 
-            let undoWarn = !act.undoable ? `<span class="text-red-400 drop-shadow-md ml-1" title="Cannot be undone">⚠️</span>` : "";
-            let costHtml = formatAbilityCostBadge(act.cost, 'Generic');
+            const undoWarn = !act.undoable ? `<span class="text-red-400 drop-shadow-md ml-1" title="Cannot be undone">⚠️</span>` : "";
+            const costHtml = formatAbilityCostBadge(act.cost, 'Generic');
 
             btnsHtml += `
                 <div class="relative group">

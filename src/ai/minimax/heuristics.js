@@ -5,8 +5,10 @@ export {
   computeTotalMissingResources
 } from './resource_heuristics.js';
 export {
+  isBriefSummon,
   abilityIncreasesReadiness,
   abilityDrawsCard,
+  classifyAvatarTauntOption,
   isDominatedTacticalOption,
   scoreActionPriority
 } from './ability_heuristics.js';
@@ -21,6 +23,7 @@ export {
   evaluateMinRolloutScore
 } from './state_evaluation.js';
 export {
+  isBlockerAction,
   scoreActionStatic,
   orderActionsForPop,
   orderMinActionsForPop

@@ -744,7 +744,7 @@
 .card-wrapper-std .card-text-section > .absolute.bottom-0 {
   top: 0 !important;
   bottom: auto !important;
-  transform: translateY(-100%) !important;
+  /* transform: translateY(-100%) !important; */
   align-items: flex-end !important;
   z-index: 30 !important;
 }

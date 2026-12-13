@@ -21,6 +21,9 @@ export class MinimaxWorkerPool {
     this.seq = 0;
   }
 
+  /**
+   * Lazily initializes the root-parallel worker pool when `workerCount > 1`.
+   */
   init() {
     if (this.workers || this.disabled || typeof Worker === 'undefined' || this.workerCount <= 1) {
       return Boolean(this.workers);
@@ -46,7 +49,10 @@ export class MinimaxWorkerPool {
                 });
               }
             }
-            if (!workerAi || workerAi.playerId !== config.playerId) {
+            if (!workerAi ||
+                workerAi.playerId !== config.playerId ||
+                workerAi.profileKey !== config.profileKey ||
+                workerAi.difficultyKey !== config.difficultyKey) {
               workerAi = new MinimaxAI(config.playerId, config.profileKey, config.difficultyKey, {
                 ...config.options,
                 workerCount: 1,
@@ -54,8 +60,28 @@ export class MinimaxWorkerPool {
               });
             }
             workerAi.unfair = Boolean(config.options.unfair);
+            workerAi.enablePonder = false;
+            workerAi.minRolloutMode = config.options.minRolloutMode ?? workerAi.minRolloutMode;
+            workerAi.myopicHeuristics = Boolean(config.options.myopicHeuristics);
+            workerAi.selectionScoreSlack = Math.max(0, config.options.selectionScoreSlack ?? 0);
+            workerAi.sacrificeScoreSlack = Math.max(0, config.options.sacrificeScoreSlack ?? 0);
+            if (config.options.baselineMaxDepth !== undefined) workerAi.baselineMaxDepth = config.options.baselineMaxDepth;
+            if (config.options.maxSearchDepth !== undefined) workerAi.maxSearchDepth = config.options.maxSearchDepth;
+            if (config.options.baselineOpponentDepth !== undefined) workerAi.baselineOpponentDepth = config.options.baselineOpponentDepth;
+            if (config.options.maxOpponentPlies !== undefined) workerAi.maxOpponentPlies = config.options.maxOpponentPlies;
+            if (config.options.safetyMaxPlies !== undefined) workerAi.safetyMaxPlies = config.options.safetyMaxPlies;
+            if (config.options.rngSamples !== undefined) {
+              workerAi.rngSamples = Math.max(1, config.options.rngSamples);
+              workerAi.ply1RngSamples = Math.max(1, Math.min(2, workerAi.rngSamples));
+            }
+            if (config.options.minReserveMs !== undefined) workerAi.minReserveMs = config.options.minReserveMs;
+            if (config.options.maxSliceMs !== undefined) workerAi.maxSliceMs = config.options.maxSliceMs;
+            if (config.options.minSliceMs !== undefined) workerAi.minSliceMs = config.options.minSliceMs;
             workerAi.timeBudgetMs = config.options.timeBudgetMs;
             workerAi.ponderTimeBudgetMs = config.options.ponderTimeBudgetMs;
+            if (config.options.maxMinRolloutCacheSize) {
+              workerAi.maxMinRolloutCacheSize = Math.max(128, config.options.maxMinRolloutCacheSize);
+            }
             workerAi.isPondering = false;
             workerAi.usedFreeActions = new Set(config.usedFreeActions || []);
 
@@ -91,6 +117,9 @@ export class MinimaxWorkerPool {
     }
   }
 
+  /**
+   * Terminates all root-parallel and persistent ponder workers.
+   */
   terminate() {
     if (this.workers) {
       for (const w of this.workers) w.terminate();
@@ -100,6 +129,11 @@ export class MinimaxWorkerPool {
     this.terminatePonderWorker(this.ponderGeneration + 1);
   }
 
+  /**
+   * Spawns the persistent background AI worker that handles cooperatively sliced
+   * opponent-turn pondering, off-thread sacrifice evaluation, and tree/cache handoff
+   * into live `ACTION_PHASE` searches.
+   */
   createPonderWorker() {
     if (typeof Worker === 'undefined') {
       if (this.debug) {
@@ -120,6 +154,8 @@ export class MinimaxWorkerPool {
         let cachedCatalogs = null;
         let ponderedRoot = null;
         let ponderedBaseHash = null;
+        let ponderedMinRolloutCache = null;
+        let ponderedCacheTurnKey = null;
         let lastPonderSourceHash = null;
         let activeGeneration = null;
         let ponderTimer = null;
@@ -154,12 +190,35 @@ export class MinimaxWorkerPool {
             );
             ponderedRoot = null;
             ponderedBaseHash = null;
+            ponderedMinRolloutCache = null;
+            ponderedCacheTurnKey = null;
           }
           workerAi.unfair = Boolean(config.options.unfair);
+          workerAi.enablePonder = Boolean(config.options.enablePonder ?? true);
+          workerAi.reuseTree = Boolean(config.options.reuseTree ?? true);
+          workerAi.minRolloutMode = config.options.minRolloutMode ?? workerAi.minRolloutMode;
+          workerAi.myopicHeuristics = Boolean(config.options.myopicHeuristics);
+          workerAi.selectionScoreSlack = Math.max(0, config.options.selectionScoreSlack ?? 0);
+          workerAi.sacrificeScoreSlack = Math.max(0, config.options.sacrificeScoreSlack ?? 0);
+          if (config.options.baselineMaxDepth !== undefined) workerAi.baselineMaxDepth = config.options.baselineMaxDepth;
+          if (config.options.maxSearchDepth !== undefined) workerAi.maxSearchDepth = config.options.maxSearchDepth;
+          if (config.options.baselineOpponentDepth !== undefined) workerAi.baselineOpponentDepth = config.options.baselineOpponentDepth;
+          if (config.options.maxOpponentPlies !== undefined) workerAi.maxOpponentPlies = config.options.maxOpponentPlies;
+          if (config.options.safetyMaxPlies !== undefined) workerAi.safetyMaxPlies = config.options.safetyMaxPlies;
+          if (config.options.rngSamples !== undefined) {
+            workerAi.rngSamples = Math.max(1, config.options.rngSamples);
+            workerAi.ply1RngSamples = Math.max(1, Math.min(2, workerAi.rngSamples));
+          }
+          if (config.options.minReserveMs !== undefined) workerAi.minReserveMs = config.options.minReserveMs;
+          if (config.options.maxSliceMs !== undefined) workerAi.maxSliceMs = config.options.maxSliceMs;
+          if (config.options.minSliceMs !== undefined) workerAi.minSliceMs = config.options.minSliceMs;
           workerAi.timeBudgetMs = config.options.timeBudgetMs;
           workerAi.ponderTimeBudgetMs = config.options.ponderSliceMs ?? config.options.ponderTimeBudgetMs ?? 80;
           workerAi.ponderYieldMs = config.options.ponderYieldMs ?? 250;
           workerAi.maxPonderSlices = config.options.maxPonderSlices > 0 ? config.options.maxPonderSlices : Infinity;
+          if (config.options.maxMinRolloutCacheSize) {
+            workerAi.maxMinRolloutCacheSize = Math.max(128, config.options.maxMinRolloutCacheSize);
+          }
           workerAi.isPondering = false;
           workerAi.usedFreeActions = new Set(config.usedFreeActions || []);
         }
@@ -183,12 +242,16 @@ export class MinimaxWorkerPool {
           }
           ponderedRoot = null;
           ponderedBaseHash = null;
+          ponderedMinRolloutCache = null;
+          ponderedCacheTurnKey = null;
           lastPonderSourceHash = null;
           ponderReadySent = false;
           if (workerAi) {
             workerAi.isPondering = false;
             workerAi.cachedSubtree = null;
             workerAi.cachedSubtreeSkipReason = null;
+            workerAi.minRolloutCache?.clear();
+            workerAi.minRolloutCacheTurnKey = null;
             workerAi.usedFreeActions.clear();
           }
         }
@@ -257,6 +320,10 @@ export class MinimaxWorkerPool {
               workerAi.debug = false;
               workerAi.isPondering = true;
               workerAi.cachedSubtree = ponderedRoot;
+              if (ponderedMinRolloutCache && workerAi.minRolloutCache) {
+                workerAi.minRolloutCache = new Map(ponderedMinRolloutCache);
+                workerAi.minRolloutCacheTurnKey = ponderedCacheTurnKey;
+              }
               searchResult = workerAi.searchBestMove(hypotheticalState, legalActions);
             } finally {
               workerAi.debug = debug;
@@ -268,6 +335,8 @@ export class MinimaxWorkerPool {
             if (!root) {
               ponderedRoot = null;
               ponderedBaseHash = null;
+              ponderedMinRolloutCache = null;
+              ponderedCacheTurnKey = null;
               workerAi.cachedSubtree = null;
               workerAi.cachedSubtreeSkipReason = 'no-search-root';
               respond({
@@ -281,6 +350,10 @@ export class MinimaxWorkerPool {
 
             ponderedRoot = root;
             ponderedBaseHash = baseHash;
+            ponderedMinRolloutCache = workerAi.minRolloutCache
+              ? new Map(workerAi.minRolloutCache)
+              : null;
+            ponderedCacheTurnKey = workerAi.minRolloutCacheTurnKey || null;
             workerAi.cachedSubtree = root;
             workerAi.cachedSubtreeSkipReason = null;
 
@@ -385,6 +458,17 @@ export class MinimaxWorkerPool {
             }
 
             if (data.type === 'ponder') {
+              if (!workerAi.enablePonder || !workerAi.reuseTree) {
+                clearWorkerState(data.generation);
+                respond({
+                  type: 'ponder-ready',
+                  generation: data.generation,
+                  usable: false,
+                  reason: 'ponder-disabled'
+                });
+                return;
+              }
+
               const sourceHash = hashGameState(state);
               if (data.sourceHash && sourceHash !== data.sourceHash) {
                 clearWorkerState(data.generation);
@@ -397,7 +481,7 @@ export class MinimaxWorkerPool {
                 return;
               }
 
-              // If the board state hasn't actually changed, keep the existing ponder tree warm.
+              // If the board state hasn't actually changed, keep the existing ponder tree & rollout cache warm.
               if (ponderedRoot && ponderedBaseHash && sourceHash === lastPonderSourceHash) {
                 activeGeneration = data.generation;
                 respond({
@@ -471,6 +555,8 @@ export class MinimaxWorkerPool {
               const searchState = prepareSimState(state);
               const liveHash = hashGameState(searchState);
               const reusePonder = Boolean(
+                workerAi.enablePonder &&
+                workerAi.reuseTree &&
                 ponderedRoot &&
                 ponderedBaseHash &&
                 liveHash === ponderedBaseHash
@@ -479,14 +565,23 @@ export class MinimaxWorkerPool {
               if (reusePonder) {
                 workerAi.cachedSubtree = ponderedRoot;
                 workerAi.cachedSubtreeSkipReason = null;
-              } else if (!data.keepSearchTree) {
+                // Restore the pondered MIN rollout cache (which determineSacrifice cleared)
+                if (ponderedMinRolloutCache && workerAi.minRolloutCache) {
+                  workerAi.minRolloutCache = new Map(ponderedMinRolloutCache);
+                  workerAi.minRolloutCacheTurnKey = ponderedCacheTurnKey;
+                }
+              } else if (!data.keepSearchTree || !workerAi.reuseTree) {
                 workerAi.cachedSubtree = null;
                 workerAi.cachedSubtreeSkipReason = null;
+                workerAi.minRolloutCache?.clear();
+                workerAi.minRolloutCacheTurnKey = null;
               }
 
               workerAi.usedFreeActions = new Set(data.config.usedFreeActions || []);
               ponderedRoot = null;
               ponderedBaseHash = null;
+              ponderedMinRolloutCache = null;
+              ponderedCacheTurnKey = null;
               lastPonderSourceHash = null;
 
               const result = workerAi.searchBestMove(searchState, data.legalActions);
@@ -599,7 +694,7 @@ export class MinimaxWorkerPool {
 
   /**
    * Signals the persistent worker to stop pondering and clear its cached trees
-   * without terminating the worker or losing its cached catalogs.
+   * and rollout caches without terminating the worker or losing its cached catalogs.
    */
   cancelPonder(generation = this.ponderGeneration + 1, { terminate = false } = {}) {
     if (terminate) {
@@ -691,6 +786,14 @@ export class MinimaxWorkerPool {
   }
 
   startPonder(state, sharedConfig, generation, sourceHash = null) {
+    if (
+      sharedConfig?.options?.enablePonder === false ||
+      sharedConfig?.options?.reuseTree === false
+    ) {
+      this.cancelPonder(generation);
+      return false;
+    }
+
     this.ponderGeneration = generation;
     this.clearPendingDispatch();
     this.resolvePendingSearch(null);
@@ -806,11 +909,15 @@ export class MinimaxWorkerPool {
     const worker = this.ensurePonderWorker();
     if (!worker) return null;
 
+    const allowTreeReuse = sharedConfig?.options?.reuseTree !== false;
     const readyPonder = Boolean(
+      allowTreeReuse &&
+      sharedConfig?.options?.enablePonder !== false &&
       this.ponderStatus?.ready &&
       this.ponderStatus.generation === generation
     );
     const keepSearchTree = Boolean(
+      allowTreeReuse &&
       this.ponderStatus?.searchReady &&
       this.ponderStatus.generation === generation
     );

@@ -6,6 +6,8 @@
  * a concise Markdown digest designed for LLM strategic & algorithmic review.
  *
  * Example usage (from project root):
+ *   node scripts/self_play.mjs --config ./scripts/self_play.config.json
+ *   node scripts/self_play.mjs --config ./scripts/self_play.config.json --games 8 --seed 99
  *   node scripts/self_play.mjs --games 2 --budget 500 --seed 42
  *   node scripts/self_play.mjs --games 8 --workers 4 --budget 400 --seed 100
  *   node scripts/self_play.mjs --p1-profile AGGRO --p2-profile CONTROL --p1-avatar Megatonne --p2-avatar Harmonia
@@ -53,9 +55,10 @@ import {
   extractPrincipalVariation,
   isMaxLeafVerified
 } from '../src/ai/minimax/tree.js';
+import { fileURLToPath } from 'url';
 
 // ============================================================================
-// CLI Argument Parsing & Seeded PRNG
+// Configuration Loading, CLI Argument Parsing & Seeded PRNG
 // ============================================================================
 
 const FIREBASE_CONFIG = {
@@ -63,65 +66,177 @@ const FIREBASE_CONFIG = {
   projectId: 'henchies-reboot'
 };
 
-function parseArgs(argv) {
-  const args = {
-    games: 1,
-    workers: 0, // 0 = auto (uses available CPU cores - 1 when games > 1)
-    seed: 1337,
-    budget: 500,
-    maxTurns: 25,
-    maxActionsPerTurn: 30,
-    p1Profile: 'BALANCED',
-    p2Profile: 'BALANCED',
-    p1Difficulty: 'HARD',
-    p2Difficulty: 'HARD',
-    p1Avatar: null,
-    p2Avatar: null,
-    p1Deck: null,
-    p2Deck: null,
-    p1Player: null,
-    p2Player: null,
-    p1DeckName: null,
-    p2DeckName: null,
-    listDecks: null,
-    abilities: './llm_abilities_export.json',
-    cards: './llm_cards_export.json',
-    out: './self_play_report.md',
-    deckSize: 30
+const DEFAULT_ARGS = {
+  config: null,
+  games: 1,
+  workers: 0, // 0 = auto (uses available CPU cores - 1 when games > 1)
+  seed: 1337,
+  budget: 500,
+  maxTurns: 25,
+  maxActionsPerTurn: 30,
+  p1Profile: 'BALANCED',
+  p2Profile: 'BALANCED',
+  p1Difficulty: 'HARD',
+  p2Difficulty: 'HARD',
+  p1Avatar: null,
+  p2Avatar: null,
+  p1Deck: null,
+  p2Deck: null,
+  p1Player: null,
+  p2Player: null,
+  p1DeckName: null,
+  p2DeckName: null,
+  p1AiOptions: {},
+  p2AiOptions: {},
+  listDecks: null,
+  abilities: './llm_abilities_export.json',
+  cards: './llm_cards_export.json',
+  out: './self_play_report.md',
+  deckSize: 30
+};
+
+/**
+ * Loads and normalizes a JSON config file.
+ * Supports both nested `p1` / `p2` blocks and flat keys (e.g. `p1Profile`).
+ */
+function loadConfigFile(configPath) {
+  const resolved = path.resolve(configPath);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`Config file not found: ${resolved}`);
+  }
+
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+  } catch (err) {
+    throw new Error(`Failed to parse JSON config "${resolved}": ${err.message}`);
+  }
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Config file "${resolved}" must contain a top-level JSON object.`);
+  }
+
+  const normalized = {};
+  const setIfDefined = (key, value) => {
+    if (value !== undefined) normalized[key] = value;
   };
+
+  setIfDefined('games', raw.games);
+  setIfDefined('workers', raw.workers ?? raw.concurrency);
+  setIfDefined('seed', raw.seed);
+  setIfDefined('budget', raw.budget);
+  setIfDefined('maxTurns', raw.maxTurns);
+  setIfDefined('maxActionsPerTurn', raw.maxActionsPerTurn);
+  setIfDefined('deckSize', raw.deckSize);
+  setIfDefined('abilities', raw.abilities);
+  setIfDefined('cards', raw.cards);
+  setIfDefined('out', raw.out);
+  setIfDefined('listDecks', raw.listDecks);
+
+  // Flat player keys (optional)
+  setIfDefined('p1Profile', raw.p1Profile);
+  setIfDefined('p2Profile', raw.p2Profile);
+  setIfDefined('p1Difficulty', raw.p1Difficulty);
+  setIfDefined('p2Difficulty', raw.p2Difficulty);
+  setIfDefined('p1Avatar', raw.p1Avatar);
+  setIfDefined('p2Avatar', raw.p2Avatar);
+  setIfDefined('p1Deck', raw.p1Deck);
+  setIfDefined('p2Deck', raw.p2Deck);
+  setIfDefined('p1Player', raw.p1Player);
+  setIfDefined('p2Player', raw.p2Player);
+  setIfDefined('p1DeckName', raw.p1DeckName);
+  setIfDefined('p2DeckName', raw.p2DeckName);
+  setIfDefined('p1AiOptions', raw.p1AiOptions);
+  setIfDefined('p2AiOptions', raw.p2AiOptions);
+
+  // Nested `p1` / `p2` player objects (preferred)
+  for (const prefix of ['p1', 'p2']) {
+    const block = raw[prefix];
+    if (!block || typeof block !== 'object' || Array.isArray(block)) continue;
+    setIfDefined(`${prefix}Profile`, block.profile);
+    setIfDefined(`${prefix}Difficulty`, block.difficulty);
+    setIfDefined(`${prefix}Avatar`, block.avatar);
+    setIfDefined(`${prefix}Deck`, block.deck);
+    setIfDefined(`${prefix}Player`, block.player);
+    setIfDefined(`${prefix}DeckName`, block.deckName);
+    if (block.aiOptions && typeof block.aiOptions === 'object' && !Array.isArray(block.aiOptions)) {
+      normalized[`${prefix}AiOptions`] = {
+        ...(normalized[`${prefix}AiOptions`] || {}),
+        ...block.aiOptions
+      };
+    }
+  }
+
+  return normalized;
+}
+
+/**
+ * Parses CLI flags, loads `--config` if specified, and merges with precedence:
+ *   DEFAULT_ARGS < config file < explicit CLI flags
+ */
+function parseArgs(argv) {
+  let configPath = null;
+  const cliOverrides = {};
 
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     const next = argv[i + 1];
-    if (!flag.startsWith('--')) continue;
+    if (!flag.startsWith('-')) continue;
     switch (flag) {
-      case '--games': args.games = Math.max(1, Number(next) || 1); i++; break;
+      case '--config':
+      case '-c': configPath = next; i++; break;
+      case '--games': cliOverrides.games = Number(next); i++; break;
       case '--workers':
-      case '--concurrency': args.workers = Math.max(1, Number(next) || 1); i++; break;
-      case '--seed': args.seed = Number(next) || 1337; i++; break;
-      case '--budget': args.budget = Math.max(50, Number(next) || 500); i++; break;
-      case '--max-turns': args.maxTurns = Math.max(1, Number(next) || 25); i++; break;
-      case '--p1-profile': args.p1Profile = String(next || 'BALANCED').toUpperCase(); i++; break;
-      case '--p2-profile': args.p2Profile = String(next || 'BALANCED').toUpperCase(); i++; break;
-      case '--p1-difficulty': args.p1Difficulty = String(next || 'HARD').toUpperCase(); i++; break;
-      case '--p2-difficulty': args.p2Difficulty = String(next || 'HARD').toUpperCase(); i++; break;
-      case '--p1-avatar': args.p1Avatar = next; i++; break;
-      case '--p2-avatar': args.p2Avatar = next; i++; break;
-      case '--p1-deck': args.p1Deck = next; i++; break;
-      case '--p2-deck': args.p2Deck = next; i++; break;
-      case '--p1-player': args.p1Player = next; i++; break;
-      case '--p2-player': args.p2Player = next; i++; break;
-      case '--p1-deck-name': args.p1DeckName = next; i++; break;
-      case '--p2-deck-name': args.p2DeckName = next; i++; break;
-      case '--list-decks': args.listDecks = next; i++; break;
-      case '--abilities': args.abilities = next; i++; break;
-      case '--cards': args.cards = next; i++; break;
-      case '--out': args.out = next; i++; break;
-      case '--deck-size': args.deckSize = Math.max(10, Number(next) || 30); i++; break;
+      case '--concurrency': cliOverrides.workers = Number(next); i++; break;
+      case '--seed': cliOverrides.seed = Number(next); i++; break;
+      case '--budget': cliOverrides.budget = Number(next); i++; break;
+      case '--max-turns': cliOverrides.maxTurns = Number(next); i++; break;
+      case '--max-actions-per-turn': cliOverrides.maxActionsPerTurn = Number(next); i++; break;
+      case '--p1-profile': cliOverrides.p1Profile = next; i++; break;
+      case '--p2-profile': cliOverrides.p2Profile = next; i++; break;
+      case '--p1-difficulty': cliOverrides.p1Difficulty = next; i++; break;
+      case '--p2-difficulty': cliOverrides.p2Difficulty = next; i++; break;
+      case '--p1-avatar': cliOverrides.p1Avatar = next; i++; break;
+      case '--p2-avatar': cliOverrides.p2Avatar = next; i++; break;
+      case '--p1-deck': cliOverrides.p1Deck = next; i++; break;
+      case '--p2-deck': cliOverrides.p2Deck = next; i++; break;
+      case '--p1-player': cliOverrides.p1Player = next; i++; break;
+      case '--p2-player': cliOverrides.p2Player = next; i++; break;
+      case '--p1-deck-name': cliOverrides.p1DeckName = next; i++; break;
+      case '--p2-deck-name': cliOverrides.p2DeckName = next; i++; break;
+      case '--list-decks': cliOverrides.listDecks = next; i++; break;
+      case '--abilities': cliOverrides.abilities = next; i++; break;
+      case '--cards': cliOverrides.cards = next; i++; break;
+      case '--out': cliOverrides.out = next; i++; break;
+      case '--deck-size': cliOverrides.deckSize = Number(next); i++; break;
       default: break;
     }
   }
-  return args;
+
+  const fileConfig = configPath ? loadConfigFile(configPath) : {};
+  const merged = {
+    ...DEFAULT_ARGS,
+    ...fileConfig,
+    ...cliOverrides,
+    config: configPath
+  };
+
+  // Coerce & clamp final values safely
+  merged.games = Math.max(1, Number(merged.games) || DEFAULT_ARGS.games);
+  merged.workers = Math.max(0, Number(merged.workers) || 0);
+  merged.seed = Number.isFinite(Number(merged.seed)) ? Number(merged.seed) : DEFAULT_ARGS.seed;
+  merged.budget = Math.max(50, Number(merged.budget) || DEFAULT_ARGS.budget);
+  merged.maxTurns = Math.max(1, Number(merged.maxTurns) || DEFAULT_ARGS.maxTurns);
+  merged.maxActionsPerTurn = Math.max(1, Number(merged.maxActionsPerTurn) || DEFAULT_ARGS.maxActionsPerTurn);
+  merged.deckSize = Math.max(10, Number(merged.deckSize) || DEFAULT_ARGS.deckSize);
+  merged.p1Profile = String(merged.p1Profile || 'BALANCED').toUpperCase();
+  merged.p2Profile = String(merged.p2Profile || 'BALANCED').toUpperCase();
+  merged.p1Difficulty = String(merged.p1Difficulty || 'HARD').toUpperCase();
+  merged.p2Difficulty = String(merged.p2Difficulty || 'HARD').toUpperCase();
+  merged.p1AiOptions = (merged.p1AiOptions && typeof merged.p1AiOptions === 'object') ? merged.p1AiOptions : {};
+  merged.p2AiOptions = (merged.p2AiOptions && typeof merged.p2AiOptions === 'object') ? merged.p2AiOptions : {};
+
+  return merged;
 }
 
 // ============================================================================
@@ -226,6 +341,24 @@ function buildDeckFromDeckData(deckData, cardCatalog, label = 'deck') {
   return cards;
 }
 
+export function selectDeckByName(userDecks, deckName) {
+  if (!Array.isArray(userDecks) || userDecks.length === 0) return null;
+
+  const target = typeof deckName === 'string' ? deckName.trim().toLowerCase() : '';
+  if (!target) {
+    return userDecks.find((deck) => deck.deckData?.length === 41) || userDecks[0];
+  }
+
+  const exactMatch = userDecks.find((deck) => (
+    String(deck.deckName || '').trim().toLowerCase() === target
+  ));
+  if (exactMatch) return exactMatch;
+
+  return userDecks.find((deck) => (
+    String(deck.deckName || '').trim().toLowerCase().includes(target)
+  )) || null;
+}
+
 async function resolvePlayerDeckFromFirestore(username, deckName, cardCatalog, authCache, deckCache) {
   if (!authCache.token) {
     authCache.token = await authenticateFirebaseAnonymously();
@@ -240,11 +373,7 @@ async function resolvePlayerDeckFromFirestore(username, deckName, cardCatalog, a
 
   let chosen = null;
   if (deckName) {
-    const target = String(deckName).trim().toLowerCase();
-    chosen =
-      userDecks.find((d) => String(d.deckName).trim().toLowerCase() === target) ||
-      userDecks.find((d) => String(d.deckName).toLowerCase().includes(target)) ||
-      null;
+    chosen = selectDeckByName(userDecks, deckName);
     if (!chosen) {
       const names = userDecks.map((d) => `"${d.deckName}" (${d.deckData.length} cards)`).join(', ');
       throw new Error(
@@ -252,8 +381,7 @@ async function resolvePlayerDeckFromFirestore(username, deckName, cardCatalog, a
       );
     }
   } else {
-    // Prefer the most recently updated full 41-card deck, falling back to most recent overall
-    chosen = userDecks.find((d) => d.deckData.length === 41) || userDecks[0];
+    chosen = selectDeckByName(userDecks, null);
   }
 
   const cards = buildDeckFromDeckData(chosen.deckData, cardCatalog, `${username}/${chosen.deckName}`);
@@ -467,7 +595,7 @@ function extractTopUntakenOnPass(rootNode, topN = 3) {
     const n = stack.pop();
     if (!n) continue;
     const verified = isMaxLeafVerified(n, 'opp', 1);
-    const score = verified ? n.passChild.minimaxScore : n.staticScore;
+    const score = (verified && n.passChild) ? n.passChild.minimaxScore : n.staticScore;
     nodes.push({ node: n, verified, score });
     for (const c of n.children || []) stack.push(c);
   }
@@ -536,13 +664,15 @@ function runSingleGame(gameIndex, args, catalogs, preloadedDecks = {}) {
       debug: false,
       timeBudgetMs: args.budget,
       workerCount: 1,
-      reuseTree: true
+      reuseTree: true,
+      ...args.p1AiOptions
     }),
     player2: new MinimaxAI('player2', args.p2Profile, args.p2Difficulty, {
       debug: false,
       timeBudgetMs: args.budget,
       workerCount: 1,
-      reuseTree: true
+      reuseTree: true,
+      ...args.p2AiOptions
     })
   };
 
@@ -864,6 +994,9 @@ function runGamesInWorkerPool(args, catalogs, preloadedDecks, workerCount) {
 async function main() {
   const startWallMs = nowMs();
   const args = parseArgs(process.argv.slice(2));
+  if (args.config) {
+    console.log(`Loaded config: ${path.resolve(args.config)}`);
+  }
   const catalogs = loadCatalogs(args.abilities, args.cards);
 
   const authCache = { token: null };
@@ -946,9 +1079,10 @@ async function main() {
   const draws = results.length - p1Wins - p2Wins;
   const wallSec = ((nowMs() - startWallMs) / 1000).toFixed(1);
 
+  const configTag = args.config ? `file=${args.config}, ` : '';
   const report = [
     `# Henchies 2 Self-Play Report`,
-    `- **Config:** ${args.games} game(s), workers=${workerCount}, budget=${args.budget}ms, P1=${args.p1Profile}/${args.p1Difficulty}, P2=${args.p2Profile}/${args.p2Difficulty}`,
+    `- **Config:** ${configTag}${args.games} game(s), workers=${workerCount}, budget=${args.budget}ms, P1=${args.p1Profile}/${args.p1Difficulty}, P2=${args.p2Profile}/${args.p2Difficulty}`,
     `- **Series Result:** P1 ${p1Wins} - P2 ${p2Wins} - Draws ${draws} (completed in ${wallSec}s)`,
     '',
     ...results.map((r) => r.markdown)
@@ -959,12 +1093,12 @@ async function main() {
   console.log(`Done in ${wallSec}s. Report written to ${outPath}`);
 }
 
-if (isMainThread) {
+if (isMainThread && process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((err) => {
     console.error('[SelfPlay] Fatal error:', err);
     process.exitCode = 1;
   });
-} else {
+} else if (!isMainThread && parentPort) {
   const { args, catalogs, preloadedDecks } = workerData;
   parentPort.on('message', (msg) => {
     if (msg?.done) {

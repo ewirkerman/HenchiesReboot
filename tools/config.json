@@ -1,0 +1,22 @@
+{
+    "workers": 10,
+    "games": 30,
+    "seed": 1337,
+    "budget": 1500,
+    "maxTurns": 25,
+    "abilities": "./llm_abilities_export.json",
+    "cards": "./llm_cards_export.json",
+    "out": "./self_play_report.md",
+    "p1": {
+        "profile": "CONTROL",
+        "difficulty": "HARD",
+        "deck": "Alien deck",
+        "player": "u will lose"
+    },
+    "p2": {
+        "profile": "AGGRO",
+        "difficulty": "HARD",
+        "deck": "Earth and Fire Test",
+        "player": "NSEnigma"
+    }
+}
