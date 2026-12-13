@@ -1,6 +1,6 @@
 import { CARD_CATALOG, GLOBAL_UNDO_POLICY } from '../engine/index.js';
 import { showToast, loadUI } from '../ui.js';
-import { fetchCustomAbilities, fetchCustomCards, fetchUserDecks, fetchCustomTribes, subscribeToGameRoom, subscribeToUserInvites, subscribeToActiveMatches, pushActionToLog, markCompletedGameViewed, db, messaging } from '../firebase.js';
+import { fetchCustomAbilities, fetchCustomCards, fetchUserDecks, fetchCustomTribes, subscribeToGameRoom, subscribeToUserInvites, subscribeToActiveMatches, pushActionToLog, markCompletedGameViewed, fetchAccountProfile, db, messaging } from '../firebase.js';
 import { generateAbilityDescription } from '../language_description.js';
 import { loadPlayProfile, enableTurnNotifications, listenForForegroundNotifications } from '../profile.js';
 
@@ -25,9 +25,27 @@ import '../../components/zone_viewer_modal.js';
 
 // Track usernames whose FCM token has been synced from THIS browser session
 const syncedNotificationUsers = new Set();
+let profileUsername = '';
 
 function getSessionUsername() {
-    return window.HenchiesLocalSession?.getUser()?.trim() || '';
+    return profileUsername || window.HenchiesLocalSession?.getUser()?.trim() || '';
+}
+
+async function loadProfileUsername() {
+    try {
+        const profile = await fetchAccountProfile();
+        profileUsername = profile?.username?.trim() || '';
+        if (profileUsername) {
+            window.HenchiesPlayerProfile = { username: profileUsername };
+            document.querySelectorAll('[data-session-username]').forEach(navUsername => {
+                navUsername.textContent = profileUsername;
+            });
+        }
+    } catch (error) {
+        if (error.code !== 'auth/required') {
+            console.warn('[INIT] Could not load the account username; using the local session value.', error);
+        }
+    }
 }
 
 // Global Fallback Error Handlers
@@ -64,6 +82,7 @@ if (window.location.hash.startsWith('#test_')) {
 // Initialize Engine Catalogs & UI Safely
 async function initializeApp() {
     try {
+        await loadProfileUsername();
         const [abs, cards, tribes] = await Promise.all([
             fetchCustomAbilities(),
             fetchCustomCards(),

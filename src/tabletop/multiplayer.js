@@ -486,7 +486,8 @@ function hydrateAndValidateDeck(deckOption, deckLabel = 'Deck') {
 }
 
 export async function validateAndGetDeck() {
-    const username = window.HenchiesLocalSession?.getUser()?.trim() || '';
+    const username = window.HenchiesPlayerProfile?.username ||
+        window.HenchiesLocalSession?.getUser()?.trim() || '';
     if (!username) {
         showToast('No signed-in username is available. Please sign in again.', 'error');
         return null;
@@ -901,7 +902,8 @@ export function reconstructStateFromLog(data) {
         ClientState.replayStepIndex = Math.max(0, ClientState.localReplayStates.length - 1);
         updateUI();
 
-        const localUsername = window.HenchiesLocalSession?.getUser()?.trim() || '';
+        const localUsername = window.HenchiesPlayerProfile?.username ||
+            window.HenchiesLocalSession?.getUser()?.trim() || '';
         checkTurnStateForNotification(ClientState.gameState, localUsername);
 
         // Persist completion + mark as viewed for this participant so the lobby hides it afterward

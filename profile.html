@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Player Profile - Henchies 2</title>
+  <style>
+    html { visibility: hidden; }
+    .glass-panel {
+      background: rgba(15, 23, 42, 0.85);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+  </style>
+  <script src="src/local_session.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
+  <main-nav active-page="profile" subtitle="Player Profile"></main-nav>
+  <main class="flex flex-1 items-center justify-center p-4">
+    <section class="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900/90 p-6 shadow-2xl sm:p-8">
+      <header class="mb-6">
+        <h1 class="text-2xl font-black text-white">Player profile</h1>
+        <p class="mt-2 text-sm text-slate-400">Choose the username other players will see. You can change it later.</p>
+      </header>
+
+      <section id="profile-auth-required" class="hidden rounded-lg border border-amber-700/60 bg-amber-950/30 p-4 text-sm text-amber-200">
+        <p>Sign in with Google to create or manage a profile.</p>
+        <button id="profile-return-to-login" type="button" class="mt-3 rounded-lg bg-amber-400 px-4 py-2 text-sm font-bold text-slate-950 hover:bg-amber-300">
+          Continue with Google
+        </button>
+      </section>
+
+      <section id="profile-loading" class="text-sm text-slate-400" role="status">Loading your account...</section>
+
+      <section id="profile-content" class="hidden">
+        <div class="mb-5 rounded-lg border border-slate-700 bg-slate-950/70 p-3">
+          <p class="text-xs font-bold uppercase tracking-wider text-slate-500">Google account</p>
+          <p id="profile-email" class="mt-1 break-all text-sm text-slate-200"></p>
+          <p class="mt-2 text-xs leading-relaxed text-slate-500">Your email stays in Firebase Authentication; this app stores your profile by account ID.</p>
+          <p class="mt-1 text-xs leading-relaxed text-slate-500">Usernames are visible to other signed-in users.</p>
+        </div>
+
+        <form id="profile-form" class="flex flex-col gap-4">
+          <div>
+            <label for="profile-username" class="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-300">Username</label>
+            <input id="profile-username" name="username" type="text" autocomplete="nickname" minlength="3" maxlength="20" pattern="[A-Za-z0-9_]{3,20}" required
+              class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none focus:border-amber-400"
+              placeholder="Choose a username">
+            <p class="mt-1 text-xs text-slate-500">3-20 letters, numbers, or underscores. Usernames are case-insensitive and unique.</p>
+          </div>
+
+          <label class="flex cursor-pointer items-center gap-2 text-sm text-slate-300">
+            <input id="profile-remember-me" name="remember-me" type="checkbox"
+              class="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-amber-400">
+            Remember me for 30 days
+          </label>
+
+          <p id="profile-error" role="alert" aria-live="polite" class="min-h-5 text-sm text-red-400"></p>
+          <button id="profile-save" type="submit"
+            class="rounded-lg bg-amber-400 px-4 py-3 text-sm font-black uppercase tracking-wider text-slate-950 transition hover:bg-amber-300 disabled:cursor-wait disabled:opacity-60">
+            Save profile
+          </button>
+        </form>
+      </section>
+    </section>
+  </main>
+  <script type="module" src="src/account_profile.js"></script>
+</body>
+</html>

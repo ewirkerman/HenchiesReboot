@@ -21,28 +21,20 @@ export class MatchLobby extends HTMLElement {
                 <p class="text-xs text-slate-400 mt-1">Select your deck and start a match or rejoin an active battle.</p>
             </div>
 
-            <!-- Identity & Deck Section -->
-            <div class="bg-slate-900/50 p-4 rounded-xl border border-slate-700 flex flex-col sm:flex-row gap-4">
-                <div class="flex-1">
-                    <div class="flex justify-between items-end mb-1">
-                        <label class="text-xs font-bold text-slate-300 block">Signed in as</label>
-                        <!-- Added Turn Notification Subscribe Button -->
-                        <button id="enable-notifications-btn" class="bg-sky-900/40 hover:bg-sky-800 border border-sky-700 text-sky-300 font-bold px-2 py-0.5 rounded text-[9px] shadow-sm transition">🔔 Notify on Turn</button>
-                    </div>
-                    <p id="lobby-session-username" class="text-amber-300 font-extrabold text-sm"></p>
-                </div>
-                <div class="flex-1">
-                    <label class="text-xs font-bold text-amber-400 block mb-1">Select Battle Deck (41 Cards)</label>
-                    <select id="setup-deck-select" class="bg-slate-950 border border-slate-700 p-2.5 rounded-xl text-xs text-white font-bold w-full focus:outline-none focus:border-amber-500">
-                        <option value="">-- Loading your decks --</option>
-                    </select>
-                </div>
-            </div>
-
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <!-- Queue & Challenge -->
                 <div class="bg-slate-900/30 p-4 rounded-xl border border-slate-700/50 flex flex-col gap-3">
-                     <h3 class="text-amber-400 font-black uppercase tracking-wider border-b border-slate-700/50 pb-1 text-sm">Start a Match</h3>
+                     <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/50 pb-1">
+                         <h3 class="text-amber-400 font-black uppercase tracking-wider text-sm">Start a Match</h3>
+                         <button id="enable-notifications-btn" class="bg-sky-900/40 hover:bg-sky-800 border border-sky-700 text-sky-300 font-bold px-2 py-0.5 rounded text-[9px] shadow-sm transition">🔔 Notify on Turn</button>
+                     </div>
+
+                     <div>
+                         <label for="setup-deck-select" class="text-xs font-bold text-amber-400 block mb-1">Select Battle Deck (41 Cards)</label>
+                         <select id="setup-deck-select" class="bg-slate-950 border border-slate-700 p-2.5 rounded-xl text-xs text-white font-bold w-full focus:outline-none focus:border-amber-500">
+                             <option value="">-- Loading your decks --</option>
+                         </select>
+                     </div>
 
                      <button id="queue-match-btn" class="w-full bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-yellow-500 text-black font-black text-xs p-2.5 rounded-lg shadow-md transition transform hover:scale-[1.01] whitespace-nowrap">🎲 Queue Random Match</button>
 
@@ -112,11 +104,6 @@ export class MatchLobby extends HTMLElement {
             </div>
         </div>
         `;
-
-        const sessionUsername = this.querySelector('#lobby-session-username');
-        if (sessionUsername) {
-            sessionUsername.textContent = window.HenchiesLocalSession?.getUser() || '';
-        }
 
         // Wire segmented pill toggles for AI difficulty and profile
         const diffStyles = {

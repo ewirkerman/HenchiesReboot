@@ -73,4 +73,15 @@ describe('local prototype session', () => {
         expect(external.window.HenchiesLocalSession.getReturnPath()).toBeNull();
         expect(loginLoop.window.HenchiesLocalSession.getReturnPath()).toBeNull();
     });
+
+    test('forced Google sign-in stays on the login page when a local session exists', () => {
+        const cookieValue = encodeURIComponent(JSON.stringify({ username: 'Player One' }));
+        const page = loadSessionPage(
+            '/login.html?googleSignIn=1&returnTo=%2Fprofile.html',
+            `henchies_local_session=${cookieValue}`
+        );
+
+        expect(page.redirects).toHaveLength(0);
+        expect(page.window.HenchiesLocalSession.getUser()).toBe('Player One');
+    });
 });

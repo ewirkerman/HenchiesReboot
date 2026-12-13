@@ -6,10 +6,12 @@
 
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js';
 import {
-    getFirestore, doc, setDoc, getDoc, onSnapshot, updateDoc, arrayUnion, collection, getDocs, addDoc, deleteDoc, query, where
+    getFirestore, doc, setDoc, getDoc, onSnapshot, updateDoc, arrayUnion, collection, getDocs, addDoc, deleteDoc, query, where, runTransaction
 } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js';
 import { getStorage, ref, uploadBytes, getDownloadURL } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-storage.js';
-import { getAuth, signInAnonymously, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js';
+import {
+    getAuth, signInAnonymously, onAuthStateChanged, GoogleAuthProvider, signInWithCredential
+} from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js';
 // NEW: Imported getToken and onMessage for profile.js notification refactor
 import { getMessaging, getToken, onMessage } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-messaging.js';
 import { normalizeGameRoom, removeUndefinedFields } from './firestore_utils.js';
@@ -38,6 +40,7 @@ const memoryCache = {
 
 let authResolved = false;
 let authWaiters = [];
+let anonymousSignInStarted = false;
 const resolveAuth = () => {
     console.log("[DIAGNOSTIC] resolveAuth called. isFirebaseOnline:", isFirebaseOnline, "authReady:", authReady);
     authResolved = true;
@@ -58,29 +61,32 @@ try {
         console.warn("Firebase Messaging not supported in this environment.", e);
     }
 
-    // Sign in anonymously immediately so we have a valid request.auth for Firestore rules
-    console.log("[DIAGNOSTIC] Attempting signInAnonymously...");
-    signInAnonymously(auth)
-        .then((cred) => {
-            console.log("[DIAGNOSTIC] 🤫 Signed in anonymously. UID:", cred.user.uid);
-        })
-        .catch((error) => {
-            console.error("[DIAGNOSTIC] Auth Error:", error.code, error.message);
-            isFirebaseOnline = false;
-            resolveAuth();
-        });
-
-    // Listen for auth state to confirm we are ready to write
+    // Preserve restored provider sessions; only create an anonymous user when needed.
     onAuthStateChanged(auth, (user) => {
         console.log("[DIAGNOSTIC] onAuthStateChanged fired. User:", user ? user.uid : "null");
         if (user) {
             authReady = true;
             isFirebaseOnline = true;
             console.log("🔥 Firebase initialized and User Authenticated. UID:", user.uid);
+            resolveAuth();
         } else {
             authReady = false;
+            if (window.location.pathname.endsWith('/login.html')) {
+                resolveAuth();
+            } else if (!anonymousSignInStarted) {
+                anonymousSignInStarted = true;
+                console.log("[DIAGNOSTIC] Attempting signInAnonymously...");
+                signInAnonymously(auth)
+                    .then((cred) => {
+                        console.log("[DIAGNOSTIC] 🤫 Signed in anonymously. UID:", cred.user.uid);
+                    })
+                    .catch((error) => {
+                        console.error("[DIAGNOSTIC] Auth Error:", error.code, error.message);
+                        isFirebaseOnline = false;
+                        resolveAuth();
+                    });
+            }
         }
-        resolveAuth();
     });
 
 } catch (e) {
@@ -782,6 +788,100 @@ export function subscribeToFCMForeground(callback) {
     }
     console.log("[NOTIF-DEBUG] Registering onMessage listener.");
     onMessage(messaging, callback);
+}
+
+export async function signInWithGoogleIdToken(idToken) {
+    if (!auth) {
+        throw new Error('Firebase Authentication is unavailable.');
+    }
+    return signInWithCredential(auth, GoogleAuthProvider.credential(idToken));
+}
+
+export async function getFirebaseCurrentUser() {
+    if (!auth) {
+        throw new Error('Firebase Authentication is unavailable.');
+    }
+    await auth.authStateReady();
+    return auth.currentUser;
+}
+
+function requireAccountUser(user = auth?.currentUser) {
+    if (!user || user.isAnonymous) {
+        const error = new Error('Sign in with Google to manage a profile.');
+        error.code = 'auth/required';
+        throw error;
+    }
+    return user;
+}
+
+export async function fetchAccountProfile() {
+    const user = requireAccountUser(await getFirebaseCurrentUser());
+    if (!db) {
+        const error = new Error('Profile storage is unavailable.');
+        error.code = 'profile/storage-unavailable';
+        throw error;
+    }
+    const profileSnapshot = await getDoc(doc(db, 'accountProfiles', user.uid));
+    return profileSnapshot.exists() ? profileSnapshot.data() : null;
+}
+
+export async function saveAccountProfile(usernameInput) {
+    const username = typeof usernameInput === 'string' ? usernameInput.trim() : '';
+    if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) {
+        const error = new Error('Use 3-20 letters, numbers, or underscores.');
+        error.code = 'profile/invalid-username';
+        throw error;
+    }
+
+    const user = requireAccountUser(await getFirebaseCurrentUser());
+    if (!db) {
+        const error = new Error('Profile storage is unavailable.');
+        error.code = 'profile/storage-unavailable';
+        throw error;
+    }
+    const usernameKey = username.toLowerCase();
+    const profileRef = doc(db, 'accountProfiles', user.uid);
+    const usernameRef = doc(db, 'usernameClaims', usernameKey);
+
+    await runTransaction(db, async (transaction) => {
+        const [profileSnapshot, usernameSnapshot] = await Promise.all([
+            transaction.get(profileRef),
+            transaction.get(usernameRef)
+        ]);
+        if (usernameSnapshot.exists() && usernameSnapshot.data().uid !== user.uid) {
+            const error = new Error('That username is already in use.');
+            error.code = 'profile/username-taken';
+            throw error;
+        }
+
+        const oldUsernameKey = profileSnapshot.data()?.usernameKey;
+        let oldUsernameSnapshot = null;
+        let oldUsernameRef = null;
+        if (oldUsernameKey && oldUsernameKey !== usernameKey) {
+            oldUsernameRef = doc(db, 'usernameClaims', oldUsernameKey);
+            oldUsernameSnapshot = await transaction.get(oldUsernameRef);
+        }
+
+        const now = Date.now();
+        if (oldUsernameSnapshot?.exists() && oldUsernameSnapshot.data().uid === user.uid) {
+            transaction.delete(oldUsernameRef);
+        }
+        transaction.set(usernameRef, {
+            uid: user.uid,
+            username,
+            updatedAt: now
+        });
+        transaction.set(profileRef, {
+            uid: user.uid,
+            username,
+            usernameKey,
+            photoURL: user.photoURL || null,
+            createdAt: profileSnapshot.data()?.createdAt || now,
+            updatedAt: now
+        });
+    });
+
+    return { uid: user.uid, username, usernameKey };
 }
 
 export { db, messaging };

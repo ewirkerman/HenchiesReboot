@@ -82,7 +82,8 @@
 
     const session = readSession();
     if (isLoginPage()) {
-        if (session) {
+        const forceGoogleSignIn = new URLSearchParams(window.location.search).get('googleSignIn') === '1';
+        if (session && !forceGoogleSignIn) {
             window.location.replace(getReturnPath() || defaultAppPath());
         }
         return;

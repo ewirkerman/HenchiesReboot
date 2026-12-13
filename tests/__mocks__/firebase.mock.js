@@ -39,6 +39,10 @@ export const createUserProfile = async () => true;
 export const addFCMTokenToProfile = async () => true;
 export const requestFCMToken = async () => null;
 export const subscribeToFCMForeground = () => {};
+export const signInWithGoogleIdToken = async () => ({ user: {} });
+export const getFirebaseCurrentUser = async () => null;
+export const fetchAccountProfile = async () => null;
+export const saveAccountProfile = async () => ({});
 
 // Core references
 export const db = {};
