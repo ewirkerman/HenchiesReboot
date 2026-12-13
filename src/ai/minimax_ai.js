@@ -1,5 +1,7 @@
+// Minimax AI Engine
 import { BaseAIEngine, getActionEntityId, getFreeActionKey } from './base.js';
 import { executeSacrificeDecision } from '../engine/flow.js';
+import { getOwnerId, resolveTargetById } from '../engine/index.js';
 import {
   nowMs,
   getOpponentId,
@@ -10,7 +12,8 @@ import {
   hashGameState,
   getSourceBranchSignature,
   getCardCostByTribe,
-  getPlayerMaxResByTribe
+  getPlayerMaxResByTribe,
+  forEachBoardUnit
 } from './minimax/state_utils.js';
 import {
   AI_PROFILES,
@@ -18,10 +21,15 @@ import {
   computeTargetResourcesByTribe,
   computeTotalMissingResources,
   evaluateStateWithProfile,
+  evaluateCrackBackScore,
   captureMinRolloutPreSnapshot,
   evaluateMinRolloutScore,
+  classifyAvatarTauntOption,
+  isDominatedTacticalOption,
   orderActionsForPop
 } from './minimax/heuristics.js';
+import { hasBadPassiveFlag, isBriefSummon } from './minimax/ability_heuristics.js';
+import { isBlockerAction } from './minimax/action_ordering.js';
 import {
   ACTION_COST_PER_STEP,
   OPPONENT_STEP_TIEBREAKER,
@@ -31,8 +39,10 @@ import {
   rebaseSubtreeAsRoot,
   isActionSameSignature,
   backpropagate,
+  recomputeMaxSubtreeScores,
   pickBestMaxNode,
-  findCurrentWinningMaxLeaf
+  findCurrentWinningMaxLeaf,
+  selectMinVerificationTarget
 } from './minimax/tree.js';
 import {
   formatMoveDescription,
@@ -42,7 +52,7 @@ import {
 } from './minimax/logger.js';
 import { MinimaxWorkerPool } from './minimax/worker_pool.js';
 import { normalizeSearchConfig } from './minimax/config.js';
-import { MoveSimulator } from './minimax/move_simulator.js';
+import { MoveSimulator, pickConservativeSampleState } from './minimax/move_simulator.js';
 
 export {
   AI_PROFILES,
@@ -59,10 +69,236 @@ export const AI_DIFFICULTIES = {
   EASY: 50
 };
 
+const HARD_REMOVAL_PAYLOAD_TYPES = new Set([
+  'DESTROY',
+  'KILL',
+  'TRASH',
+  'BANISH',
+  'VANISH',
+  'SACRIFICE',
+  'EXILE',
+  'BOUNCE',
+  'RETURN_TO_HAND',
+  'UNFIELD',
+  'BLINK',
+  'SEND_TO_DECK',
+  'PUT_IN_DECK',
+  'STEAL',
+  'TAKE_CONTROL',
+  'TRANSFORM'
+]);
+
+/**
+ * Inspects an ability's payloads to classify removal / disabling strength:
+ * - `tier 3`: Hard removal, bounce, vanish, blink, or lethal direct damage
+ * - `tier 2`: Non-lethal direct damage
+ * - `tier 1.5`: Battleline displacement (`Sideline`) or strength/flag pacification (`Fear`, `Chicken`)
+ */
+function inspectAbilityRemovalPayloads(ability, targetDurability = Infinity) {
+  if (!Array.isArray(ability?.effects)) return { tier: 0, hitsEnemyOrAll: false, hitsAllUnits: false };
+
+  let tier = 0;
+  let maxDamage = 0;
+  let hitsEnemyOrAll = false;
+  let hitsAllUnits = false;
+
+  for (let gi = 0; gi < ability.effects.length; gi++) {
+    const group = ability.effects[gi];
+    if (!group || !Array.isArray(group.payloads)) continue;
+    const tm = String(group.targetMethod || '').toUpperCase();
+    if (tm.includes('ENEMY') || tm.includes('OPPONENT')) {
+      hitsEnemyOrAll = true;
+    } else if (tm === 'ALL_UNITS' || tm === 'ALL_OTHER_UNITS' || tm === 'ALL_NON_AVATAR_UNITS') {
+      hitsEnemyOrAll = true;
+      hitsAllUnits = true;
+    }
+
+    for (let pi = 0; pi < group.payloads.length; pi++) {
+      const p = group.payloads[pi];
+      if (!p || typeof p !== 'object') continue;
+      const pType = String(p.type || '').toUpperCase();
+      const stat = String(p.stat || '').toLowerCase();
+
+      if (HARD_REMOVAL_PAYLOAD_TYPES.has(pType)) {
+        tier = Math.max(tier, 3);
+      } else if (pType === 'DEAL_DAMAGE' || pType === 'DAMAGE') {
+        const dmg = Math.max(0, Number(p.amount ?? p.value ?? p.damage) || 0);
+        maxDamage = Math.max(maxDamage, dmg);
+        tier = Math.max(tier, dmg > 0 && dmg >= targetDurability ? 3 : 2);
+      } else if (pType === 'MODIFY_STAT') {
+        const delta = Number(p.amount ?? p.delta ?? p.value) || 0;
+        if (stat === 'health' && delta < 0) {
+          const dmg = -delta;
+          maxDamage = Math.max(maxDamage, dmg);
+          tier = Math.max(tier, dmg >= targetDurability ? 3 : 2);
+        } else if ((stat === 'strength' || stat === 'readiness') && delta < 0) {
+          tier = Math.max(tier, 1.5);
+        }
+      } else if (pType === 'SET_STAT') {
+        const valStr = String(p.amount ?? p.value ?? '').toLowerCase();
+        const valNum = Number(p.amount ?? p.value);
+        if (stat === 'line' && valStr === 'sideline') {
+          tier = Math.max(tier, 1.75);
+        } else if (stat === 'strength' && Number.isFinite(valNum) && valNum <= 0) {
+          tier = Math.max(tier, 1.5);
+        }
+      } else if (pType === 'GRANT_ABILITY') {
+        const granted = p.ability;
+        if (granted && typeof granted === 'object' && hasBadPassiveFlag(granted)) {
+          tier = Math.max(tier, 1.5);
+        }
+      }
+    }
+  }
+
+  return { tier, maxDamage, hitsEnemyOrAll, hitsAllUnits };
+}
+
+/**
+ * Computes a positive priority boost for non-attack removal and disabling actions
+ * (`Vanish`, `Bounce`, `Blink`, `Stomp`, `The Main Event`, `Sideshow`, `Fear`,
+ * `Crack the Whip`, `Shiv`) targeting opposing threats so both MAX and MIN
+ * (`FULL_CONTROL` and guard-clearing `FULL_FACE`) explore removal ahead of passive setup.
+ */
+function computeRemovalOrderingBoost(state, option, actorId, defenderId, rolloutType = null) {
+  const act = option?.action;
+  if (!state || !act || act.type === 'PASS') return 0;
+  if (act.actionType === 'ATTACK' || act.abilityId === 'native_attack') return 0;
+
+  const sourceId = getActionEntityId(act);
+  const sourceEntity = sourceId ? resolveTargetById(state, sourceId) : null;
+  if (!sourceEntity || !Array.isArray(sourceEntity.abilities)) return 0;
+
+  const isPlay = act.type === 'PLAY_CARD' || act.actionType === 'PLAY';
+  const candidateAbilities = [];
+  for (let i = 0; i < sourceEntity.abilities.length; i++) {
+    const ab = sourceEntity.abilities[i];
+    if (!ab || typeof ab !== 'object' || ab.abilityId === 'native_attack') continue;
+    if (act.abilityId && act.abilityId !== 'native_play') {
+      if (ab.abilityId === act.abilityId) candidateAbilities.push(ab);
+    } else if (isPlay && ab.abilityId !== 'native_play') {
+      const trig = String(ab.trigger || '').toUpperCase();
+      if (trig !== 'MANUAL' && trig !== 'ACTIVATE') {
+        candidateAbilities.push(ab);
+      }
+    }
+  }
+  if (candidateAbilities.length === 0) return 0;
+
+  if (option.targetId) {
+    const targetEntity = resolveTargetById(state, option.targetId);
+    if (!targetEntity) return 0;
+    const targetOwner = targetEntity.ownerId || getOwnerId(state, targetEntity);
+    if (!targetOwner || targetOwner === actorId) return 0;
+
+    const targetDurability = Math.max(
+      1,
+      (Number(targetEntity.health) || 0) + (Number(targetEntity.armor) || 0)
+    );
+    let bestTier = 0;
+    for (let i = 0; i < candidateAbilities.length; i++) {
+      const info = inspectAbilityRemovalPayloads(candidateAbilities[i], targetDurability);
+      if (info.tier > bestTier) bestTier = info.tier;
+    }
+    if (bestTier <= 0) return 0;
+
+    if (targetEntity.type === 'avatar') {
+      return (rolloutType === 'FULL_FACE' && bestTier >= 2) ? 60 : 0;
+    }
+
+    const defLines = state.players?.[targetOwner]?.lines;
+    const isGuard = Boolean(
+      defLines?.bodyguard?.includes(targetEntity) ||
+      defLines?.taunt?.includes(targetEntity)
+    );
+    if (rolloutType === 'FULL_FACE' && !isGuard) return 0;
+
+    const isSideline = Boolean(defLines?.sideline?.includes(targetEntity));
+    const tStr = Math.max(0, Number(targetEntity.strength) || 0);
+    const tAbil = Array.isArray(targetEntity.abilities)
+      ? targetEntity.abilities.filter((a) => a?.abilityId !== 'native_attack' && a?.abilityId !== 'native_play').length
+      : 0;
+    const targetValue =
+      (tStr * 14) +
+      (Math.min(6, targetDurability) * 6) +
+      (tAbil * 6) +
+      (isGuard ? 28 : 0) -
+      (isSideline ? 12 : 0);
+
+    return Math.max(10, (bestTier * 65) + targetValue);
+  }
+
+  // Untargeted enemy sweepers / random enemy pings (`The Main Event`, `Shiv`)
+  if (rolloutType === 'FULL_FACE') return 0;
+  let bestUntargetedTier = 0;
+  let hitsAll = false;
+  for (let i = 0; i < candidateAbilities.length; i++) {
+    const info = inspectAbilityRemovalPayloads(candidateAbilities[i], 2);
+    if (info.hitsEnemyOrAll && info.tier > bestUntargetedTier) {
+      bestUntargetedTier = info.tier;
+      hitsAll = info.hitsAllUnits;
+    }
+  }
+  if (bestUntargetedTier < 2 || !defenderId) return 0;
+
+  let enemyUnits = 0;
+  let enemyWeight = 0;
+  forEachBoardUnit(state.players?.[defenderId], (u) => {
+    enemyUnits++;
+    enemyWeight += 1 + Math.max(0, Number(u.strength) || 0) + Math.max(0, Number(u.health) || 0);
+  });
+  if (enemyUnits === 0) return 0;
+
+  if (hitsAll) {
+    let allyWeight = 0;
+    forEachBoardUnit(state.players?.[actorId], (u) => {
+      allyWeight += 1 + Math.max(0, Number(u.strength) || 0) + Math.max(0, Number(u.health) || 0);
+    });
+    if (enemyWeight <= allyWeight) return 0;
+    return 220 + ((enemyWeight - allyWeight) * 8);
+  }
+
+  return (bestUntargetedTier * 50) + Math.min(40, enemyUnits * 8);
+}
+
+/**
+ * Wraps `orderActionsForPop` (ascending stack order where `.pop()` pops last first)
+ * so high-value enemy removal and guard-clearing plays/abilities rise ahead of
+ * passive artifact/unit setup while preserving baseline ordering among all other moves.
+ */
+function orderActionsWithRemovalBoost(state, options, actorId, defenderId, rolloutType = null) {
+  const ordered = orderActionsForPop(state, options, actorId, defenderId, rolloutType);
+  const n = ordered.length;
+  if (n <= 1) return ordered;
+
+  let hasAnyRemoval = false;
+  const boosts = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const boost = computeRemovalOrderingBoost(state, ordered[i], actorId, defenderId, rolloutType);
+    boosts[i] = boost;
+    if (boost > 0) hasAnyRemoval = true;
+  }
+  if (!hasAnyRemoval) return ordered;
+
+  const spanShift = rolloutType === 'FULL_CONTROL'
+    ? (n * 1.25)
+    : (rolloutType === 'FULL_FACE' ? (n * 1.1) : (n * 0.85));
+
+  const decorated = ordered.map((opt, idx) => ({
+    opt,
+    rank: boosts[idx] > 0
+      ? (idx + spanShift + (boosts[idx] * 0.06))
+      : idx
+  }));
+  decorated.sort((a, b) => a.rank - b.rank);
+  return decorated.map((entry) => entry.opt);
+}
+
 /**
  * Progressive Anytime MAX search evaluated with paired greedy MIN rollouts.
- * Orchestrates sacrifice evaluation, intra-turn subtree reuse, Fair/Unfair RNG
- * handling, and ping-pong MAX <-> MIN search within a strict per-move time budget.
+ * Orchestrates sacrifice evaluation, intra-turn subtree reuse, per-turn MIN
+ * rollout caching, Fair/Unfair RNG handling, and verification-debt-gated
+ * MAX <-> MIN search within a strict per-move time budget.
  */
 export class MinimaxAI extends BaseAIEngine {
   constructor(playerId, profileKey = 'BALANCED', difficultyKey = 'HARD', options = {}) {
@@ -90,6 +326,9 @@ export class MinimaxAI extends BaseAIEngine {
     );
     this.cachedSubtree = null;
     this.cachedSubtreeSkipReason = null;
+    this.minRolloutCache = new Map();
+    this.minRolloutCacheTurnKey = null;
+    this.maxMinRolloutCacheSize = Math.max(128, options.maxMinRolloutCacheSize ?? 2048);
     this.lastSearchRoot = null;
     this.ponderGeneration = 0;
     this.ponderSourceKey = null;
@@ -106,6 +345,8 @@ export class MinimaxAI extends BaseAIEngine {
     super.resetTurn();
     this.cachedSubtree = null;
     this.cachedSubtreeSkipReason = null;
+    this.minRolloutCache.clear();
+    this.minRolloutCacheTurnKey = null;
   }
 
   terminateWorkerPool() {
@@ -121,6 +362,11 @@ export class MinimaxAI extends BaseAIEngine {
       options: {
         unfair: this.unfair,
         debug: this.debug,
+        enablePonder: this.enablePonder,
+        minRolloutMode: this.minRolloutMode,
+        myopicHeuristics: this.myopicHeuristics,
+        selectionScoreSlack: this.selectionScoreSlack,
+        sacrificeScoreSlack: this.sacrificeScoreSlack,
         timeBudgetMs: this.timeBudgetMs,
         ponderTimeBudgetMs: this.ponderTimeBudgetMs,
         ponderSliceMs: this.ponderSliceMs,
@@ -132,7 +378,9 @@ export class MinimaxAI extends BaseAIEngine {
         maxSliceMs: this.maxSliceMs,
         minSliceMs: this.minSliceMs,
         baselineMaxDepth: this.baselineMaxDepth,
+        maxSearchDepth: this.maxSearchDepth,
         baselineOpponentDepth: this.baselineOpponentDepth,
+        maxOpponentPlies: this.maxOpponentPlies,
         baselineMinExpansions: this.baselineMinExpansions,
         minStagnationLimit: this.minStagnationLimit,
         minVerificationChecks: this.minVerificationChecks,
@@ -140,7 +388,8 @@ export class MinimaxAI extends BaseAIEngine {
         maxExpansionDecay: this.maxExpansionDecay,
         minExpansionDecay: this.minExpansionDecay,
         rngSamples: this.rngSamples,
-        reuseTree: this.reuseTree
+        reuseTree: this.reuseTree,
+        maxMinRolloutCacheSize: this.maxMinRolloutCacheSize
       }
     };
   }
@@ -150,11 +399,13 @@ export class MinimaxAI extends BaseAIEngine {
     this.ponderSourceKey = null;
     this.ponderSourceState = null;
     this.ponderSourceRevision = null;
+    this.minRolloutCache.clear();
+    this.minRolloutCacheTurnKey = null;
     this.workerPool.cancelPonder(this.ponderGeneration);
   }
 
   ponderOpponentTurnEnd(state) {
-    if (!this.reuseTree || !state || state.status === 'finished') {
+    if (!this.enablePonder || !this.reuseTree || !state || state.status === 'finished') {
       this.discardPonder();
       return false;
     }
@@ -192,7 +443,7 @@ export class MinimaxAI extends BaseAIEngine {
   }
 
   // ==========================================================================
-  // Move Simulation, Early Transposition Pruning & Fair/Unfair CRN Sampling
+  // Move Simulation, Transposition Tracking & Fair/Unfair CRN Sampling
   // ==========================================================================
 
   simulateAndEvaluateMove(
@@ -204,7 +455,8 @@ export class MinimaxAI extends BaseAIEngine {
     maxSamples = this.rngSamples,
     visitedHashes = null,
     candidateDepth = Infinity,
-    phaseLabel = 'SIM'
+    phaseLabel = 'SIM',
+    sampleOffset = 0
   ) {
     return this.moveSimulator.simulateAndEvaluateMove(
       baseState,
@@ -215,22 +467,77 @@ export class MinimaxAI extends BaseAIEngine {
       maxSamples,
       visitedHashes,
       candidateDepth,
-      phaseLabel
+      phaseLabel,
+      sampleOffset
     );
   }
 
+  /**
+   * Returns true when a simulated move's post-state can safely populate and query
+   * `visitedMaxHashes` (all deterministic moves, plus single-sample `UNFAIR` moves
+   * where deck order and PRNG trajectories are deterministic).
+   */
+  isSimTranspositionSafe(sim) {
+    if (!sim) return false;
+    if (typeof sim.transpositionSafe === 'boolean') return sim.transpositionSafe;
+    return !sim.nonDeterministic || (this.unfair && (sim.samples || 1) <= 1);
+  }
+
+  /**
+   * Captures a canonical signature for a `Blocker` activation in `parentState`
+   * so directly consecutive `Blocker` activations from the same source break
+   * symmetry lexicographically without restricting interleaved `Scurry` / attack combos.
+   */
+  computeBlockerParentSig(parentState, opt) {
+    if (!parentState || !opt?.targetId || !isBlockerAction(parentState, opt)) {
+      return null;
+    }
+    const actorId = getActionEntityId(opt.action) || '';
+    const abilKey =
+      opt.action.abilityInstanceId ||
+      opt.action.abilityId ||
+      opt.action.abilityName ||
+      'blocker';
+    const targetSig = getSourceBranchSignature(parentState, opt.targetId);
+    return `${actorId}|${abilKey}::${targetSig}`;
+  }
+
   refineTopNonDeterministicChildren(simState, rootNode, opponentId) {
-    if (this.unfair || this.rngSamples <= this.ply1RngSamples) return 0;
+    const clearCachedSamples = () => {
+      for (const c of rootNode.children) {
+        c._sampleRecords = null;
+      }
+    };
+
+    if (this.unfair || this.rngSamples <= this.ply1RngSamples) {
+      clearCachedSamples();
+      return 0;
+    }
 
     let bestPly1 = -Infinity;
     for (const c of rootNode.children) {
       if (c.staticScore > bestPly1) bestPly1 = c.staticScore;
     }
 
-    const contenders = rootNode.children
-      .filter((c) => c.nonDeterministic && c.sampleCount < this.rngSamples && c.staticScore >= bestPly1 - 35)
+    // Always refine deck-drawing root options to full `rngSamples` (since 1-ply
+    // card draw has small immediate board delta compared to unit plays/kills, and
+    // leaving it at 2 samples forces `conservativeIdx = 0` worst-of-2 state),
+    // plus the top 3 other non-deterministic contenders within 35 pts of `bestPly1`.
+    const deckContenders = rootNode.children.filter(
+      (c) => c.nonDeterministic && c.deckChanged && c.sampleCount < this.rngSamples
+    );
+    const otherContenders = rootNode.children
+      .filter(
+        (c) =>
+          c.nonDeterministic &&
+          !c.deckChanged &&
+          c.sampleCount < this.rngSamples &&
+          c.staticScore >= bestPly1 - 35
+      )
       .sort((a, b) => b.staticScore - a.staticScore)
       .slice(0, 3);
+
+    const contenders = [...deckContenders, ...otherContenders];
 
     let extraSamples = 0;
     for (const child of contenders) {
@@ -246,34 +553,63 @@ export class MinimaxAI extends BaseAIEngine {
         needed,
         null,
         1,
-        'Ply1-Refine'
+        'Ply1-Refine',
+        child.sampleCount
       );
       if (!more.success) continue;
 
       const prevRaw = child.staticScore + ACTION_COST_PER_STEP;
       const totalCount = child.sampleCount + more.samples;
-      const blendedRaw = ((prevRaw * child.sampleCount) + (more.rawScore * more.samples)) / totalCount;
+      const combinedRecords = (Array.isArray(child._sampleRecords) && Array.isArray(more.sampleRecords))
+        ? [...child._sampleRecords, ...more.sampleRecords]
+        : null;
 
-      child.staticScore = blendedRaw - ACTION_COST_PER_STEP;
+      let blendedRaw;
+      if (combinedRecords && combinedRecords.length > 0 && combinedRecords.every((r) => r.lethal)) {
+        blendedRaw = 99999;
+      } else {
+        blendedRaw = ((prevRaw * child.sampleCount) + (more.rawScore * more.samples)) / totalCount;
+      }
+
+      if (combinedRecords && combinedRecords.length > 0) {
+        child.state = pickConservativeSampleState(combinedRecords, child.state);
+        child.stateHash = hashGameState(child.state);
+      }
+
+      child.staticScore = blendedRaw >= 90000 ? 99999 : (blendedRaw - ACTION_COST_PER_STEP);
       child.sampleCount = totalCount;
       extraSamples += more.samples;
     }
 
-    if (extraSamples > 0) backpropagate(rootNode);
+    clearCachedSamples();
+    if (extraSamples > 0) recomputeMaxSubtreeScores(rootNode);
     return extraSamples;
   }
 
   // ==========================================================================
-  // Tree Node Expansion & Progressive Ping-Pong Search
+  // Tree Node Expansion, MIN Rollout Caching & Verification-Debt Search
   // ==========================================================================
 
-  deduplicateOptions(state, options) {
+  deduplicateOptions(state, options, actorId = null) {
     const baseDeduped = super.deduplicateOptions
       ? super.deduplicateOptions(state, options)
       : options;
-    if (!Array.isArray(baseDeduped) || baseDeduped.length <= 1) {
+    if (!Array.isArray(baseDeduped) || baseDeduped.length === 0) {
       return baseDeduped;
     }
+
+    const effectiveActorId = actorId || state?.activePlayerId || this.playerId;
+    const effectiveDefenderId = getOpponentId(state, effectiveActorId);
+    const entityCache = new Map();
+    const resolveEntity = (id) => {
+      if (!id) return null;
+      let cached = entityCache.get(id);
+      if (cached === undefined) {
+        cached = resolveTargetById(state, id) || null;
+        entityCache.set(id, cached);
+      }
+      return cached;
+    };
 
     const seen = new Set();
     const sigCache = new Map();
@@ -286,6 +622,20 @@ export class MinimaxAI extends BaseAIEngine {
       }
       return sig;
     };
+
+    // Detect Avatars that currently have an improved Taunt (`Taunt (Dueled)`) legal
+    // so strictly dominated Base `Taunt` options on the same Avatar are pruned.
+    const avatarsWithImprovedTaunt = new Set();
+    for (const opt of baseDeduped) {
+      const act = opt?.action;
+      if (!act || act.type === 'PASS') continue;
+      const tauntInfo = classifyAvatarTauntOption(state, opt, resolveEntity);
+      if (tauntInfo.isImproved) {
+        const sourceId = getActionEntityId(act);
+        if (sourceId) avatarsWithImprovedTaunt.add(sourceId);
+      }
+    }
+
     const deduped = [];
 
     for (const opt of baseDeduped) {
@@ -301,6 +651,25 @@ export class MinimaxAI extends BaseAIEngine {
       }
 
       const sourceId = getActionEntityId(act);
+      if (sourceId && avatarsWithImprovedTaunt.has(sourceId)) {
+        const tauntInfo = classifyAvatarTauntOption(state, opt, resolveEntity);
+        if (tauntInfo.isTaunt && !tauntInfo.isImproved) {
+          continue;
+        }
+      }
+
+      // Hard-prune Blocker on BRIEF summons that vanish at end of turn before the opponent acts.
+      if (opt.targetId && isBlockerAction(state, opt, resolveEntity)) {
+        const targetEnt = resolveEntity(opt.targetId);
+        if (targetEnt && isBriefSummon(targetEnt, effectiveActorId)) {
+          continue;
+        }
+      }
+
+      if (isDominatedTacticalOption(state, opt, effectiveActorId, effectiveDefenderId, resolveEntity)) {
+        continue;
+      }
+
       const sourceSig = getCachedSig(sourceId);
       const targetKey = opt.targetId
         ? (opt.targetId === sourceId ? 'SELF' : getCachedSig(opt.targetId))
@@ -334,7 +703,48 @@ export class MinimaxAI extends BaseAIEngine {
       includeHand
     });
     const expanded = this.getExpandedOptions(legalActions, false);
-    return this.deduplicateOptions(state, expanded);
+    return this.deduplicateOptions(state, expanded, actorId);
+  }
+
+  /**
+   * Builds a collision-free cache key for an opponent-turn handover state,
+   * incorporating handover metadata (`_handedOverReadyEquatorIds` and
+   * `_handedOverDueledAvatarIds`) that affects `evaluateStateWithProfile`.
+   */
+  buildMinRolloutCacheKey(oppState, oppStateHash = null) {
+    const baseHash = oppStateHash || hashGameState(oppState);
+    const eqIds = oppState._handedOverReadyEquatorIds?.size
+      ? [...oppState._handedOverReadyEquatorIds].sort().join(',')
+      : '';
+    const duelIds = oppState._handedOverDueledAvatarIds?.size
+      ? [...oppState._handedOverDueledAvatarIds].sort().join(',')
+      : '';
+    return `${baseHash}#HO(${eqIds}|${duelIds})`;
+  }
+
+  /**
+   * Reconstructs a depth-adjusted rollout object from a depth-neutral cached entry.
+   */
+  materializeCachedRollout(entry, passMin, captureDebugEndState) {
+    const rawReply = entry.depthNeutralReplyScore;
+    const adjustedReply = !Number.isFinite(rawReply)
+      ? Infinity
+      : (Math.abs(rawReply) >= 80000
+        ? rawReply
+        : rawReply - (ACTION_COST_PER_STEP * passMin.depth));
+
+    const beatsPassStatic = adjustedReply < passMin.staticScore;
+    return {
+      type: entry.type,
+      complete: true,
+      score: beatsPassStatic ? adjustedReply : passMin.staticScore,
+      steps: beatsPassStatic ? entry.replySteps.slice() : [],
+      status: entry.status,
+      endState: captureDebugEndState
+        ? (beatsPassStatic ? (entry.replyEndState || passMin.state) : passMin.state)
+        : null,
+      postStateHash: passMin.rolloutStateHash
+    };
   }
 
   ensurePassMinChild(maxNode, opponentId) {
@@ -343,9 +753,9 @@ export class MinimaxAI extends BaseAIEngine {
     const t0 = nowMs();
     const oppState = prepareOpponentTurnState(maxNode.state, opponentId, { unfair: this.unfair });
     const t1 = nowMs();
-    // Reuse maxNode.stateHash when already computed; defer oppState hashing lazily
-    // until a free action actually requires cycle detection inside runSingleMinRollout.
     const rolloutStateHash = maxNode.stateHash || hashGameState(maxNode.state);
+    const oppStateHash = hashGameState(oppState);
+    const oppStateKey = this.buildMinRolloutCacheKey(oppState, oppStateHash);
     const t2 = nowMs();
 
     if (this.debug && (t2 - t0) >= 100) {
@@ -364,11 +774,22 @@ export class MinimaxAI extends BaseAIEngine {
       initialMinScore = -99999;
     } else if (opponentId && isPlayerDead(oppState, opponentId)) {
       initialMinScore = 99999;
+    } else {
+      let oppEval = evaluateStateWithProfile(oppState, this.playerId, this.profile, false).total;
+      if (!Number.isNaN(oppEval)) {
+        if (opponentId) {
+          oppEval = evaluateCrackBackScore(oppState, oppEval, this.playerId, opponentId);
+        }
+        initialMinScore = Math.abs(oppEval) >= 80000
+          ? oppEval
+          : (oppEval - (ACTION_COST_PER_STEP * maxNode.depth));
+      }
     }
 
     const minNode = createSearchNode({
       type: 'MIN',
       state: oppState,
+      stateHash: oppStateHash,
       staticScore: initialMinScore,
       parent: maxNode,
       rootMove: maxNode.rootMove,
@@ -379,6 +800,7 @@ export class MinimaxAI extends BaseAIEngine {
     });
 
     minNode.rolloutStateHash = rolloutStateHash;
+    minNode.oppStateKey = oppStateKey;
     minNode.minFrontier = [minNode];
     maxNode.passChild = minNode;
     backpropagate(maxNode);
@@ -406,9 +828,15 @@ export class MinimaxAI extends BaseAIEngine {
     let bestScore = passMin.staticScore;
     let bestEndState = captureDebugEndState ? passMin.state : null;
     let bestStepCount = 0;
+    let worstReplyDepthNeutralScore = Infinity;
+    let worstReplyStepCount = 0;
+    let worstReplyEndState = null;
     let status = 'step-cap';
-    // Run MIN rollouts exhaustively until the opponent has no productive actions left (PASS).
-    const stepCap = Math.max(1, this.safetyMaxPlies);
+    // Run MIN rollouts up to difficulty's opponent ply cap (exhaustive 64 on HARD/UNFAIR).
+    const stepCap = Math.max(
+      1,
+      Math.min(this.safetyMaxPlies, this.maxOpponentPlies || this.safetyMaxPlies)
+    );
 
     for (let step = 0; step < stepCap; step++) {
       if (nowMs() >= deadline) return false;
@@ -434,17 +862,25 @@ export class MinimaxAI extends BaseAIEngine {
         const expanded = this.getExpandedOptions(legalActions, false);
         expandedLen = expanded.length;
         tDedup0 = nowMs();
-        options = this.deduplicateOptions(queryTargetState, expanded);
+        options = this.deduplicateOptions(queryTargetState, expanded, opponentId);
       }
 
       const tOrder0 = nowMs();
-      const orderedOptions = orderActionsForPop(
-        queryTargetState,
-        options,
-        opponentId,
-        this.playerId,
-        rolloutType
-      );
+      const orderedOptions = this.myopicHeuristics
+        ? orderActionsForPop(
+          queryTargetState,
+          options,
+          opponentId,
+          this.playerId,
+          rolloutType
+        )
+        : orderActionsWithRemovalBoost(
+          queryTargetState,
+          options,
+          opponentId,
+          this.playerId,
+          rolloutType
+        );
       const tOrderEnd = nowMs();
 
       if (orderedOptions.length === 0) {
@@ -493,8 +929,14 @@ export class MinimaxAI extends BaseAIEngine {
 
         const tSim0 = nowMs();
         if (useInPlace) {
-          if (captureDebugEndState && bestStepCount > 0 && bestStepCount === steps.length && !bestEndState) {
-            bestEndState = cloneSimBranchState(currentState);
+          if (captureDebugEndState) {
+            const needBestSnap = bestStepCount > 0 && bestStepCount === steps.length && !bestEndState;
+            const needReplySnap = worstReplyStepCount > 0 && worstReplyStepCount === steps.length && !worstReplyEndState;
+            if (needBestSnap || needReplySnap) {
+              const snap = cloneSimBranchState(currentState);
+              if (needBestSnap) bestEndState = snap;
+              if (needReplySnap) worstReplyEndState = snap;
+            }
           }
           sim = this.moveSimulator.simulateMinStepInPlace(
             currentState,
@@ -509,7 +951,7 @@ export class MinimaxAI extends BaseAIEngine {
             visitedRolloutHashes = new Set(
               passMin.visitedMinHashes?.size > 0
                 ? passMin.visitedMinHashes.keys()
-                : [hashGameState(currentState)]
+                : [passMin.stateHash || hashGameState(currentState)]
             );
           }
           sim = this.simulateAndEvaluateMove(
@@ -543,7 +985,7 @@ export class MinimaxAI extends BaseAIEngine {
 
         if (!useInPlace) {
           const nextHash = sim.stateHash || hashGameState(sim.state);
-          if (!sim.nonDeterministic && visitedRolloutHashes.has(nextHash)) {
+          if (this.isSimTranspositionSafe(sim) && visitedRolloutHashes.has(nextHash)) {
             skippedCycles++;
             sim = null;
             continue;
@@ -594,13 +1036,21 @@ export class MinimaxAI extends BaseAIEngine {
         this.profile,
         rolloutType
       );
-      score = Math.abs(rawScore) >= 80000
+      const isTerminalScore = Math.abs(rawScore) >= 80000;
+      const depthNeutralScore = isTerminalScore
         ? rawScore
-        : rawScore -
-        (ACTION_COST_PER_STEP * passMin.depth) +
-        (OPPONENT_STEP_TIEBREAKER * (step + 1));
+        : rawScore + (OPPONENT_STEP_TIEBREAKER * (step + 1));
+      score = isTerminalScore
+        ? rawScore
+        : depthNeutralScore - (ACTION_COST_PER_STEP * passMin.depth);
 
       steps.push({ move: selectedAction, label: selectedLabel });
+
+      if (depthNeutralScore < worstReplyDepthNeutralScore) {
+        worstReplyDepthNeutralScore = depthNeutralScore;
+        worstReplyStepCount = steps.length;
+        worstReplyEndState = null;
+      }
 
       // Track the strongest (lowest-scoring for MAX) prefix reached during the rollout so
       // forced suicidal tail moves cannot erase earlier opponent damage and clamp impact to 0.
@@ -620,12 +1070,17 @@ export class MinimaxAI extends BaseAIEngine {
       }
     }
 
-    if (captureDebugEndState && bestStepCount > 0 && bestStepCount === steps.length && !bestEndState) {
-      bestEndState = currentState;
+    if (captureDebugEndState) {
+      if (bestStepCount > 0 && bestStepCount === steps.length && !bestEndState) {
+        bestEndState = currentState;
+      }
+      if (worstReplyStepCount > 0 && worstReplyStepCount === steps.length && !worstReplyEndState) {
+        worstReplyEndState = currentState;
+      }
     }
 
     // Store the best post-reply state reached (opponent can PASS before bad tail moves)
-    // so telemetry and minimax scoring reflect the opponent's strongest stopping point.
+    // along with depth-neutral metadata for `minRolloutCache`.
     const rollout = {
       type: rolloutType,
       complete: true,
@@ -633,7 +1088,10 @@ export class MinimaxAI extends BaseAIEngine {
       steps: steps.slice(0, bestStepCount),
       status,
       endState: bestEndState,
-      postStateHash: passMin.rolloutStateHash
+      postStateHash: passMin.rolloutStateHash,
+      _depthNeutralReplyScore: worstReplyDepthNeutralScore,
+      _replySteps: steps.slice(0, worstReplyStepCount),
+      _replyEndState: worstReplyEndState
     };
     passMin.minRollouts = [...minRollouts.filter((entry) => entry.type !== rolloutType), rollout];
     passMin.totalMinExpansions = passMin.minRollouts.filter((entry) => entry.complete).length;
@@ -644,7 +1102,38 @@ export class MinimaxAI extends BaseAIEngine {
   }
 
   runGreedyMinRollouts(passMin, opponentId, stats, deadline) {
-    if (!opponentId || !passMin) return false;
+    if (!opponentId || !passMin || this.minRolloutMode === 'NONE') return false;
+
+    const captureDebugEndState = this.debug && !this.isPondering;
+    const cacheKey = passMin.oppStateKey;
+    if (cacheKey) {
+      const cached = this.minRolloutCache.get(cacheKey);
+      const canReuseCached = Boolean(
+        cached &&
+        (this.unfair || !cached.nonDeterministic || cached.searchSeed === this.currentSearchSeed) &&
+        (!captureDebugEndState || cached.hasDebugEndStates)
+      );
+
+      if (canReuseCached) {
+        passMin.nonDeterministic = passMin.nonDeterministic || cached.nonDeterministic;
+        passMin.minRollouts = cached.entries.map((entry) =>
+          this.materializeCachedRollout(entry, passMin, captureDebugEndState)
+        );
+        passMin.totalMinExpansions = 2;
+        passMin.exhausted = true;
+        passMin.minFrontier = [];
+        passMin.minimaxScore = Math.min(
+          passMin.staticScore,
+          ...passMin.minRollouts.map((rollout) => rollout.score)
+        );
+        stats.minCacheHits = (stats.minCacheHits || 0) + 1;
+        if (passMin.parent) {
+          recomputeMaxSubtreeScores(passMin.parent);
+        }
+        backpropagate(passMin);
+        return true;
+      }
+    }
 
     // Cache step-0 opponent options once across both FULL_FACE and FULL_CONTROL rollouts.
     if (passMin._step0OptionsHash !== passMin.rolloutStateHash) {
@@ -654,7 +1143,7 @@ export class MinimaxAI extends BaseAIEngine {
         includeHand: this.unfair
       });
       const expanded0 = this.getExpandedOptions(legal0, false);
-      passMin._step0Options = this.deduplicateOptions(passMin.state, expanded0);
+      passMin._step0Options = this.deduplicateOptions(passMin.state, expanded0, opponentId);
       passMin._step0OptionsHash = passMin.rolloutStateHash;
     }
 
@@ -662,23 +1151,34 @@ export class MinimaxAI extends BaseAIEngine {
       return false;
     }
 
-    // Short-circuit FULL_CONTROL if FULL_FACE already found opponent lethal.
+    // Short-circuit FULL_CONTROL if FULL_FACE already found opponent lethal or difficulty is FACE_ONLY.
     const faceRollout = passMin.minRollouts?.find((r) => r.type === 'FULL_FACE');
-    if (faceRollout?.complete && faceRollout.score <= -80000) {
+    const skipControlForLethal = Boolean(faceRollout?.complete && faceRollout.score <= -80000);
+    const skipControlForDifficulty = Boolean(
+      faceRollout?.complete && this.minRolloutMode === 'FACE_ONLY'
+    );
+    if (skipControlForLethal || skipControlForDifficulty) {
       const controlSkip = {
         type: 'FULL_CONTROL',
         complete: true,
         score: faceRollout.score,
         steps: [],
-        status: 'skipped-face-lethal',
+        status: skipControlForLethal ? 'skipped-face-lethal' : 'skipped-difficulty',
         endState: null,
-        postStateHash: passMin.rolloutStateHash
+        postStateHash: passMin.rolloutStateHash,
+        _depthNeutralReplyScore: faceRollout._depthNeutralReplyScore ?? faceRollout.score,
+        _replySteps: [],
+        _replyEndState: null
       };
       passMin.minRollouts = [
         ...passMin.minRollouts.filter((entry) => entry.type !== 'FULL_CONTROL'),
         controlSkip
       ];
     } else if (!this.runSingleMinRollout(passMin, opponentId, 'FULL_CONTROL', stats, deadline, passMin._step0Options)) {
+      if (faceRollout?.complete) {
+        passMin.minimaxScore = Math.min(passMin.staticScore, faceRollout.score);
+        backpropagate(passMin);
+      }
       return false;
     }
 
@@ -688,29 +1188,97 @@ export class MinimaxAI extends BaseAIEngine {
     passMin.exhausted = complete;
     passMin.minFrontier = complete ? [] : [passMin];
     if (complete) {
+      if (cacheKey) {
+        if (this.minRolloutCache.size >= this.maxMinRolloutCacheSize) {
+          const oldestKey = this.minRolloutCache.keys().next().value;
+          if (oldestKey !== undefined) this.minRolloutCache.delete(oldestKey);
+        }
+        this.minRolloutCache.set(cacheKey, {
+          nonDeterministic: Boolean(passMin.nonDeterministic),
+          searchSeed: this.currentSearchSeed,
+          hasDebugEndStates: captureDebugEndState,
+          entries: passMin.minRollouts.map((r) => ({
+            type: r.type,
+            status: r.status,
+            depthNeutralReplyScore: r._depthNeutralReplyScore ?? Infinity,
+            replySteps: Array.isArray(r._replySteps) ? r._replySteps : [],
+            replyEndState: captureDebugEndState ? (r._replyEndState || null) : null
+          }))
+        });
+      }
+
+      for (const r of passMin.minRollouts) {
+        delete r._depthNeutralReplyScore;
+        delete r._replySteps;
+        delete r._replyEndState;
+      }
+
       passMin.minimaxScore = Math.min(
         passMin.staticScore,
         ...passMin.minRollouts.map((rollout) => rollout.score)
       );
+      if (passMin.parent) {
+        recomputeMaxSubtreeScores(passMin.parent);
+      }
       backpropagate(passMin);
     }
     return complete;
   }
 
+  getEffectiveMaxSearchDepth() {
+    return Math.min(
+      this.safetyMaxPlies,
+      Math.max(1, this.maxSearchDepth ?? this.safetyMaxPlies)
+    );
+  }
+
   expandMaxNode(node, maxFrontier, visitedMaxHashes, opponentId, stats) {
-    if (node.depth >= this.safetyMaxPlies) {
+    const maxDepthCap = this.getEffectiveMaxSearchDepth();
+    if (node.depth >= maxDepthCap) {
       node.exhausted = true;
       return null;
     }
 
     if (node.unexploredActions === null) {
-      const rawOptions = this.computeNonPassOptions(
+      let rawOptions = this.computeNonPassOptions(
         node.state,
         this.playerId,
         node.usedFreeActions,
         true
       );
-      node.unexploredActions = orderActionsForPop(node.state, rawOptions, this.playerId, opponentId);
+
+      // Culprit D (Combo-Safe): Canonicalize only directly adjacent Blocker chains
+      // from the same source/ability using pre-move parent signatures.
+      // Preserves twin-unit blocking (`candTargetSig === prevTargetSig`) and every
+      // interleaved `Attack -> Blocker -> Scurry -> Attack` sequence.
+      if (node.lastBlockerParentSig && rawOptions.length > 0) {
+        const sepIdx = node.lastBlockerParentSig.indexOf('::');
+        const prevPrefix = node.lastBlockerParentSig.slice(0, sepIdx);
+        const prevTargetSig = node.lastBlockerParentSig.slice(sepIdx + 2);
+        const sigState = node.parent?.state || node.state;
+
+        rawOptions = rawOptions.filter((cand) => {
+          if (!cand?.targetId || !isBlockerAction(node.state, cand)) return true;
+          const candActorId = getActionEntityId(cand.action) || '';
+          const candAbilKey =
+            cand.action.abilityInstanceId ||
+            cand.action.abilityId ||
+            cand.action.abilityName ||
+            'blocker';
+          if (`${candActorId}|${candAbilKey}` !== prevPrefix) return true;
+
+          const candTargetSig = getSourceBranchSignature(sigState, cand.targetId);
+          if (candTargetSig < prevTargetSig) {
+            stats.blockerChainPruned = (stats.blockerChainPruned || 0) + 1;
+            return false;
+          }
+          return true;
+        });
+      }
+
+      node.unexploredActions = this.myopicHeuristics
+        ? orderActionsForPop(node.state, rawOptions, this.playerId, opponentId)
+        : orderActionsWithRemovalBoost(node.state, rawOptions, this.playerId, opponentId);
     }
 
     if (node.unexploredActions.length === 0) {
@@ -723,6 +1291,7 @@ export class MinimaxAI extends BaseAIEngine {
     if (node.unexploredActions.length === 0) node.exhausted = true;
 
     const childDepth = node.depth + 1;
+    const childBlockerSig = this.computeBlockerParentSig(node.state, nextMove);
     const sim = this.simulateAndEvaluateMove(
       node.state,
       this.playerId,
@@ -769,7 +1338,9 @@ export class MinimaxAI extends BaseAIEngine {
       return node.rootMove;
     }
 
-    if (!sim.nonDeterministic && sim.stateHash) {
+    // Culprit C: Record single-sample deterministic UNFAIR moves (including deck draws)
+    // alongside standard deterministic moves in `visitedMaxHashes`.
+    if (this.isSimTranspositionSafe(sim) && sim.stateHash) {
       visitedMaxHashes.set(sim.stateHash, childDepth);
     }
 
@@ -792,9 +1363,10 @@ export class MinimaxAI extends BaseAIEngine {
       nonDeterministic: node.nonDeterministic || sim.nonDeterministic,
       sampleCount: sim.samples
     });
+    childNode.lastBlockerParentSig = childBlockerSig;
 
     node.children.push(childNode);
-    if (childDepth < this.safetyMaxPlies) {
+    if (childDepth < maxDepthCap) {
       maxFrontier.push(childNode);
     }
     if (childDepth > stats.maxDepthReached) stats.maxDepthReached = childDepth;
@@ -810,7 +1382,8 @@ export class MinimaxAI extends BaseAIEngine {
     opponentId,
     deadline,
     initialMaxDepth = 1,
-    initialOppDepth = 0
+    initialOppDepth = 0,
+    minOpponentId = opponentId
   ) {
     const stats = {
       maxExpanded: 0,
@@ -820,6 +1393,8 @@ export class MinimaxAI extends BaseAIEngine {
       fullControlRollouts: 0,
       minRolloutActionsSelected: 0,
       cacheHits: 0,
+      minCacheHits: 0,
+      blockerChainPruned: 0,
       rngSamplesRun: 0,
       reusedNodes: 0,
       reusedMinChecks: 0,
@@ -830,36 +1405,76 @@ export class MinimaxAI extends BaseAIEngine {
       maxMs: 0,
       minMs: 0,
       maxStopReason: maxFrontier.length === 0 ? 'exhausted' : 'time-cap',
-      minStopReason: opponentId ? 'time-cap' : 'no-opponent',
+      minStopReason: minOpponentId ? 'time-cap' : 'no-opponent',
       isPondering: this.isPondering
     };
 
-    const maxCutoff = Math.max(nowMs(), deadline - this.minReserveMs);
-    let activeMaxDepth = Math.max(this.baselineMaxDepth, initialMaxDepth);
+    const searchStart = nowMs();
+    const totalWindowMs = Math.max(0, deadline - searchStart);
+    const maxCutoff = Math.max(searchStart, deadline - this.minReserveMs);
+    // Hard MAX freeze window: never spawn new unverified MAX nodes in the closing
+    // verification window (~130ms inside mainLoop + 80ms post-loop on a 1500ms budget).
+    const freezeTailMs = minOpponentId
+      ? Math.min(
+        Math.max(40, Math.floor(this.minReserveMs * 0.5)),
+        Math.floor(totalWindowMs * 0.35)
+      )
+      : 0;
+    const maxFreezeCutoff = Math.max(searchStart, deadline - freezeTailMs);
+    const maxDepthCap = this.getEffectiveMaxSearchDepth();
+    let activeMaxDepth = Math.min(maxDepthCap, Math.max(this.baselineMaxDepth, initialMaxDepth));
+    let lastRoundLeaderUnverified = false;
+
+    // Establish baseline Delta_MIN(root) up front so every unverified Ply-1 child
+    // and deeper MAX node inherits a realistic opponent-turn prior immediately.
+    if (
+      minOpponentId &&
+      !isMaxLeafVerified(rootNode, minOpponentId, this.minVerificationChecks) &&
+      nowMs() < deadline
+    ) {
+      const rootMinStart = nowMs();
+      const rootMinEnd = Math.min(deadline, rootMinStart + Math.max(40, this.minSliceMs));
+      const rootPassMin = this.ensurePassMinChild(rootNode, minOpponentId);
+      const rootComplete = this.runGreedyMinRollouts(rootPassMin, minOpponentId, stats, rootMinEnd);
+      stats.minMs += nowMs() - rootMinStart;
+      if (rootComplete) {
+        stats.minStopReason = `verified (${rootPassMin.totalMinExpansions}/2 rollouts)`;
+      } else {
+        stats.minStopReason = `time-cap (${rootPassMin.totalMinExpansions}/2 rollouts)`;
+      }
+    }
 
     while (nowMs() < deadline) {
       const now = nowMs();
       const currentLeader = findCurrentWinningMaxLeaf(rootNode);
       const leaderMinAlreadyExhausted = Boolean(
-        !opponentId ||
-        isMaxLeafVerified(currentLeader, opponentId, this.minVerificationChecks)
+        !minOpponentId ||
+        isMaxLeafVerified(currentLeader, minOpponentId, this.minVerificationChecks)
       );
 
-      // Reserve-time MAX bursts are safe once both opponent rollouts verified the current leader.
-      const canExpandMax = maxFrontier.length > 0 && (now < maxCutoff || leaderMinAlreadyExhausted);
+      // Verification-debt gating: allow one initial cold-tree burst to build depth > 1,
+      // then pause MAX expansion whenever the active #1 leaf is still unverified.
+      const allowInitialColdBurst = initialMaxDepth <= 1 && stats.pingPongRounds === 0;
+      const canExpandMax =
+        maxFrontier.length > 0 &&
+        now < maxFreezeCutoff &&
+        (allowInitialColdBurst || leaderMinAlreadyExhausted);
 
       if (canExpandMax) {
         stats.pingPongRounds++;
+        const activeMaxSliceMs = lastRoundLeaderUnverified
+          ? Math.max(25, Math.floor(this.maxSliceMs * 0.4))
+          : this.maxSliceMs;
         const sliceEnd = now < maxCutoff
-          ? Math.min(maxCutoff, now + this.maxSliceMs)
-          : Math.min(deadline, now + 25);
+          ? Math.min(maxCutoff, maxFreezeCutoff, now + activeMaxSliceMs)
+          : Math.min(maxFreezeCutoff, now + 25);
         const maxStart = nowMs();
 
         while (nowMs() < sliceEnd && maxFrontier.length > 0) {
           let pick = pickBestMaxNode(maxFrontier, activeMaxDepth, this.maxExpansionDecay);
 
-          if (!pick.node && pick.hasDepthDeferred && activeMaxDepth < this.safetyMaxPlies) {
-            activeMaxDepth = Math.min(this.safetyMaxPlies, activeMaxDepth + 2);
+          if (!pick.node && pick.hasDepthDeferred && activeMaxDepth < maxDepthCap) {
+            activeMaxDepth = Math.min(maxDepthCap, activeMaxDepth + 2);
             pick = pickBestMaxNode(maxFrontier, activeMaxDepth, this.maxExpansionDecay);
           }
 
@@ -889,34 +1504,73 @@ export class MinimaxAI extends BaseAIEngine {
         }
       }
 
-      if (!opponentId) {
+      if (!minOpponentId) {
         if (maxFrontier.length === 0) break;
         continue;
       }
 
-      // --- MIN Verification Burst on whichever MAX leaf is currently winning ---
+      // --- Multi-Leaf MIN Verification Burst until the active leader is verified ---
       const inReserveWindow = nowMs() >= maxCutoff;
       const maxCompletelyDone = maxFrontier.length === 0;
       const minStart = nowMs();
+      const targetMinSliceMs = lastRoundLeaderUnverified
+        ? Math.max(this.minSliceMs * 2, 90)
+        : this.minSliceMs;
       const minSliceEnd = (inReserveWindow || maxCompletelyDone)
         ? deadline
-        : Math.min(deadline, minStart + this.minSliceMs);
+        : Math.min(deadline, minStart + targetMinSliceMs);
 
-      const winningLeaf = findCurrentWinningMaxLeaf(rootNode);
-      const passMin = this.ensurePassMinChild(winningLeaf, opponentId);
-      const rolloutsComplete = this.runGreedyMinRollouts(passMin, opponentId, stats, minSliceEnd);
+      let leaderVerified = false;
+      let rolloutFailed = false;
+      let lastPassMin = null;
+
+      while (nowMs() < minSliceEnd) {
+        const winningLeaf = findCurrentWinningMaxLeaf(rootNode);
+        if (!winningLeaf || isMaxLeafVerified(winningLeaf, minOpponentId, this.minVerificationChecks)) {
+          leaderVerified = true;
+          lastPassMin = winningLeaf?.passChild || lastPassMin;
+          break;
+        }
+
+        const verifyTarget = selectMinVerificationTarget(
+          winningLeaf,
+          minOpponentId,
+          this.minVerificationChecks
+        );
+        const passMin = this.ensurePassMinChild(verifyTarget, minOpponentId);
+        lastPassMin = passMin;
+        const rolloutsComplete = this.runGreedyMinRollouts(passMin, minOpponentId, stats, minSliceEnd);
+        if (!rolloutsComplete) {
+          if (passMin.minRollouts?.some((rollout) =>
+            rollout.status === 'action-failed' || rollout.status === 'no-successful-actions'
+          )) {
+            rolloutFailed = true;
+          }
+          break;
+        }
+
+        const nextLeader = findCurrentWinningMaxLeaf(rootNode);
+        if (isMaxLeafVerified(nextLeader, minOpponentId, this.minVerificationChecks)) {
+          leaderVerified = true;
+          lastPassMin = nextLeader?.passChild || passMin;
+          break;
+        }
+      }
+
       stats.minMs += nowMs() - minStart;
-      if (rolloutsComplete) {
-        stats.minStopReason = `verified (${passMin.totalMinExpansions}/2 rollouts)`;
-        if (maxFrontier.length > 0 && nowMs() < deadline) continue;
+      if (rolloutFailed) {
+        stats.minStopReason = `rollout-failed (${lastPassMin?.totalMinExpansions ?? 0}/2 completed)`;
+        break;
+      }
+      if (leaderVerified) {
+        lastRoundLeaderUnverified = false;
+        stats.minStopReason = `verified (${lastPassMin?.totalMinExpansions ?? 2}/2 rollouts)`;
+        if (maxFrontier.length > 0 && nowMs() < maxFreezeCutoff) continue;
         break;
       }
 
-      stats.minStopReason = `time-cap (${passMin.totalMinExpansions}/2 rollouts)`;
-      if (passMin.minRollouts?.some((rollout) => rollout.status === 'no-successful-actions')) {
-        stats.minStopReason = `rollout-failed (${passMin.totalMinExpansions}/2 completed)`;
-        break;
-      }
+      lastRoundLeaderUnverified = true;
+      stats.minStopReason = `time-cap (${lastPassMin?.totalMinExpansions ?? 0}/2 rollouts)`;
       if (nowMs() >= deadline) break;
     }
 
@@ -930,25 +1584,42 @@ export class MinimaxAI extends BaseAIEngine {
   determineSacrifice(state) {
     this.cachedSubtree = null;
     this.cachedSubtreeSkipReason = null;
+    this.minRolloutCache.clear();
+    this.minRolloutCacheTurnKey = null;
     if (this.debug) console.log(`\n[MinimaxAI ${this.playerId}] --- EVALUATING SACRIFICE ---`);
     const player = state.players[this.playerId];
+    const hand = Array.isArray(player?.hand) ? player.hand : [];
     const candidates = [{ action: 'SKIP', cardId: null, detail: 'Skipped', card: null }];
 
-    if (player?.hand) {
-      for (const card of player.hand) {
-        candidates.push({
-          action: 'OPTION_A',
-          cardId: card.instanceId || card.id,
-          detail: card.name,
-          card
-        });
-      }
+    for (const card of hand) {
+      if (!card) continue;
+      candidates.push({
+        action: 'OPTION_A',
+        cardId: card.instanceId || card.id,
+        detail: card.name,
+        card
+      });
     }
 
     const targetResourcesByTribe = computeTargetResourcesByTribe(state, player);
     const currentMaxResByTribe = getPlayerMaxResByTribe(player);
     const totalMissingResources = computeTotalMissingResources(currentMaxResByTribe, targetResourcesByTribe);
     const needsResources = totalMissingResources > 0;
+
+    // Sum all card costs currently in hand by tribe to detect when the player
+    // can already cast every card in hand simultaneously without sacrificing.
+    const totalHandCostByTribe = {};
+    for (const card of hand) {
+      if (!card) continue;
+      const costByTribe = getCardCostByTribe(state, player, card);
+      for (const [tribe, cost] of Object.entries(costByTribe)) {
+        totalHandCostByTribe[tribe] = (totalHandCostByTribe[tribe] || 0) + cost;
+      }
+    }
+    const preHandShortfall = computeTotalMissingResources(currentMaxResByTribe, totalHandCostByTribe);
+    const canAffordEntireHand = preHandShortfall === 0;
+    const lowHandConservationBonus = hand.length <= 3 ? (4 - Math.max(1, hand.length)) * 10 : 0;
+    const skipConservationBonus = 20 + lowHandConservationBonus;
 
     if (this.debug) {
       const allTribes = new Set([
@@ -962,7 +1633,8 @@ export class MinimaxAI extends BaseAIEngine {
         return `${tribe}: ${current}/${target}${missing > 0 ? ` (-${missing})` : ''}`;
       });
       console.log(
-        `[MinimaxAI] Resource Check: ${resourceLines.join(', ') || 'none'} | Missing Total: ${totalMissingResources}`
+        `[MinimaxAI] Resource Check: ${resourceLines.join(', ') || 'none'} | ` +
+        `Missing Total: ${totalMissingResources} | FullHandAffordable: ${canAffordEntireHand}`
       );
     }
 
@@ -971,7 +1643,7 @@ export class MinimaxAI extends BaseAIEngine {
 
     for (const cand of candidates) {
       const simState = cloneSimBranchState(baseSim);
-      if (cand.cardId) {
+      if (cand.cardId || simState.turnPhase === 'SACRIFICE_DECISION') {
         executeSacrificeDecision(simState, cand.action, cand.cardId);
       }
 
@@ -980,27 +1652,59 @@ export class MinimaxAI extends BaseAIEngine {
       }).total;
       if (Number.isNaN(score)) continue;
 
+      const simPlayer = simState.players?.[this.playerId];
+      const simMaxResByTribe = getPlayerMaxResByTribe(simPlayer);
+      const newMissing = computeTotalMissingResources(simMaxResByTribe, targetResourcesByTribe);
+
+      // Apply the post-decision missing-resource penalty uniformly to all candidates
+      // so sacrificing an already-capped tribe gets no curve advantage over SKIP.
+      score -= 25 * newMissing;
+
       if (cand.action === 'SKIP') {
-        score += needsResources ? -(25 * totalMissingResources) : 20;
+        if (!needsResources || (canAffordEntireHand && newMissing === totalMissingResources)) {
+          score += skipConservationBonus;
+        }
+      } else {
+        const postHandShortfall = computeTotalMissingResources(simMaxResByTribe, totalHandCostByTribe);
+        if (newMissing >= totalMissingResources && postHandShortfall >= preHandShortfall) {
+          // Guard against burning a card solely for excess off-tribe resource points.
+          score -= 20;
+        }
       }
 
       scoredCandidates.push({ option: cand, score });
     }
 
-    const bestCandidate = this.selectOptionByDifficulty(scoredCandidates, this.topXPercent);
+    let candidatePool = scoredCandidates;
+    if (this.sacrificeScoreSlack > 0 && scoredCandidates.length > 1) {
+      let bestSacScore = -Infinity;
+      for (const item of scoredCandidates) {
+        if (item.score > bestSacScore) bestSacScore = item.score;
+      }
+      const withinSlack = scoredCandidates.filter(
+        (item) => item.score >= bestSacScore - this.sacrificeScoreSlack
+      );
+      if (withinSlack.length > 0) candidatePool = withinSlack;
+    }
+
+    const bestCandidate = this.selectOptionByDifficulty(candidatePool, this.topXPercent);
     return bestCandidate ? bestCandidate.option : candidates[0];
   }
 
   /**
-   * Core search entrypoint returning `{ move, minimaxScore, passBaselineScore }`.
+   * Core search entrypoint returning `{ move, minimaxScore, passBaselineScore, exhausted }`.
    * Used directly by `determineMove` and by Web Workers in `worker_pool.js`.
    */
   searchBestMove(state, legalActions) {
     const startTime = nowMs();
-    const deadline = this.isPondering
-      ? startTime + this.ponderTimeBudgetMs
-      : startTime + this.timeBudgetMs;
-    const mainLoopDeadline = Math.max(startTime, deadline - 25);
+    const budgetMs = this.isPondering ? this.ponderTimeBudgetMs : this.timeBudgetMs;
+    const deadline = startTime + budgetMs;
+    const maxDepthCap = this.getEffectiveMaxSearchDepth();
+    const useMinRollouts = this.minRolloutMode !== 'NONE';
+    const postLoopVerifyMs = useMinRollouts
+      ? Math.min(80, Math.max(25, Math.floor(budgetMs * 0.06)))
+      : 0;
+    const mainLoopDeadline = Math.max(startTime, deadline - postLoopVerifyMs);
 
     // Fresh per-search Common Random Numbers seed (never derived from liveState.rngSeed)
     this.currentSearchSeed = (((Math.random() * 0x7fffffff) | 1) ^ 0x9E3779B9) >>> 0;
@@ -1014,16 +1718,27 @@ export class MinimaxAI extends BaseAIEngine {
 
     if (this.debug) {
       console.log(
-        `\n[MinimaxAI ${this.playerId}${this.unfair ? ' (UNFAIR)' : ''}] --- ` +
+        `\n[MinimaxAI ${this.playerId} (${this.difficultyKey}${this.unfair ? '/UNFAIR' : ''})] --- ` +
         `${this.isPondering ? `PONDERING (${this.ponderTimeBudgetMs}ms budget)` : 'SEARCHING FOR NEXT BEST ACTION'} ---`
       );
       console.log(`[MinimaxAI] Engine provided ${legalActions.length} legal actions.`);
     }
 
     const simState = prepareSimState(state);
+    const turnCacheKey = [
+      simState.turnNumber ?? '',
+      simState.activePlayerId ?? '',
+      this.unfair ? 'U' : 'F',
+      this.minRolloutMode || 'FULL'
+    ].join('|');
+    if (this.minRolloutCacheTurnKey !== turnCacheKey) {
+      this.minRolloutCache.clear();
+      this.minRolloutCacheTurnKey = turnCacheKey;
+    }
     const rootHash = hashGameState(simState);
 
     const opponentId = getOpponentId(simState, this.playerId);
+    const minOpponentId = useMinRollouts ? opponentId : null;
 
     // Precompute full-match curve needs once per search and attach as non-enumerable
     // metadata preserved across branch clones so evaluateStateWithProfile avoids
@@ -1053,12 +1768,17 @@ export class MinimaxAI extends BaseAIEngine {
       enumerable: false,
       configurable: true
     });
+    Object.defineProperty(simState, '_myopicHeuristics', {
+      value: Boolean(this.myopicHeuristics),
+      enumerable: false,
+      configurable: true
+    });
 
     const baselineEval = evaluateStateWithProfile(simState, this.playerId, this.profile, this.debug);
     const currentScore = baselineEval.total;
 
     const options = this.getExpandedOptions(legalActions, true);
-    const dedupedOptions = this.deduplicateOptions(simState, options);
+    const dedupedOptions = this.deduplicateOptions(simState, options, this.playerId);
 
     if (this.debug) console.log(`[MinimaxAI] Expanded to ${dedupedOptions.length} unique tactical options.`);
 
@@ -1086,7 +1806,7 @@ export class MinimaxAI extends BaseAIEngine {
       rootNode.staticScore = currentScore - (ACTION_COST_PER_STEP * rootNode.depth);
       rootNode.usedFreeActions = new Set(this.usedFreeActions);
 
-      const rebased = rebaseSubtreeAsRoot(rootNode, this.safetyMaxPlies);
+      const rebased = rebaseSubtreeAsRoot(rootNode, maxDepthCap, this.unfair);
       visitedMaxHashes = rebased.visitedMaxHashes;
       maxFrontier = rebased.maxFrontier;
       reusedNodesCount = rebased.reusedNodes;
@@ -1133,11 +1853,13 @@ export class MinimaxAI extends BaseAIEngine {
       if (opt.action.type === 'PASS') continue;
 
       const entityId = getActionEntityId(opt.action);
+      const ply1BlockerSig = this.computeBlockerParentSig(simState, opt);
       const existingChild = rootNode.children.find((c) => isActionSameSignature(c.rootMove, opt));
 
       if (existingChild) {
         existingChild.rootMove = opt;
         existingChild.move = opt;
+        existingChild.lastBlockerParentSig = ply1BlockerSig;
         if (existingChild.staticScore >= 90000) {
           if (this.debug) console.log(`[MinimaxAI] LETHAL REUSED (Ply 1). Executing.`);
           return { move: opt, minimaxScore: 99999, passBaselineScore: currentScore, exhausted: true };
@@ -1210,7 +1932,7 @@ export class MinimaxAI extends BaseAIEngine {
         highestState = sim.state;
       }
 
-      if (!sim.nonDeterministic && sim.stateHash) {
+      if (this.isSimTranspositionSafe(sim) && sim.stateHash) {
         visitedMaxHashes.set(sim.stateHash, 1);
       }
 
@@ -1232,13 +1954,18 @@ export class MinimaxAI extends BaseAIEngine {
         nonDeterministic: sim.nonDeterministic,
         sampleCount: sim.samples
       });
+      childNode.deckChanged = Boolean(sim.deckChanged);
+      childNode._sampleRecords = sim.sampleRecords || null;
+      childNode.lastBlockerParentSig = ply1BlockerSig;
 
       rootNode.children.push(childNode);
-      maxFrontier.push(childNode);
+      if (maxDepthCap > 1) {
+        maxFrontier.push(childNode);
+      }
     }
 
     ply1RngSamples += this.refineTopNonDeterministicChildren(simState, rootNode, opponentId);
-    backpropagate(rootNode);
+    recomputeMaxSubtreeScores(rootNode);
     const ply1Ms = nowMs() - startTime;
 
     // Immediately execute any legal, already-proven multi-step lethal preserved by
@@ -1282,7 +2009,8 @@ export class MinimaxAI extends BaseAIEngine {
       opponentId,
       mainLoopDeadline,
       initialMaxDepth,
-      initialOppDepth
+      initialOppDepth,
+      minOpponentId
     );
     stats.reusedNodes = reusedNodesCount;
     stats.reusedMinChecks = reusedMinChecksCount;
@@ -1340,7 +2068,7 @@ export class MinimaxAI extends BaseAIEngine {
           bestRejectedChild = child;
         }
 
-        const strictSub = getVerifiedMaxSubtree(child, opponentId, strictChecks);
+        const strictSub = getVerifiedMaxSubtree(child, minOpponentId, strictChecks);
         if (
           strictSub.leaf &&
           (strictSub.score > bestStrictScore ||
@@ -1363,7 +2091,7 @@ export class MinimaxAI extends BaseAIEngine {
     scanRootCandidates();
 
     // Keep verifying the current leader until no unverified line can outrank the best verified one.
-    if (opponentId) {
+    if (minOpponentId) {
       const leaderVerifyStart = nowMs();
       while (
         nowMs() < deadline &&
@@ -1371,9 +2099,10 @@ export class MinimaxAI extends BaseAIEngine {
         (!bestStrictChild || bestAnyScore > bestStrictScore)
       ) {
         const leaderLeaf = findCurrentWinningMaxLeaf(bestAnyChild);
-        if (isMaxLeafVerified(leaderLeaf, opponentId, strictChecks)) break;
-        const leaderMin = this.ensurePassMinChild(leaderLeaf, opponentId);
-        const completed = this.runGreedyMinRollouts(leaderMin, opponentId, stats, deadline);
+        if (isMaxLeafVerified(leaderLeaf, minOpponentId, strictChecks)) break;
+        const verifyTarget = selectMinVerificationTarget(leaderLeaf, minOpponentId, strictChecks);
+        const leaderMin = this.ensurePassMinChild(verifyTarget, minOpponentId);
+        const completed = this.runGreedyMinRollouts(leaderMin, minOpponentId, stats, deadline);
         if (!completed) break;
         scanRootCandidates();
       }
@@ -1381,19 +2110,19 @@ export class MinimaxAI extends BaseAIEngine {
     }
 
     if (
-      opponentId &&
+      minOpponentId &&
       nowMs() < deadline &&
-      !isMaxLeafVerified(rootNode, opponentId, strictChecks) &&
+      !isMaxLeafVerified(rootNode, minOpponentId, strictChecks) &&
       (!bestStrictChild ||
         (rootNode.passChild ? rootNode.passChild.minimaxScore : currentScore) >= bestStrictScore)
     ) {
       const passVerifyStart = nowMs();
-      const passMin = this.ensurePassMinChild(rootNode, opponentId);
-      this.runGreedyMinRollouts(passMin, opponentId, stats, deadline);
+      const passMin = this.ensurePassMinChild(rootNode, minOpponentId);
+      this.runGreedyMinRollouts(passMin, minOpponentId, stats, deadline);
       stats.minMs += nowMs() - passVerifyStart;
     }
 
-    const passVerified = isMaxLeafVerified(rootNode, opponentId, strictChecks);
+    const passVerified = isMaxLeafVerified(rootNode, minOpponentId, strictChecks);
     const passBaselineScore = rootNode.passChild ? rootNode.passChild.minimaxScore : currentScore;
 
     let bestChild = null;
@@ -1411,6 +2140,51 @@ export class MinimaxAI extends BaseAIEngine {
         bestChild = bestAnyChild;
         bestChosenLeaf = bestAnyLeaf;
         bestMinimaxScore = bestAnyScore;
+      }
+    }
+
+    // Difficulty-based suboptimal root move selection (EASY / MEDIUM):
+    // Samples among productive root moves that beat `passBaselineScore`, avoid known
+    // lethal blunders (> -80000), and sit within `selectionScoreSlack` of the top move.
+    if (
+      bestChild &&
+      !this.isPondering &&
+      this.topXPercent > 1 &&
+      this.selectionScoreSlack > 0 &&
+      bestMinimaxScore < 90000
+    ) {
+      const scoreFloor = Math.max(
+        passVerified ? passBaselineScore : -Infinity,
+        bestMinimaxScore - this.selectionScoreSlack
+      );
+      const eligibleRootPool = [];
+
+      for (const child of rootNode.children) {
+        let candScore = child.minimaxScore;
+        let candLeaf = findCurrentWinningMaxLeaf(child);
+        if (bestStrictChild) {
+          const strictSub = getVerifiedMaxSubtree(child, minOpponentId, strictChecks);
+          if (!strictSub.leaf) continue;
+          candScore = strictSub.score;
+          candLeaf = strictSub.leaf;
+        }
+        if (candScore <= -80000) continue;
+        if (passVerified && candScore <= passBaselineScore) continue;
+        if (candScore < scoreFloor) continue;
+
+        eligibleRootPool.push({
+          option: { child, leaf: candLeaf, score: candScore },
+          score: candScore
+        });
+      }
+
+      if (eligibleRootPool.length > 1) {
+        const picked = this.selectOptionByDifficulty(eligibleRootPool, this.topXPercent);
+        if (picked?.option) {
+          bestChild = picked.option.child;
+          bestChosenLeaf = picked.option.leaf;
+          bestMinimaxScore = picked.option.score;
+        }
       }
     }
 
@@ -1456,8 +2230,8 @@ export class MinimaxAI extends BaseAIEngine {
 
     const searchExhausted = Boolean(
       stats.maxStopReason === 'exhausted' &&
-      (!opponentId || (bestChild
-        ? isMaxLeafVerified(bestChosenLeaf || bestChild, opponentId, strictChecks)
+      (!minOpponentId || (bestChild
+        ? isMaxLeafVerified(bestChosenLeaf || bestChild, minOpponentId, strictChecks)
         : passVerified))
     );
 

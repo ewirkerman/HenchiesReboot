@@ -5,70 +5,232 @@ export { orderActionsForPop, orderMinActionsForPop } from './heuristics.js';
 export const ACTION_COST_PER_STEP = 0.1;
 export const OPPONENT_STEP_TIEBREAKER = 0.002;
 
+// Step 3 prior propagation & parent-anchor shock verification parameters
+export const ANCESTOR_MIN_PRIOR_WEIGHT = 0.85; // Kept for backwards-compatible imports
+export const ANCESTOR_MIN_PRIOR_SLACK = 8.0;
+export const SHOCK_DROP_THRESHOLD = 20.0;
+
+// Culprit A: Bounded frontier normalization & capped depth tie-breaker
+export const MAX_FRONTIER_EFFECTIVE_SPAN_FLOOR = 15.0;
+export const MAX_FRONTIER_EFFECTIVE_SPAN_CAP = 120.0;
+export const MAX_FRONTIER_DEPTH_PENALTY = 0.025;
+export const MAX_FRONTIER_DEPTH_CAP = 6;
+
+/**
+ * Builds the canonical transposition table key used across `visitedMaxHashes`
+ * in `MoveSimulator`, `MinimaxAI`, and `rebaseSubtreeAsRoot`.
+ */
+export function buildMaxTranspositionKey(state, stateHash = null, _unfair = false) {
+  return stateHash || (state ? hashGameState(state) : null);
+}
+
+/**
+ * Creates a MAX or MIN search tree node with unified rollout and frontier fields.
+ */
 export function createSearchNode({
   type,
   state,
   stateHash = null,
-  staticScore,
+  staticScore = 0,
   parent = null,
   rootMove = null,
   move = null,
   depth = 0,
   oppDepth = 0,
-  usedFreeActions = new Set(),
+  usedFreeActions = null,
   visitedMinHashes = null,
   nonDeterministic = false,
   sampleCount = 1
 }) {
   return {
-    type, // 'MAX' (our turn) | 'MIN' (opponent reply)
+    type,
     state,
     stateHash,
     staticScore,
     minimaxScore: staticScore,
     parent,
+    children: [],
+    passChild: null,
     rootMove,
     move,
     depth,
     oppDepth,
-    usedFreeActions,
-    visitedMinHashes, // Map<stateHash, minOppDepth>
-    nonDeterministic,
-    sampleCount,
-    children: [],
-    passChild: null,
-    minRollouts: null,
+    usedFreeActions: usedFreeActions || new Set(),
     unexploredActions: null,
-    minFrontier: null,
-    totalMinExpansions: 0,
-    expansionsSinceLastDrop: 0,
-    maxOppDepthReached: 0,
     expansions: 0,
-    exhausted: false
+    exhausted: false,
+    nonDeterministic: Boolean(nonDeterministic),
+    sampleCount: sampleCount || 1,
+    deckChanged: false,
+    lastBlockerParentSig: null,
+    visitedMinHashes,
+    minFrontier: [],
+    totalMinExpansions: 0,
+    maxOppDepthReached: 0,
+    minRollouts: null,
+    rolloutStateHash: null,
+    oppStateKey: null
   };
 }
 
 /**
- * A MAX leaf is verified only after both independent opponent rollouts complete.
- * The legacy check-count argument remains accepted but no longer changes this threshold.
+ * Returns true when a `passChild` MIN node has completed both `FULL_FACE` and
+ * `FULL_CONTROL` rollouts against the parent MAX node's current `rolloutStateHash`.
  */
-export function isMaxLeafVerified(leafNode, opponentId, minRequiredChecks = 1) {
-  if (!opponentId) return true;
-  const passMin = leafNode?.passChild;
-  if (!passMin) return false;
-  return Array.isArray(passMin.minRollouts) &&
-    passMin.minRollouts.length === 2 &&
-    passMin.minRollouts.every((rollout) => rollout.complete);
+export function isPassMinComplete(passMin) {
+  if (!passMin || !Array.isArray(passMin.minRollouts) || passMin.minRollouts.length < 2) {
+    return false;
+  }
+  const expectedHash = passMin.rolloutStateHash;
+  let completeCount = 0;
+  for (let i = 0; i < passMin.minRollouts.length; i++) {
+    const rollout = passMin.minRollouts[i];
+    if (!rollout || !rollout.complete || rollout.status === 'stale-state') {
+      return false;
+    }
+    if (expectedHash && rollout.postStateHash && rollout.postStateHash !== expectedHash) {
+      return false;
+    }
+    completeCount++;
+  }
+  return completeCount >= 2;
 }
 
-export function aggregateMinRolloutScore(parentStaticScore, rollouts) {
-  const completed = Array.isArray(rollouts)
-    ? rollouts.filter((rollout) => rollout.complete)
-    : [];
-  if (completed.length === 0) return parentStaticScore;
+/**
+ * Aggregates a MIN node's static handover score with any completed, non-stale
+ * greedy MIN rollouts (`Math.min(staticScore, ...completedRolloutScores)`).
+ */
+export function aggregateMinRolloutScore(staticScore, minRollouts) {
+  let worst = staticScore;
+  if (!Array.isArray(minRollouts)) return worst;
+  for (let i = 0; i < minRollouts.length; i++) {
+    const rollout = minRollouts[i];
+    if (!rollout || !rollout.complete || rollout.status === 'stale-state') continue;
+    if (typeof rollout.score === 'number' && rollout.score < worst) {
+      worst = rollout.score;
+    }
+  }
+  return worst;
+}
 
-  const worstRolloutScore = Math.min(...completed.map((rollout) => rollout.score));
-  return Math.min(parentStaticScore, worstRolloutScore);
+/**
+ * Returns true when a MAX node needs no further MIN verification (no opponent,
+ * terminal +/-99999 static/handover outcome, or both MIN rollouts completed).
+ */
+export function isMaxLeafVerified(maxNode, opponentId, minRequiredChecks = 1) {
+  if (!maxNode) return false;
+  if (!opponentId) return true;
+  if (Math.abs(maxNode.staticScore) >= 90000) return true;
+  const passMin = maxNode.passChild;
+  if (!passMin) return false;
+  if (Math.abs(passMin.staticScore) >= 90000) return true;
+  if (isPassMinComplete(passMin)) return true;
+  if (
+    !Array.isArray(passMin.minRollouts) &&
+    passMin.exhausted &&
+    passMin.minFrontier?.length === 0 &&
+    (passMin.totalMinExpansions >= minRequiredChecks || passMin.totalMinExpansions === 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns the unclamped opponent-impact prior from a verified MAX node to apply
+ * to its unverified descendants, or `null` if the node has not yet completed both
+ * MIN rollouts. Preserves bounded positive handover deltas (e.g. expiring enemy
+ * temporary buffs or ally end-of-turn triggers) so verified parents do not mask
+ * unverified children.
+ */
+export function getNodeVerifiedMinPrior(maxNode) {
+  const passMin = maxNode?.passChild;
+  if (!isPassMinComplete(passMin)) return null;
+  if (Math.abs(maxNode.staticScore) >= 80000) return 0;
+  if (passMin.minimaxScore >= 80000) return 0;
+  if (passMin.minimaxScore <= -80000) {
+    // Terminal lethal on pass: apply a moderate non-cliff prior so unverified
+    // sibling/child lines that might break lethal still surface for verification.
+    return -45;
+  }
+  const rawDelta = passMin.minimaxScore - maxNode.staticScore;
+  if (rawDelta >= 0) {
+    return Math.min(120, rawDelta);
+  }
+  return Math.min(0, rawDelta + ANCESTOR_MIN_PRIOR_SLACK);
+}
+
+/**
+ * Walks up the search tree to find the nearest MIN-verified MAX ancestor's
+ * opponent-impact prior (`0` if no ancestor is verified yet).
+ */
+export function getNearestVerifiedAncestorPrior(maxNode) {
+  let curr = maxNode?.parent || null;
+  while (curr) {
+    if (curr.type === 'MAX') {
+      const prior = getNodeVerifiedMinPrior(curr);
+      if (prior !== null) return prior;
+    }
+    curr = curr.parent;
+  }
+  return 0;
+}
+
+/**
+ * Evaluates a MAX node's score if MAX stops acting at `maxNode` and passes:
+ * - Returns the exact verified post-MIN score when `maxNode.passChild` is complete.
+ * - Otherwise applies `inheritedPrior` (`Delta_MIN + slack` from the nearest verified
+ *   ancestor) bounded by any partially completed rollout on `maxNode.passChild`,
+ *   preventing unverified suffix nodes from masking verified parents in `backpropagate`.
+ */
+export function getMaxNodeStopScore(maxNode, inheritedPrior = undefined) {
+  if (!maxNode) return -Infinity;
+  if (maxNode.staticScore >= 90000) return maxNode.staticScore;
+  const passMin = maxNode.passChild;
+  if (passMin && passMin.staticScore >= 90000) return passMin.staticScore;
+  if (isPassMinComplete(passMin)) {
+    return passMin.minimaxScore;
+  }
+  const prior = inheritedPrior !== undefined
+    ? inheritedPrior
+    : getNearestVerifiedAncestorPrior(maxNode);
+  const priorScore = Math.abs(maxNode.staticScore) >= 80000
+    ? maxNode.staticScore
+    : (maxNode.staticScore + prior);
+  return passMin ? Math.min(passMin.minimaxScore, priorScore) : priorScore;
+}
+
+/**
+ * Bottom-up refreshes `minimaxScore` across `rootMaxNode` and its unverified
+ * descendants whenever `rootMaxNode` completes MIN verification or refines Ply-1
+ * static scores. Short-circuits at already-verified descendant subtrees because
+ * they already define their own `Delta_MIN` prior for their children.
+ */
+export function recomputeMaxSubtreeScores(rootMaxNode, inheritedPrior = undefined) {
+  if (!rootMaxNode || rootMaxNode.type !== 'MAX') return -Infinity;
+  const startPrior = inheritedPrior !== undefined
+    ? inheritedPrior
+    : getNearestVerifiedAncestorPrior(rootMaxNode);
+
+  const visit = (node, activePrior, isEntry) => {
+    if (!isEntry && isPassMinComplete(node.passChild)) {
+      return node.minimaxScore;
+    }
+
+    const ownPrior = getNodeVerifiedMinPrior(node);
+    const nextPrior = ownPrior !== null ? ownPrior : activePrior;
+    let best = getMaxNodeStopScore(node, activePrior);
+
+    for (let i = 0; i < node.children.length; i++) {
+      const childScore = visit(node.children[i], nextPrior, false);
+      if (childScore > best) best = childScore;
+    }
+
+    node.minimaxScore = best;
+    return best;
+  };
+
+  return visit(rootMaxNode, startPrior, true);
 }
 
 /**
@@ -126,6 +288,13 @@ export function recomputeMinSubtree(
   minNode.depth = newDepth;
   minNode.rootMove = rootMove;
 
+  // Shift `minNode.staticScore` by the rebased MAX step-cost offset without
+  // overwriting `oppDepth === 0`'s evaluated post-handover `oppState` score
+  // (or terminal +/-99999 handover outcomes) with `parentStaticScore`.
+  if (depthShift !== 0 && Math.abs(minNode.staticScore) < 80000) {
+    minNode.staticScore += ACTION_COST_PER_STEP * depthShift;
+  }
+
   const rolloutIdentityMismatch = Array.isArray(minNode.minRollouts) &&
     (
       !minNode.rolloutStateHash ||
@@ -134,17 +303,11 @@ export function recomputeMinSubtree(
   if (rolloutIdentityMismatch) {
     minNode.minRollouts = null;
     minNode.totalMinExpansions = 0;
-    minNode.minimaxScore = parentStaticScore;
+    minNode.minimaxScore = minNode.staticScore;
     minNode.exhausted = false;
     minNode.minFrontier = [minNode];
   }
   if (rolloutStateHash) minNode.rolloutStateHash = rolloutStateHash;
-
-  if (minNode.oppDepth === 0) {
-    minNode.staticScore = parentStaticScore;
-  } else if (depthShift !== 0 && Math.abs(minNode.staticScore) < 80000) {
-    minNode.staticScore += ACTION_COST_PER_STEP * depthShift;
-  }
 
   if (depthShift !== 0 && Array.isArray(minNode.minRollouts)) {
     for (const rollout of minNode.minRollouts) {
@@ -159,13 +322,16 @@ export function recomputeMinSubtree(
     }
   }
 
-  if (Array.isArray(minNode.minRollouts) && minNode.minRollouts.length === 2 &&
-    minNode.minRollouts.every((rollout) => rollout.complete)) {
-    minNode.minimaxScore = aggregateMinRolloutScore(parentStaticScore, minNode.minRollouts);
-    return minNode.minimaxScore;
+  if (Array.isArray(minNode.minRollouts) && minNode.minRollouts.length > 0) {
+    minNode.minimaxScore = aggregateMinRolloutScore(minNode.staticScore, minNode.minRollouts);
+    if (isPassMinComplete(minNode)) {
+      return minNode.minimaxScore;
+    }
   }
 
-  let worst = minNode.staticScore;
+  let worst = Array.isArray(minNode.minRollouts) && minNode.minRollouts.length > 0
+    ? minNode.minimaxScore
+    : minNode.staticScore;
   for (const child of minNode.children) {
     const childScore = recomputeMinSubtree(child, newDepth, parentStaticScore, rootMove, depthShift);
     if (childScore < worst) worst = childScore;
@@ -177,14 +343,23 @@ export function recomputeMinSubtree(
 
 /**
  * Rebases a cached child subtree as the new depth-0 root for the next action in the same turn,
- * shifting step-cost offsets cleanly and rebuilding `visitedMaxHashes` (`Map<hash, minDepth>`)
- * and `maxFrontier`.
+ * shifting step-cost offsets cleanly, propagating verified ancestor priors to unverified nodes,
+ * and rebuilding `visitedMaxHashes` (`Map<hash, minDepth>`) and `maxFrontier`.
+ *
+ * When `allowSingleSampleTranspositions` is true (e.g. `UNFAIR` mode where deck order and
+ * PRNG trajectories are single-sample deterministic), single-sample nodes still populate
+ * `visitedMaxHashes` even after deck draws (`Whee`, `Dividends`, `Disenchanted Offering`).
  */
-export function rebaseSubtreeAsRoot(newRoot, safetyMaxPlies = 64) {
+export function rebaseSubtreeAsRoot(
+  newRoot,
+  safetyMaxPlies = 64,
+  allowSingleSampleTranspositions = false
+) {
   const depthShift = newRoot.depth;
   newRoot.parent = null;
   newRoot.rootMove = null;
   newRoot.move = null;
+  newRoot.lastBlockerParentSig = null;
 
   const visitedMaxHashes = new Map();
   const maxFrontier = [];
@@ -193,7 +368,7 @@ export function rebaseSubtreeAsRoot(newRoot, safetyMaxPlies = 64) {
   let maxDepthReached = 1;
   let maxOppDepthReached = 0;
 
-  const rebaseMaxRec = (node, topLevelRootMove) => {
+  const rebaseMaxRec = (node, topLevelRootMove, inheritedPrior) => {
     node.depth = Math.max(0, node.depth - depthShift);
     node.rootMove = topLevelRootMove;
 
@@ -203,7 +378,10 @@ export function rebaseSubtreeAsRoot(newRoot, safetyMaxPlies = 64) {
 
     const hash = node.stateHash || (node.state ? hashGameState(node.state) : null);
     node.stateHash = hash;
-    if (hash && !node.nonDeterministic) {
+    const canTrackTransposition =
+      !node.nonDeterministic ||
+      (allowSingleSampleTranspositions && (node.sampleCount || 1) <= 1);
+    if (hash && canTrackTransposition) {
       const prevDepth = visitedMaxHashes.get(hash);
       if (prevDepth === undefined || node.depth < prevDepth) {
         visitedMaxHashes.set(hash, node.depth);
@@ -222,9 +400,18 @@ export function rebaseSubtreeAsRoot(newRoot, safetyMaxPlies = 64) {
       }
     }
 
-    let best = node.staticScore;
+    if (
+      node.passChild &&
+      node.passChild.rolloutStateHash &&
+      hash &&
+      node.passChild.rolloutStateHash !== hash
+    ) {
+      // Parent MAX board state changed; discard stale passChild so oppState is regenerated cleanly.
+      node.passChild = null;
+    }
+
     if (node.passChild) {
-      const passScore = recomputeMinSubtree(
+      recomputeMinSubtree(
         node.passChild,
         node.depth,
         node.staticScore,
@@ -237,12 +424,15 @@ export function rebaseSubtreeAsRoot(newRoot, safetyMaxPlies = 64) {
       if (node.passChild.maxOppDepthReached > maxOppDepthReached) {
         maxOppDepthReached = node.passChild.maxOppDepthReached;
       }
-      best = passScore;
     }
+
+    const ownPrior = getNodeVerifiedMinPrior(node);
+    const nextPrior = ownPrior !== null ? ownPrior : inheritedPrior;
+    let best = getMaxNodeStopScore(node, inheritedPrior);
 
     for (const child of node.children) {
       const nextRootMove = node.depth === 0 ? child.move : topLevelRootMove;
-      const childScore = rebaseMaxRec(child, nextRootMove);
+      const childScore = rebaseMaxRec(child, nextRootMove, nextPrior);
       if (childScore > best) best = childScore;
     }
 
@@ -250,7 +440,7 @@ export function rebaseSubtreeAsRoot(newRoot, safetyMaxPlies = 64) {
     return best;
   };
 
-  rebaseMaxRec(newRoot, null);
+  rebaseMaxRec(newRoot, null, 0);
 
   return {
     visitedMaxHashes,
@@ -276,14 +466,13 @@ export function backpropagate(startNode) {
   let curr = startNode;
   while (curr) {
     if (curr.type === 'MAX') {
-      let best = curr.passChild ? curr.passChild.minimaxScore : curr.staticScore;
+      let best = getMaxNodeStopScore(curr);
       for (const child of curr.children) {
         if (child.minimaxScore > best) best = child.minimaxScore;
       }
       curr.minimaxScore = best;
     } else {
-      if (Array.isArray(curr.minRollouts) && curr.minRollouts.length === 2 &&
-        curr.minRollouts.every((rollout) => rollout.complete)) {
+      if (Array.isArray(curr.minRollouts) && curr.minRollouts.length > 0) {
         curr.minimaxScore = aggregateMinRolloutScore(curr.staticScore, curr.minRollouts);
       } else {
         let worst = curr.staticScore;
@@ -310,9 +499,23 @@ function compactSwapRemove(arr, idx) {
   arr.pop();
 }
 
+/**
+ * Selects the highest-priority expandable MAX node from `maxFrontier`.
+ *
+ * - Anchors score normalization to `maxScore` using a bounded effective span
+ *   (`[15, 120]`) so extreme negative blunder leaves (e.g. `-350` self-sacrifices)
+ *   never flatten score discrimination among real top contenders.
+ * - Uses a capped depth tie-breaker (`0.025 * min(depth, 6)`, max `0.15`) since
+ *   `ACTION_COST_PER_STEP` is already priced into `staticScore`/`minimaxScore`,
+ *   preventing MAX from abandoning deep PV continuations (`d5–d10`) to lawnmower
+ *   bottom-ranked moves on shallow `d1–d3` nodes.
+ */
 export function pickBestMaxNode(maxFrontier, activeMaxDepth, expansionDecay = 0.25) {
   let minScore = Infinity;
   let maxScore = -Infinity;
+  let minStatic = Infinity;
+  let maxStatic = -Infinity;
+  let nonTerminalCount = 0;
   let hasDepthDeferred = false;
 
   for (let i = maxFrontier.length - 1; i >= 0; i--) {
@@ -326,11 +529,22 @@ export function pickBestMaxNode(maxFrontier, activeMaxDepth, expansionDecay = 0.
       hasDepthDeferred = true;
       continue;
     }
-    if (node.minimaxScore < minScore) minScore = node.minimaxScore;
-    if (node.minimaxScore > maxScore) maxScore = node.minimaxScore;
+    if (node.staticScore < minStatic) minStatic = node.staticScore;
+    if (node.staticScore > maxStatic) maxStatic = node.staticScore;
+    // Exclude terminal +/-99999 outliers from span calculation.
+    if (node.minimaxScore > -80000 && node.minimaxScore < 80000) {
+      nonTerminalCount++;
+      if (node.minimaxScore < minScore) minScore = node.minimaxScore;
+      if (node.minimaxScore > maxScore) maxScore = node.minimaxScore;
+    }
   }
 
-  const span = Math.max(1, maxScore - minScore);
+  const useStaticFallback = nonTerminalCount === 0;
+  const rawSpan = useStaticFallback ? (maxStatic - minStatic) : (maxScore - minScore);
+  const effectiveSpan = Math.max(
+    MAX_FRONTIER_EFFECTIVE_SPAN_FLOOR,
+    Math.min(Number.isFinite(rawSpan) && rawSpan > 0 ? rawSpan : MAX_FRONTIER_EFFECTIVE_SPAN_FLOOR, MAX_FRONTIER_EFFECTIVE_SPAN_CAP)
+  );
   const halfSat = 1 / Math.max(0.05, expansionDecay);
   let bestNode = null;
   let bestPriority = -Infinity;
@@ -338,9 +552,22 @@ export function pickBestMaxNode(maxFrontier, activeMaxDepth, expansionDecay = 0.
   for (let i = 0; i < maxFrontier.length; i++) {
     const node = maxFrontier[i];
     if (node.depth >= activeMaxDepth) continue;
-    const norm = (node.minimaxScore - minScore) / span;
+
+    let norm;
+    if (useStaticFallback) {
+      const deficit = (maxStatic - node.staticScore) / effectiveSpan;
+      norm = Math.max(-1.5, Math.min(1.25, 1 - deficit));
+    } else if (node.minimaxScore <= -80000) {
+      norm = -1.5;
+    } else {
+      const deficit = (maxScore - node.minimaxScore) / effectiveSpan;
+      norm = Math.max(-1.25, Math.min(1.25, 1 - deficit));
+    }
+
     const expPenalty = node.expansions / (node.expansions + halfSat);
-    const priority = norm - expPenalty - (node.depth * 0.08);
+    const depthPenalty = Math.min(node.depth, MAX_FRONTIER_DEPTH_CAP) * MAX_FRONTIER_DEPTH_PENALTY;
+    const priority = norm - expPenalty - depthPenalty;
+
     if (priority > bestPriority) {
       bestPriority = priority;
       bestNode = node;
@@ -352,12 +579,12 @@ export function pickBestMaxNode(maxFrontier, activeMaxDepth, expansionDecay = 0.
 
 /**
  * Walks down from a MAX node to the specific MAX leaf currently responsible
- * for its `minimaxScore`.
+ * for its `minimaxScore` (accounting for verified pass scores and ancestor priors).
  */
 export function findCurrentWinningMaxLeaf(startMaxNode) {
   let curr = startMaxNode;
   while (curr && curr.children.length > 0) {
-    const passScore = curr.passChild ? curr.passChild.minimaxScore : curr.staticScore;
+    const passScore = getMaxNodeStopScore(curr);
     let bestChild = null;
     let bestChildScore = -Infinity;
 
@@ -374,6 +601,37 @@ export function findCurrentWinningMaxLeaf(startMaxNode) {
     curr = bestChild;
   }
   return curr;
+}
+
+/**
+ * Picks the next MAX node to MIN-verify when `winningLeaf` is unverified.
+ * If an unverified ancestor along `winningLeaf`'s path already has a verified
+ * child that suffered a large unexpected drop (`< inheritedPrior - SHOCK_DROP_THRESHOLD`),
+ * verifies the shallowest such ancestor directly so self-destructive subtrees
+ * quench in O(depth) rollouts without risking heuristic false-pruning.
+ */
+export function selectMinVerificationTarget(winningLeaf, opponentId, minRequiredChecks = 1) {
+  if (!winningLeaf) return null;
+
+  let target = winningLeaf;
+  let curr = winningLeaf.parent;
+
+  while (curr && curr.type === 'MAX' && curr.depth > 0) {
+    if (isMaxLeafVerified(curr, opponentId, minRequiredChecks)) {
+      break;
+    }
+    const inheritedPrior = getNearestVerifiedAncestorPrior(curr);
+    const hasShockedVerifiedChild = curr.children.some((child) => {
+      const childPrior = getNodeVerifiedMinPrior(child);
+      return childPrior !== null && childPrior < (inheritedPrior - SHOCK_DROP_THRESHOLD);
+    });
+    if (hasShockedVerifiedChild) {
+      target = curr;
+    }
+    curr = curr.parent;
+  }
+
+  return target;
 }
 
 export function summarizeMaxSubtree(rootChildNode) {
@@ -432,7 +690,7 @@ export function extractPrincipalVariation(startMaxNode, targetLeaf = null) {
     }
 
     while (currMax.children.length > 0) {
-      const passScore = currMax.passChild ? currMax.passChild.minimaxScore : currMax.staticScore;
+      const passScore = getMaxNodeStopScore(currMax);
       let bestChild = null;
       let bestChildScore = -Infinity;
 

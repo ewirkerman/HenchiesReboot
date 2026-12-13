@@ -18,6 +18,7 @@ const DETAIL_DISPLAY_NAMES = {
   hpDiff: 'Avatar Health',
   handAdvantage: 'Hand Advantage',
   boardAdvantage: 'Board Presence',
+  equatorAdvantage: 'Equator Control',
   threatAndDefense: 'Threat/Bodyguard',
   resourceAdvantage: 'Resources'
 };
@@ -30,15 +31,18 @@ const NON_SCALAR_DETAIL_KEYS = new Set([
 
 const UNIT_STAT_KEYS = [
   'Offense',
+  'Retaliation',
   'Abilities',
   'Health',
   'Armor',
-  'Attachments',
   'Readiness',
   'Position',
   'AliveBonus'
 ];
 
+/**
+ * Formats a human-readable summary of a candidate move option against `simState`.
+ */
 export function formatMoveDescription(simState, option, resolvedEntity = null) {
   const { action, targetId, targetLine } = option;
   let actionName = action.abilityName || action.name || action.abilityId || action.type;
@@ -79,6 +83,10 @@ function formatStepSequence(steps, emptyFallback = 'PASS', fallbackState = null)
     .join(' -> ');
 }
 
+/**
+ * Formats the opponent's paired greedy MIN rollouts (`FULL_FACE` and `FULL_CONTROL`)
+ * and worst-case score impact at the end of a MAX line.
+ */
 export function formatExpectedMinReply(endMaxNode) {
   const leafPass = endMaxNode?.passChild;
   if (!leafPass) return '(not MIN-tested)';
@@ -249,7 +257,9 @@ function logUnitBreakdown(nextDetails, baseDetails, headerLine, itemPrefix) {
 /**
  * Resolves the state representing the end outcome of a MAX line:
  * uses the worst completed MIN rollout's `endState` only when both rollouts
- * are complete (matching `isMaxLeafVerified`), otherwise falls back to MAX state.
+ * are complete (matching `isMaxLeafVerified`), breaking score ties in favor
+ * of rollouts that captured a concrete `endState` (e.g. `FULL_FACE` when
+ * `FULL_CONTROL` was `skipped-face-lethal`).
  */
 function getLineOutcome(maxNode) {
   const rollouts = maxNode?.passChild?.minRollouts;
@@ -260,7 +270,11 @@ function getLineOutcome(maxNode) {
   ) {
     const worst = rollouts
       .slice()
-      .sort((a, b) => a.score - b.score)[0];
+      .sort(
+        (a, b) =>
+          (a.score - b.score) ||
+          (Number(Boolean(b.endState)) - Number(Boolean(a.endState)))
+      )[0];
     if (worst?.endState) {
       return { state: worst.endState, label: 'post-MIN', verified: true };
     }
@@ -371,6 +385,10 @@ function logUntakenMaxLinesComparison({
   });
 }
 
+/**
+ * Logs search timing, MAX/MIN expansion counts, MAX & MIN cache hits,
+ * RNG diagnostics, top root candidates, and principal variation details.
+ */
 export function logSearchTelemetry({
   simState,
   rootNode,
@@ -395,7 +413,8 @@ export function logSearchTelemetry({
     console.log(
       `[MinimaxAI] Nodes: MAX +${stats.maxExpanded} (depth ${stats.maxDepthReached}) | ` +
       `MIN +${stats.minExpanded} (oppDepth ${stats.maxOppDepthReached}) | ` +
-      `Cache hits: ${stats.cacheHits} | TreeReuse: ${stats.reuseStatus}` +
+      `Cache hits: ${stats.cacheHits} (MIN: ${stats.minCacheHits || 0}) | TreeReuse: ${stats.reuseStatus}` +
+      (stats.blockerChainPruned > 0 ? ` | BlockerOrderPruned: ${stats.blockerChainPruned}` : '') +
       (stats.rngSamplesRun > 0 ? ` | RNG samples: ${stats.rngSamplesRun}` : '') +
       (stats.deterministicFlagCount > 0 ? ` | UndoFlags (no-rng): ${stats.deterministicFlagCount}` : '')
     );
@@ -487,6 +506,9 @@ export function logSearchTelemetry({
   }
 }
 
+/**
+ * Logs the chosen root move along with its immediate 1-ply heuristic breakdown.
+ */
 export function logChosenMove({
   simState,
   bestOption,
@@ -586,6 +608,10 @@ function collectOwnedEntities(state, playerId) {
   return entities;
 }
 
+/**
+ * Audits all owned entities when the AI decides to PASS, explaining why each
+ * entity either had no legal actions or produced lower scores than passing.
+ */
 export function logPassAnalysis({
   state,
   simState,

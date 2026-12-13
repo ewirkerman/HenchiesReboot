@@ -346,7 +346,7 @@ function renderEquator(equatorItems) {
             abilityUses: activeState?.abilityUses || {}
         });
 
-        let attachmentsHtml = renderAttachmentsRecursive(item.attachments, 'equator', 'equator', false);
+        const attachmentsHtml = renderAttachmentsRecursive(item.attachments, 'equator', 'equator', false);
 
         return `
         <div class="unit-stack group">
@@ -467,7 +467,7 @@ function renderPlayerBattlelines(player, prefix) {
                 abilityUses: activeState?.abilityUses || {}
             });
 
-            let attachmentsHtml = renderAttachmentsRecursive(u.attachments, prefix, line, isLocalPlayer);
+            const attachmentsHtml = renderAttachmentsRecursive(u.attachments, prefix, line, isLocalPlayer);
 
             return `<div class="unit-stack group"><div class="unit-stack-host">${hostHtml}</div>${attachmentsHtml}</div>`;
         }).join('');
@@ -534,10 +534,10 @@ function renderHand(handCards) {
         });
 
         const baseDrop = 85;
-        let dynamicMarginStyle = idx > 0 ? `margin-left: -${overlap}px;` : '';
+        const dynamicMarginStyle = idx > 0 ? `margin-left: -${overlap}px;` : '';
         const isFocused = isCasting || isSelected || isForceHover;
-        let wrapperZ = isFocused ? 110 : (10 + idx);
-        let transformStyle = isFocused ? `transform: translateY(-40px) scale(1.15); z-index: ${wrapperZ}; ${dynamicMarginStyle}` : `transform: translateY(${baseDrop}px) scale(0.95); z-index: ${wrapperZ}; ${dynamicMarginStyle}`;
+        const wrapperZ = isFocused ? 110 : (10 + idx);
+        const transformStyle = isFocused ? `transform: translateY(40px) scale(1.15); z-index: ${wrapperZ}; ${dynamicMarginStyle}` : `transform: translateY(${baseDrop}px) scale(0.95); z-index: ${wrapperZ}; ${dynamicMarginStyle}`;
 
         let wrapperClass = `relative pointer-events-auto transition-all duration-300 ease-out origin-bottom cursor-pointer`;
         if (!isTargetingMode || isTargetable) wrapperClass += ' hover:z-[100]';
