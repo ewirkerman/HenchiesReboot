@@ -6,11 +6,13 @@
 
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js';
 import {
-    getFirestore, doc, setDoc, getDoc, onSnapshot, updateDoc, arrayUnion, collection, getDocs, addDoc, deleteDoc, query, where, runTransaction
+    getFirestore, doc, setDoc, getDoc, onSnapshot, updateDoc, arrayUnion, collection, getDocs, addDoc, deleteDoc, query, where, runTransaction, writeBatch, limit, startAfter
 } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js';
 import { getStorage, ref, uploadBytes, getDownloadURL } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-storage.js';
 import {
-    getAuth, signInAnonymously, onAuthStateChanged, GoogleAuthProvider, signInWithCredential
+    getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithCredential,
+    createUserWithEmailAndPassword, signInWithEmailAndPassword, sendEmailVerification,
+    sendPasswordResetEmail, signOut, setPersistence, browserLocalPersistence, browserSessionPersistence
 } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js';
 // NEW: Imported getToken and onMessage for profile.js notification refactor
 import { getMessaging, getToken, onMessage } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-messaging.js';
@@ -40,7 +42,6 @@ const memoryCache = {
 
 let authResolved = false;
 let authWaiters = [];
-let anonymousSignInStarted = false;
 const resolveAuth = () => {
     console.log("[DIAGNOSTIC] resolveAuth called. isFirebaseOnline:", isFirebaseOnline, "authReady:", authReady);
     authResolved = true;
@@ -71,21 +72,7 @@ try {
             resolveAuth();
         } else {
             authReady = false;
-            if (window.location.pathname.endsWith('/login.html')) {
-                resolveAuth();
-            } else if (!anonymousSignInStarted) {
-                anonymousSignInStarted = true;
-                console.log("[DIAGNOSTIC] Attempting signInAnonymously...");
-                signInAnonymously(auth)
-                    .then((cred) => {
-                        console.log("[DIAGNOSTIC] 🤫 Signed in anonymously. UID:", cred.user.uid);
-                    })
-                    .catch((error) => {
-                        console.error("[DIAGNOSTIC] Auth Error:", error.code, error.message);
-                        isFirebaseOnline = false;
-                        resolveAuth();
-                    });
-            }
+            resolveAuth();
         }
     });
 
@@ -121,12 +108,16 @@ const isReadyForDB = () => {
 // ---------------------------------------------------------------------------
 
 export async function createGameRoom(gameId, state) {
+    const currentUid = auth?.currentUser?.uid;
     const payload = removeUndefinedFields({
         gameId,
         status: state.status,
         isOpen: true,
         participants: [state.players.player1.name],
+        participantUids: currentUid ? [currentUid] : [],
+        playerUids: currentUid ? { player1: currentUid } : {},
         viewedCompletedBy: [],
+        viewedCompletedByUids: [],
         turnNumber: state.turnNumber,
         activePlayerId: state.activePlayerId,
         turnPhase: state.turnPhase,
@@ -177,6 +168,7 @@ export async function createGameRoom(gameId, state) {
 
 export async function pushActionToLog(gameId, actionPayload, updatedTurnStartState, currentHistoryLog) {
     console.log(`[DIAGNOSTIC] pushActionToLog triggered for room ${gameId}. Action type:`, actionPayload?.type);
+    const currentUid = auth?.currentUser?.uid;
     if (gameId.startsWith('TEST_')) {
         const existing = localStorage.getItem(`henchies_game_${gameId}`);
         if (existing) {
@@ -196,6 +188,12 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
                 data.isOpen = false;
                 if (!data.participants) data.participants = [];
                 if (!data.participants.includes(actionPayload.playerName)) data.participants.push(actionPayload.playerName);
+                if (currentUid) {
+                    if (!Array.isArray(data.participantUids)) data.participantUids = [];
+                    if (!data.participantUids.includes(currentUid)) data.participantUids.push(currentUid);
+                    if (!data.playerUids) data.playerUids = {};
+                    data.playerUids.player2 = currentUid;
+                }
             }
             if (actionPayload.type === 'FORFEIT') {
                 data.status = 'finished';
@@ -203,6 +201,12 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
                     if (!Array.isArray(data.viewedCompletedBy)) data.viewedCompletedBy = [];
                     if (!data.viewedCompletedBy.includes(actionPayload.playerName)) {
                         data.viewedCompletedBy.push(actionPayload.playerName);
+                    }
+                }
+                if (currentUid) {
+                    if (!Array.isArray(data.viewedCompletedByUids)) data.viewedCompletedByUids = [];
+                    if (!data.viewedCompletedByUids.includes(currentUid)) {
+                        data.viewedCompletedByUids.push(currentUid);
                     }
                 }
             }
@@ -229,6 +233,7 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
         const updateData = {
             updatedAt: Date.now()
         };
+        if (currentUid) updateData.participantUids = arrayUnion(currentUid);
 
         // Fix: Reset the log array at the start of a new turn in Firebase
         if (firestoreActionPayload.type === 'END_TURN' || firestoreActionPayload.type === 'PLAYER_JOINED') {
@@ -241,6 +246,10 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
         if (updatedTurnStartState) updateData.turn_start_state = updatedTurnStartState;
         if (firestoreActionPayload.type === 'PLAYER_JOINED') {
             updateData.isOpen = false;
+            if (currentUid) {
+                updateData.participantUids = arrayUnion(currentUid);
+                updateData.playerUids = { player2: currentUid };
+            }
             if (firestoreActionPayload.playerName !== undefined) {
                 updateData.participants = arrayUnion(firestoreActionPayload.playerName);
             }
@@ -251,6 +260,7 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
             if (firestoreActionPayload.playerName) {
                 updateData.viewedCompletedBy = arrayUnion(firestoreActionPayload.playerName);
             }
+            if (currentUid) updateData.viewedCompletedByUids = arrayUnion(currentUid);
         }
 
         console.log(`[DIAGNOSTIC] Executing Firestore setDoc for game ${gameId}...`, updateData);
@@ -276,10 +286,12 @@ export async function markCompletedGameViewed(gameId, username, completionMeta =
     if (!(await isReadyForDB())) return false;
 
     try {
+        const currentUid = auth?.currentUser?.uid;
         const updateData = {
             status: 'finished',
             viewedCompletedBy: arrayUnion(username)
         };
+        if (currentUid) updateData.viewedCompletedByUids = arrayUnion(currentUid);
         if (completionMeta.winner) {
             updateData.winner = completionMeta.winner;
         }
@@ -568,22 +580,51 @@ export async function uploadCardArt(file) {
 // CUSTOM DECKS CATALOG (DECKBUILDER)
 // =====================================
 
+async function getUserDeckDocuments(username, ownerUid) {
+    const [ownedSnapshot, usernameSnapshot] = await Promise.all([
+        ownerUid
+            ? getDocs(query(collection(db, "custom_decks"), where("ownerUid", "==", ownerUid)))
+            : Promise.resolve(null),
+        username
+            ? getDocs(query(collection(db, "custom_decks"), where("username", "==", username)))
+            : Promise.resolve(null)
+    ]);
+
+    const documents = new Map();
+    usernameSnapshot?.forEach(docSnap => {
+        const data = docSnap.data();
+        if (!ownerUid || !data.ownerUid || data.ownerUid === ownerUid) {
+            documents.set(docSnap.id, docSnap);
+        }
+    });
+    ownedSnapshot?.forEach(docSnap => documents.set(docSnap.id, docSnap));
+    return [...documents.values()];
+}
+
+function getDeckDocumentId(owner, deckName) {
+    return `${owner}_${deckName}`.replace(/[^a-zA-Z0-9_]/g, '_');
+}
+
 export async function fetchUserDecks(username, forceRefresh = false) {
-    const localData = JSON.parse(localStorage.getItem(`henchies_decks_${username}`) || 'null');
+    const ownerUid = auth?.currentUser?.uid || '';
+    const ownerKey = ownerUid || username;
+    const localData = JSON.parse(
+        localStorage.getItem(`henchies_decks_${ownerKey}`) ||
+        localStorage.getItem(`henchies_decks_${username}`) ||
+        'null'
+    );
 
     if (await isReadyForDB()) {
         try {
             console.log(`[FIREBASE] ☁️ Fetching DECKS for ${username} from Cloud...`);
-            const q = query(collection(db, "custom_decks"), where("username", "==", username));
-            const qSnapshot = await getDocs(q);
-
             const userDecks = {};
-            qSnapshot.forEach((docSnap) => {
+            const documents = await getUserDeckDocuments(username, ownerUid);
+            documents.forEach((docSnap) => {
                 const data = docSnap.data();
-                userDecks[data.deckName] = data;
+                if (data.deckName) userDecks[data.deckName] = data;
             });
-            memoryCache.decks[username] = userDecks;
-            localStorage.setItem(`henchies_decks_${username}`, JSON.stringify(userDecks));
+            memoryCache.decks[ownerKey] = userDecks;
+            localStorage.setItem(`henchies_decks_${ownerKey}`, JSON.stringify(userDecks));
             return userDecks;
         } catch (e) {
             console.error("Error fetching decks:", e);
@@ -592,24 +633,32 @@ export async function fetchUserDecks(username, forceRefresh = false) {
     }
 
     console.log(`[FIREBASE] 💾 Loading DECKS for ${username} from LocalStorage cache (offline fallback).`);
-    memoryCache.decks[username] = localData || {};
-    return memoryCache.decks[username];
+    memoryCache.decks[ownerKey] = localData || {};
+    return memoryCache.decks[ownerKey];
 }
 
 export async function saveDeckToCatalog(username, deckName, deckData) {
     try {
-        const deckId = `${username}_${deckName}`.replace(/[^a-zA-Z0-9_]/g, '_');
+        const ownerUid = auth?.currentUser?.uid || '';
+        const ownerKey = ownerUid || username;
+        const documents = await getUserDeckDocuments(username, ownerUid);
+        const existingDeck = documents.find(
+            docSnap => docSnap.data().ownerUid === ownerUid && docSnap.data().deckName === deckName
+        ) || documents.find(docSnap => docSnap.data().deckName === deckName);
+        const deckRef = existingDeck?.ref ||
+            doc(db, "custom_decks", getDeckDocumentId(ownerKey, deckName));
         const payload = {
             username,
             deckName,
             deckData,
-            updatedAt: Date.now()
+            updatedAt: Date.now(),
+            ...(ownerUid ? { ownerUid } : {})
         };
-        await setDoc(doc(db, "custom_decks", deckId), payload);
+        await setDoc(deckRef, payload);
 
-        if (!memoryCache.decks[username]) memoryCache.decks[username] = {};
-        memoryCache.decks[username][deckName] = payload;
-        localStorage.setItem(`henchies_decks_${username}`, JSON.stringify(memoryCache.decks[username]));
+        if (!memoryCache.decks[ownerKey]) memoryCache.decks[ownerKey] = {};
+        memoryCache.decks[ownerKey][deckName] = payload;
+        localStorage.setItem(`henchies_decks_${ownerKey}`, JSON.stringify(memoryCache.decks[ownerKey]));
 
         return true;
     } catch (e) {
@@ -620,12 +669,19 @@ export async function saveDeckToCatalog(username, deckName, deckData) {
 
 export async function deleteDeckFromCatalog(username, deckName) {
     try {
-        const deckId = `${username}_${deckName}`.replace(/[^a-zA-Z0-9_]/g, '_');
-        await deleteDoc(doc(db, "custom_decks", deckId));
+        const ownerUid = auth?.currentUser?.uid || '';
+        const ownerKey = ownerUid || username;
+        const documents = await getUserDeckDocuments(username, ownerUid);
+        const matchingDocuments = documents.filter(docSnap => docSnap.data().deckName === deckName);
+        if (matchingDocuments.length > 0) {
+            await Promise.all(matchingDocuments.map(docSnap => deleteDoc(docSnap.ref)));
+        } else {
+            await deleteDoc(doc(db, "custom_decks", getDeckDocumentId(ownerKey, deckName)));
+        }
 
-        if (memoryCache.decks[username]) {
-            delete memoryCache.decks[username][deckName];
-            localStorage.setItem(`henchies_decks_${username}`, JSON.stringify(memoryCache.decks[username]));
+        if (memoryCache.decks[ownerKey]) {
+            delete memoryCache.decks[ownerKey][deckName];
+            localStorage.setItem(`henchies_decks_${ownerKey}`, JSON.stringify(memoryCache.decks[ownerKey]));
         }
 
         return true;
@@ -642,11 +698,15 @@ export async function deleteDeckFromCatalog(username, deckName) {
 export async function findOpenQueueRoom(username) {
     if (await isReadyForDB()) {
         try {
+            const currentUid = auth?.currentUser?.uid;
             const qOpen = query(collection(db, "games"), where("isOpen", "==", true), where("status", "==", "active"));
             const snapshot = await getDocs(qOpen);
             for (const docSnap of snapshot.docs) {
                 const data = docSnap.data();
-                if (!data.participants.includes(username)) {
+                if (
+                    !(Array.isArray(data.participantUids) && data.participantUids.includes(currentUid)) &&
+                    !(Array.isArray(data.participants) && data.participants.includes(username))
+                ) {
                     return data.gameId;
                 }
             }
@@ -699,20 +759,54 @@ export async function subscribeToUserInvites(username, callback) {
 
 export async function subscribeToActiveMatches(username, callback) {
     if (await isReadyForDB()) {
-        const q = query(collection(db, "games"), where("participants", "array-contains", username));
-        return onSnapshot(q, (snapshot) => {
-            const matches = [];
-            snapshot.forEach(docSnap => {
-                const data = docSnap.data();
-                const viewedBy = Array.isArray(data.viewedCompletedBy) ? data.viewedCompletedBy : [];
-                // Keep active matches AND completed matches that this user hasn't viewed yet
-                if (data.status === 'finished' && viewedBy.includes(username)) {
-                    return;
-                }
-                matches.push(normalizeGameRoom(data, docSnap.id));
+        const currentUid = auth?.currentUser?.uid;
+        const matchesByUid = new Map();
+        const matchesByUsername = new Map();
+        const emitMatches = () => {
+            const uniqueMatches = new Map([...matchesByUsername, ...matchesByUid]);
+            const matches = [...uniqueMatches.values()].filter(data => {
+                const viewedByUsername = Array.isArray(data.viewedCompletedBy) &&
+                    data.viewedCompletedBy.includes(username);
+                const viewedByUid = currentUid &&
+                    Array.isArray(data.viewedCompletedByUids) &&
+                    data.viewedCompletedByUids.includes(currentUid);
+                return data.status !== 'finished' || (!viewedByUsername && !viewedByUid);
             });
             callback(matches);
-        }, (err) => console.error("Active matches subscription error:", err));
+        };
+        const subscriptions = [];
+        const updateMatches = (target, snapshot) => {
+            target.clear();
+            snapshot.forEach(docSnap => {
+                target.set(docSnap.id, normalizeGameRoom(docSnap.data(), docSnap.id));
+            });
+            emitMatches();
+        };
+
+        if (currentUid) {
+            const uidQuery = query(
+                collection(db, "games"),
+                where("participantUids", "array-contains", currentUid)
+            );
+            subscriptions.push(onSnapshot(
+                uidQuery,
+                snapshot => updateMatches(matchesByUid, snapshot),
+                err => console.error("Active match UID subscription error:", err)
+            ));
+        }
+        if (username) {
+            const usernameQuery = query(
+                collection(db, "games"),
+                where("participants", "array-contains", username)
+            );
+            subscriptions.push(onSnapshot(
+                usernameQuery,
+                snapshot => updateMatches(matchesByUsername, snapshot),
+                err => console.error("Legacy active match subscription error:", err)
+            ));
+        }
+
+        return () => subscriptions.forEach(unsubscribe => unsubscribe());
     }
     return () => { };
 }
@@ -797,6 +891,50 @@ export async function signInWithGoogleIdToken(idToken) {
     return signInWithCredential(auth, GoogleAuthProvider.credential(idToken));
 }
 
+export async function setFirebaseAuthPersistence(rememberMe) {
+    if (!auth) {
+        throw new Error('Firebase Authentication is unavailable.');
+    }
+    await setPersistence(auth, rememberMe ? browserLocalPersistence : browserSessionPersistence);
+}
+
+export async function createEmailPasswordAccount(email, password, rememberMe) {
+    if (!auth) {
+        throw new Error('Firebase Authentication is unavailable.');
+    }
+    await setFirebaseAuthPersistence(rememberMe);
+    return createUserWithEmailAndPassword(auth, email.trim(), password);
+}
+
+export async function signInWithEmailPassword(email, password, rememberMe) {
+    if (!auth) {
+        throw new Error('Firebase Authentication is unavailable.');
+    }
+    await setFirebaseAuthPersistence(rememberMe);
+    return signInWithEmailAndPassword(auth, email.trim(), password);
+}
+
+export async function sendAccountVerificationEmail(user = auth?.currentUser) {
+    if (!auth || !user || user.isAnonymous || !user.email) {
+        throw new Error('A signed-in email account is required to send verification.');
+    }
+    return sendEmailVerification(user);
+}
+
+export async function sendAccountPasswordReset(email) {
+    if (!auth) {
+        throw new Error('Firebase Authentication is unavailable.');
+    }
+    return sendPasswordResetEmail(auth, email.trim());
+}
+
+export async function signOutFirebaseUser() {
+    if (!auth) {
+        throw new Error('Firebase Authentication is unavailable.');
+    }
+    return signOut(auth);
+}
+
 export async function getFirebaseCurrentUser() {
     if (!auth) {
         throw new Error('Firebase Authentication is unavailable.');
@@ -807,8 +945,13 @@ export async function getFirebaseCurrentUser() {
 
 function requireAccountUser(user = auth?.currentUser) {
     if (!user || user.isAnonymous) {
-        const error = new Error('Sign in with Google to manage a profile.');
+        const error = new Error('Sign in with an account to manage a profile.');
         error.code = 'auth/required';
+        throw error;
+    }
+    if (user.providerData.some(provider => provider.providerId === 'password') && !user.emailVerified) {
+        const error = new Error('Verify your email address before managing your profile.');
+        error.code = 'auth/email-not-verified';
         throw error;
     }
     return user;
@@ -823,6 +966,158 @@ export async function fetchAccountProfile() {
     }
     const profileSnapshot = await getDoc(doc(db, 'accountProfiles', user.uid));
     return profileSnapshot.exists() ? profileSnapshot.data() : null;
+}
+
+async function attachLegacyMatchesToAccount(uid, username) {
+    const pageSize = 400;
+    let migratedCount = 0;
+    const matchFilters = [
+        where('participants', 'array-contains', username),
+        where('players.player1Name', '==', username),
+        where('players.player2Name', '==', username)
+    ];
+
+    for (const filter of matchFilters) {
+        let cursor = null;
+        while (true) {
+            const constraints = [filter];
+            if (cursor) constraints.push(startAfter(cursor));
+            constraints.push(limit(pageSize));
+
+            const snapshot = await getDocs(query(collection(db, 'games'), ...constraints));
+            if (snapshot.empty) break;
+
+            const batch = writeBatch(db);
+            let writes = 0;
+            for (const matchSnapshot of snapshot.docs) {
+                const data = matchSnapshot.data();
+                const playerUids = data.playerUids &&
+                    typeof data.playerUids === 'object' &&
+                    !Array.isArray(data.playerUids)
+                    ? { ...data.playerUids }
+                    : {};
+                let state = null;
+                if (data.turn_start_state) {
+                    try {
+                        state = typeof data.turn_start_state === 'string'
+                            ? JSON.parse(data.turn_start_state)
+                            : data.turn_start_state;
+                    } catch {
+                        state = null;
+                    }
+                }
+                const getPlayerName = slot =>
+                    data.players?.[`${slot}Name`] ||
+                    data.players?.[slot]?.name ||
+                    state?.players?.[slot]?.name ||
+                    null;
+                const matchingSlots = ['player1', 'player2'].filter(
+                    slot => getPlayerName(slot) === username
+                );
+                if (matchingSlots.length === 0) continue;
+                if (matchingSlots.some(slot => playerUids[slot] && playerUids[slot] !== uid)) {
+                    continue;
+                }
+
+                const update = {};
+                if (!Array.isArray(data.participantUids) || !data.participantUids.includes(uid)) {
+                    update.participantUids = arrayUnion(uid);
+                }
+                for (const slot of matchingSlots) {
+                    if (playerUids[slot] !== uid) {
+                        update[`playerUids.${slot}`] = uid;
+                    }
+                }
+                if (
+                    Array.isArray(data.viewedCompletedBy) &&
+                    data.viewedCompletedBy.includes(username) &&
+                    (!Array.isArray(data.viewedCompletedByUids) || !data.viewedCompletedByUids.includes(uid))
+                ) {
+                    update.viewedCompletedByUids = arrayUnion(uid);
+                }
+                if (Object.keys(update).length > 0) {
+                    batch.update(matchSnapshot.ref, update);
+                    writes++;
+                }
+            }
+
+            if (writes > 0) {
+                await batch.commit();
+                migratedCount += writes;
+            }
+            if (snapshot.size < pageSize) break;
+            cursor = snapshot.docs[snapshot.docs.length - 1];
+        }
+    }
+    return migratedCount;
+}
+
+async function attachLegacyDecksToAccount(uid, previousUsername, username) {
+    const pageSize = 400;
+    let cursor = null;
+    let migratedCount = 0;
+
+    while (true) {
+        const constraints = [where('username', '==', previousUsername)];
+        if (cursor) constraints.push(startAfter(cursor));
+        constraints.push(limit(pageSize));
+
+        const snapshot = await getDocs(query(collection(db, 'custom_decks'), ...constraints));
+        if (snapshot.empty) return migratedCount;
+
+        const batch = writeBatch(db);
+        let writes = 0;
+        for (const deckSnapshot of snapshot.docs) {
+            const data = deckSnapshot.data();
+            if (data.ownerUid && data.ownerUid !== uid) continue;
+            if (data.ownerUid === uid && data.username === username) continue;
+
+            batch.update(deckSnapshot.ref, { ownerUid: uid, username });
+            writes++;
+        }
+
+        if (writes > 0) {
+            await batch.commit();
+            migratedCount += writes;
+        }
+        if (snapshot.size < pageSize) return migratedCount;
+        cursor = snapshot.docs[snapshot.docs.length - 1];
+    }
+}
+
+export async function recoverLegacyPlayerData(previousUsername) {
+    const username = typeof previousUsername === 'string' ? previousUsername.trim() : '';
+    if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) {
+        const error = new Error('Enter the previous 3-20 character username.');
+        error.code = 'profile/invalid-legacy-username';
+        throw error;
+    }
+
+    const user = requireAccountUser(await getFirebaseCurrentUser());
+    if (!db) {
+        const error = new Error('Profile storage is unavailable.');
+        error.code = 'profile/storage-unavailable';
+        throw error;
+    }
+
+    const profileSnapshot = await getDoc(doc(db, 'accountProfiles', user.uid));
+    const currentUsername = profileSnapshot.data()?.username;
+    if (!currentUsername) {
+        const error = new Error('A current username is required before recovering legacy data.');
+        error.code = 'profile/invalid-legacy-username';
+        throw error;
+    }
+
+    const claimSnapshot = await getDoc(doc(db, 'usernameClaims', username.toLowerCase()));
+    if (claimSnapshot.exists() && claimSnapshot.data().uid !== user.uid) {
+        const error = new Error('That username is now claimed by another account. Data recovery was stopped.');
+        error.code = 'profile/legacy-username-claimed';
+        throw error;
+    }
+
+    const matches = await attachLegacyMatchesToAccount(user.uid, username);
+    const decks = await attachLegacyDecksToAccount(user.uid, username, currentUsername);
+    return { matches, decks };
 }
 
 export async function saveAccountProfile(usernameInput) {
@@ -842,12 +1137,26 @@ export async function saveAccountProfile(usernameInput) {
     const usernameKey = username.toLowerCase();
     const profileRef = doc(db, 'accountProfiles', user.uid);
     const usernameRef = doc(db, 'usernameClaims', usernameKey);
+    const existingProfileSnapshot = await getDoc(profileRef);
+    const previousUsername = existingProfileSnapshot.exists()
+        ? existingProfileSnapshot.data().username || null
+        : null;
+
+    if (previousUsername && previousUsername !== username) {
+        await attachLegacyMatchesToAccount(user.uid, previousUsername);
+        await attachLegacyDecksToAccount(user.uid, previousUsername, username);
+    }
 
     await runTransaction(db, async (transaction) => {
         const [profileSnapshot, usernameSnapshot] = await Promise.all([
             transaction.get(profileRef),
             transaction.get(usernameRef)
         ]);
+        if ((profileSnapshot.data()?.username || null) !== previousUsername) {
+            const error = new Error('The profile changed while saving. Please try again.');
+            error.code = 'profile/changed-concurrently';
+            throw error;
+        }
         if (usernameSnapshot.exists() && usernameSnapshot.data().uid !== user.uid) {
             const error = new Error('That username is already in use.');
             error.code = 'profile/username-taken';

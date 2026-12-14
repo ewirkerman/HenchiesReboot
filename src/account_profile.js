@@ -78,6 +78,8 @@ profileForm.addEventListener('submit', async event => {
             showProfileError('That username is already in use. Try another one.');
         } else if (error.code === 'profile/invalid-username') {
             showProfileError('Use 3-20 letters, numbers, or underscores.');
+        } else if (error.code === 'profile/changed-concurrently') {
+            showProfileError('Your profile changed in another session. Reload the page and try again.');
         } else {
             showProfileError('Could not save your profile. Check your connection and try again.');
         }

@@ -5,6 +5,7 @@ import { generateAbilityDescription } from '../language_description.js';
 import { loadPlayProfile, enableTurnNotifications, listenForForegroundNotifications } from '../profile.js';
 
 import { ClientState } from './client_state.js';
+import { getMatchOpponentName, getMatchPlayerSlot } from './match_identity.js';
 import { updateUI } from './renderer.js';
 import { handleQueueMatch, handleAIMatch, handleSendChallenge, handleAcceptInvite, handleResumeMatch, connectToMatch, reconstructStateFromLog } from './multiplayer.js';
 import { handleSacrificeConfirm, handleSacrificeDecision, handleEndTurn, handleUndo, handleRestartMatch } from './interactions.js';
@@ -28,7 +29,7 @@ const syncedNotificationUsers = new Set();
 let profileUsername = '';
 
 function getSessionUsername() {
-    return profileUsername || window.HenchiesLocalSession?.getUser()?.trim() || '';
+    return profileUsername;
 }
 
 async function loadProfileUsername() {
@@ -36,14 +37,14 @@ async function loadProfileUsername() {
         const profile = await fetchAccountProfile();
         profileUsername = profile?.username?.trim() || '';
         if (profileUsername) {
-            window.HenchiesPlayerProfile = { username: profileUsername };
+            window.HenchiesPlayerProfile = { uid: profile.uid, username: profileUsername };
             document.querySelectorAll('[data-session-username]').forEach(navUsername => {
                 navUsername.textContent = profileUsername;
             });
         }
     } catch (error) {
         if (error.code !== 'auth/required') {
-            console.warn('[INIT] Could not load the account username; using the local session value.', error);
+            console.warn('[INIT] Could not load the authenticated account username.', error);
         }
     }
 }
@@ -129,6 +130,10 @@ async function initializeApp() {
             if (anchor) anchor.innerHTML = '<div class="text-amber-400 font-bold text-center mt-20 text-xl animate-pulse">Entering Match...</div>';
 
             connectToMatch(urlRoom, savedName);
+            matchesUnsub = await subscribeToActiveMatches(savedName, (matches) => {
+                latestMatches = matches || [];
+                updateEndTurnButton();
+            });
 
             // Ensure this browser's SW & FCM token are synced even when bypassing the lobby
             if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && !syncedNotificationUsers.has(savedName)) {
@@ -299,14 +304,9 @@ async function handleClearInactiveMatches(btn) {
     }
 }
 
-function renderCombinedLobbyList(username) {
-    const listEl = document.getElementById('combined-matches-list');
-    const countEl = document.getElementById('combined-count');
-    const clearBtn = document.getElementById('clear-inactive-btn');
-    if (!listEl) return;
-
-    // 1. Process matches to extract local turn states and completion status
-    const enrichedMatches = latestMatches.map(m => {
+function getEnrichedMatches(matches, username) {
+    const uid = window.HenchiesPlayerProfile?.uid || '';
+    return matches.map(m => {
         let realActivePlayerId = m.activePlayerId;
         let realTurnNumber = m.turnNumber || 1;
         let realTurnPhase = m.turnPhase || 'Setup';
@@ -329,19 +329,57 @@ function renderCombinedLobbyList(username) {
         }
 
         const isCompleted = realStatus === 'finished';
-        const isMyTurn = !isCompleted && activePlayerName === username;
-        return { ...m, isCompleted, realWinner, isMyTurn, realTurnNumber, realTurnPhase };
+        const myPlayerId = getMatchPlayerSlot(m, uid, username);
+        const isMyTurn = !isCompleted && (
+            myPlayerId ? realActivePlayerId === myPlayerId : activePlayerName === username
+        );
+        return { ...m, isCompleted, realWinner, isMyTurn, myPlayerId, realTurnNumber, realTurnPhase };
     });
+}
 
-    // 2. Separate into Completed (Unviewed), My Turn, and Waiting, sorted individually
+function getNextTurnMatch() {
+    const username = getSessionUsername();
+    return getEnrichedMatches(latestMatches, username)
+        .filter(m => !m.isCompleted && m.isMyTurn && m.gameId !== ClientState.roomCode)
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
+}
+
+function updateEndTurnButton() {
+    const button = document.getElementById('end-turn-btn');
+    if (!button || !ClientState.gameState) return;
+
+    if (ClientState.isMyTurn()) {
+        button.dataset.action = 'end-turn';
+        button.textContent = 'End Turn 🏁';
+        button.title = 'Hotkey: E';
+        button.className = 'bg-emerald-600 hover:bg-emerald-500 text-white text-[9px] sm:text-[10px] font-extrabold px-2 sm:px-3 py-1 rounded shadow border border-emerald-400 transition';
+        return;
+    }
+
+    const nextMatch = getNextTurnMatch();
+    button.dataset.action = nextMatch ? 'next-match' : 'lobby';
+    button.textContent = nextMatch ? 'Next Match' : 'Return to Lobby';
+    button.title = nextMatch ? 'Open another match where it is your turn' : 'Return to the match lobby';
+    button.className = nextMatch
+        ? 'bg-sky-600 hover:bg-sky-500 text-white text-[9px] sm:text-[10px] font-extrabold px-2 sm:px-3 py-1 rounded shadow border border-sky-400 transition'
+        : 'bg-slate-700 hover:bg-slate-600 text-white text-[9px] sm:text-[10px] font-extrabold px-2 sm:px-3 py-1 rounded shadow border border-slate-500 transition';
+}
+window.updateEndTurnButton = updateEndTurnButton;
+
+function renderCombinedLobbyList(username) {
+    const listEl = document.getElementById('combined-matches-list');
+    const countEl = document.getElementById('combined-count');
+    const clearBtn = document.getElementById('clear-inactive-btn');
+    if (!listEl) return;
+
+    const uid = window.HenchiesPlayerProfile?.uid || '';
+    const enrichedMatches = getEnrichedMatches(latestMatches, username);
     const completedMatches = enrichedMatches.filter(m => m.isCompleted).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const myTurnMatches = enrichedMatches.filter(m => !m.isCompleted && m.isMyTurn).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const waitingMatches = enrichedMatches.filter(m => !m.isCompleted && !m.isMyTurn).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
     latestCompletedMatches = completedMatches;
-    if (clearBtn) {
-        clearBtn.classList.toggle('hidden', completedMatches.length === 0);
-    }
+    clearBtn?.classList.toggle('hidden', completedMatches.length === 0);
 
     const totalItems = completedMatches.length + myTurnMatches.length + latestInvites.length + waitingMatches.length;
     if (countEl) countEl.innerText = totalItems;
@@ -355,10 +393,12 @@ function renderCombinedLobbyList(username) {
 
     // Group 0: Completed Matches (Unviewed)
     completedMatches.forEach(m => {
-        const oppName = m.participants.find(p => p !== username) || 'Opponent';
+        const oppName = getMatchOpponentName(m, uid, username);
         const winnerName = m.realWinner && m.players ? m.players[m.realWinner + 'Name'] : null;
-        const isVictory = winnerName === username;
-        const isDefeat = winnerName && winnerName !== username;
+        const isVictory = m.myPlayerId
+            ? m.realWinner === m.myPlayerId
+            : winnerName === username;
+        const isDefeat = Boolean(m.realWinner && !isVictory);
 
         const borderClass = isVictory
             ? 'border-emerald-500/80 bg-emerald-950/30 hover:bg-emerald-950/50'
@@ -390,7 +430,7 @@ function renderCombinedLobbyList(username) {
 
     // Group 1: Your Turn (Matches)
     myTurnMatches.forEach(m => {
-        const oppName = m.participants.find(p => p !== username) || 'Waiting...';
+        const oppName = getMatchOpponentName(m, uid, username);
         const phaseStr = (m.realTurnPhase || 'Setup').replace('_', ' ');
         html += `
             <div class="flex justify-between items-center p-1.5 sm:p-2 rounded-md border border-amber-500/80 bg-amber-950/30 hover:bg-amber-950/50 shadow-[0_0_8px_rgba(245,158,11,0.1)] transition group mb-1.5 cursor-pointer" onclick="window.handleResumeMatch('${m.gameId}')">
@@ -436,7 +476,7 @@ function renderCombinedLobbyList(username) {
 
     // Group 3: Waiting on Opponent (Matches)
     waitingMatches.forEach(m => {
-        const oppName = m.participants.find(p => p !== username) || 'Waiting...';
+        const oppName = getMatchOpponentName(m, uid, username);
         const phaseStr = (m.realTurnPhase || 'Setup').replace('_', ' ');
         html += `
             <div class="flex justify-between items-center p-1.5 sm:p-2 rounded-md border border-slate-700/50 bg-slate-800/30 opacity-70 hover:opacity-100 transition-opacity group mb-1.5 cursor-pointer" onclick="window.handleResumeMatch('${m.gameId}')">
@@ -608,6 +648,7 @@ async function updateLobbyData() {
     matchesUnsub = await subscribeToActiveMatches(username, (matches) => {
         latestMatches = matches || [];
         renderCombinedLobbyList(username);
+        updateEndTurnButton();
     });
 }
 
@@ -619,7 +660,9 @@ window.handleForfeitFromLobby = async (gameId) => {
     }
     if (!confirm("Are you sure you want to forfeit this match?")) return;
 
-    const actionPayload = { type: 'FORFEIT', playerName: username, actionIndex: Date.now() };
+    const match = latestMatches.find(item => item.gameId === gameId);
+    const playerId = getMatchPlayerSlot(match, window.HenchiesPlayerProfile?.uid || '', username);
+    const actionPayload = { type: 'FORFEIT', playerId, playerName: username, actionIndex: Date.now() };
     await pushActionToLog(gameId, actionPayload, null, null);
     showToast("Match forfeited.", "info");
 };
@@ -634,7 +677,18 @@ document.getElementById('cancel-action-btn').addEventListener('click', () => {
 window.handleAcceptInvite = handleAcceptInvite;
 window.handleResumeMatch = handleResumeMatch;
 
-document.getElementById('end-turn-btn').addEventListener('click', handleEndTurn);
+document.getElementById('end-turn-btn').addEventListener('click', () => {
+    if (ClientState.isMyTurn()) {
+        handleEndTurn();
+        return;
+    }
+
+    const nextMatch = getNextTurnMatch();
+    const destination = nextMatch
+        ? `${window.location.pathname}#${nextMatch.gameId}`
+        : window.location.pathname;
+    window.location.assign(destination);
+});
 
 document.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
@@ -649,7 +703,7 @@ document.addEventListener('keydown', (e) => {
 
     if (e.key.toLowerCase() === 'e') {
         const btn = document.getElementById('end-turn-btn');
-        if (btn && !btn.disabled && !btn.classList.contains('hidden')) btn.click();
+        if (btn?.dataset.action === 'end-turn' && !btn.disabled && !btn.classList.contains('hidden')) btn.click();
     } else if (e.key.toLowerCase() === 'c') {
         const btn = document.getElementById('overlay-sacrifice-confirm-btn');
         if (btn && !btn.disabled) btn.click();

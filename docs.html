@@ -6,6 +6,7 @@
   <title>Henchies 2 - API Documentation</title>
   <style>html { visibility: hidden; }</style>
   <script src="src/local_session.js"></script>
+  <script type="module" src="src/auth_guard.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   <style>
     ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -136,10 +137,14 @@
     </div>
   </main>
   <script>
-    const username = window.HenchiesLocalSession?.getUser();
+    const username = window.HenchiesPlayerProfile?.username || '';
     document.querySelector('[data-session-username]').textContent = username || '';
-    document.querySelector('[data-session-logout]').addEventListener('click', () => {
-      window.HenchiesLocalSession.signOut();
+    document.querySelector('[data-session-logout]').addEventListener('click', async () => {
+      try {
+        await window.HenchiesLocalSession.signOut();
+      } catch (error) {
+        console.error('Could not sign out:', error);
+      }
     });
   </script>
 </body>

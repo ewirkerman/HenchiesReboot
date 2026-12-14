@@ -4,6 +4,7 @@ import { createGameRoom, subscribeToGameRoom, pushActionToLog, findOpenQueueRoom
 import { initGame, joinGame, cloneGameState, executeSacrificeDecision, playCard, executeEntityAction, endTurn, instantiateEntity, GameEngine, startTurn } from '../engine/index.js';
 import { showToast } from '../ui.js';
 import { checkTurnStateForNotification } from '../profile.js';
+import { getMatchPlayerSlot } from './match_identity.js';
 
 const markedViewedGames = new Set();
 const TIMELINE_STORAGE_PREFIX = 'henchies_timeline_';
@@ -486,8 +487,7 @@ function hydrateAndValidateDeck(deckOption, deckLabel = 'Deck') {
 }
 
 export async function validateAndGetDeck() {
-    const username = window.HenchiesPlayerProfile?.username ||
-        window.HenchiesLocalSession?.getUser()?.trim() || '';
+    const username = window.HenchiesPlayerProfile?.username?.trim() || '';
     if (!username) {
         showToast('No signed-in username is available. Please sign in again.', 'error');
         return null;
@@ -702,11 +702,13 @@ export async function connectToMatch(gameId, username) {
                         enterTabletop();
                     } else {
                         const parsedState = JSON.parse(data.turn_start_state);
-                        if (parsedState.players.player1.name === username) {
+                        const localUid = window.HenchiesPlayerProfile?.uid || '';
+                        const localPlayerId = getMatchPlayerSlot(data, localUid, username);
+                        if (localPlayerId === 'player1') {
                             ClientState.localPlayerRole = 'player1';
                             reconstructStateFromLog(data);
                             enterTabletop();
-                        } else if (parsedState.players.player2.name === username) {
+                        } else if (localPlayerId === 'player2') {
                             ClientState.localPlayerRole = 'player2';
                             reconstructStateFromLog(data);
                             enterTabletop();
@@ -902,20 +904,21 @@ export function reconstructStateFromLog(data) {
         ClientState.replayStepIndex = Math.max(0, ClientState.localReplayStates.length - 1);
         updateUI();
 
-        const localUsername = window.HenchiesPlayerProfile?.username ||
-            window.HenchiesLocalSession?.getUser()?.trim() || '';
+        const localUsername = window.HenchiesPlayerProfile?.username?.trim() || '';
+        const localUid = window.HenchiesPlayerProfile?.uid || '';
         checkTurnStateForNotification(ClientState.gameState, localUsername);
 
         // Persist completion + mark as viewed for this participant so the lobby hides it afterward
-        if (liveState.status === 'finished' && ClientState.roomCode && localUsername && !ClientState.roomCode.startsWith('TEST_')) {
-            const isParticipant =
-                liveState.players?.player1?.name === localUsername ||
-                liveState.players?.player2?.name === localUsername;
+        if (liveState.status === 'finished' && ClientState.roomCode && (localUid || localUsername) && !ClientState.roomCode.startsWith('TEST_')) {
+            const localPlayerId = getMatchPlayerSlot(data, localUid, localUsername);
+            const isParticipant = Boolean(localPlayerId);
 
             if (isParticipant) {
                 const alreadyMarkedFinished = data.status === 'finished' && (!liveState.winner || data.winner === liveState.winner);
-                const alreadyViewedByMe = Array.isArray(data.viewedCompletedBy) && data.viewedCompletedBy.includes(localUsername);
-                const dedupeKey = `${ClientState.roomCode}::${localUsername}`;
+                const alreadyViewedByMe =
+                    (Array.isArray(data.viewedCompletedByUids) && data.viewedCompletedByUids.includes(localUid)) ||
+                    (Array.isArray(data.viewedCompletedBy) && data.viewedCompletedBy.includes(localUsername));
+                const dedupeKey = `${ClientState.roomCode}::${localUid || localUsername}`;
 
                 if ((!alreadyMarkedFinished || !alreadyViewedByMe) && !markedViewedGames.has(dedupeKey)) {
                     markedViewedGames.add(dedupeKey);

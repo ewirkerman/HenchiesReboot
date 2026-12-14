@@ -69,14 +69,22 @@ export class MainNav extends HTMLElement {
             </header>
         `;
 
-        const username = window.HenchiesPlayerProfile?.username ||
-            window.HenchiesLocalSession?.getUser() || '';
+        const username = window.HenchiesPlayerProfile?.username || '';
         this.querySelectorAll('[data-session-username]').forEach(sessionUsername => {
             sessionUsername.textContent = username;
         });
 
-        this.querySelectorAll('[data-session-logout]').forEach(button => button.addEventListener('click', () => {
-            window.HenchiesLocalSession?.signOut();
+        this.querySelectorAll('[data-session-logout]').forEach(button => button.addEventListener('click', async () => {
+            button.disabled = true;
+            try {
+                await window.HenchiesLocalSession?.signOut();
+            } catch (error) {
+                console.error('Could not sign out:', error);
+                button.disabled = false;
+                window.dispatchEvent(new CustomEvent('henchies_toast', {
+                    detail: { msg: 'Could not sign out. Please try again.', type: 'error' }
+                }));
+            }
         }));
 
         const toggleBtn = this.querySelector('#mobile-menu-toggle');

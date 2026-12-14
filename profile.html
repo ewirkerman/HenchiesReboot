@@ -13,6 +13,7 @@
     }
   </style>
   <script src="src/local_session.js"></script>
+  <script type="module" src="src/auth_guard.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
@@ -25,7 +26,7 @@
       </header>
 
       <section id="profile-auth-required" class="hidden rounded-lg border border-amber-700/60 bg-amber-950/30 p-4 text-sm text-amber-200">
-        <p>Sign in with Google to create or manage a profile.</p>
+        <p>Sign in with Google or email to create or manage a profile.</p>
         <button id="profile-return-to-login" type="button" class="mt-3 rounded-lg bg-amber-400 px-4 py-2 text-sm font-bold text-slate-950 hover:bg-amber-300">
           Continue with Google
         </button>
@@ -35,9 +36,9 @@
 
       <section id="profile-content" class="hidden">
         <div class="mb-5 rounded-lg border border-slate-700 bg-slate-950/70 p-3">
-          <p class="text-xs font-bold uppercase tracking-wider text-slate-500">Google account</p>
+          <p class="text-xs font-bold uppercase tracking-wider text-slate-500">Account email</p>
           <p id="profile-email" class="mt-1 break-all text-sm text-slate-200"></p>
-          <p class="mt-2 text-xs leading-relaxed text-slate-500">Your email stays in Firebase Authentication; this app stores your profile by account ID.</p>
+          <p class="mt-2 text-xs leading-relaxed text-slate-500">This email is your sign-in and password-recovery address. It stays in Firebase Authentication; this app stores your profile by account ID.</p>
           <p class="mt-1 text-xs leading-relaxed text-slate-500">Usernames are visible to other signed-in users.</p>
         </div>
 

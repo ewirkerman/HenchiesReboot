@@ -93,13 +93,18 @@ function updatePonderProgressNotice(progress) {
 }
 
 function updateActionButtons(state, isLocked) {
-    document.querySelectorAll('#phase3-action-controls button').forEach(btn => btn.disabled = isLocked);
-    document.getElementById('cancel-action-btn').classList.toggle('hidden', !ClientState.pendingAbility);
+    document.querySelectorAll('#phase3-action-controls button').forEach(btn => {
+        if (btn.id !== 'end-turn-btn') btn.disabled = isLocked;
+    });
+    document.getElementById('cancel-action-btn').classList.toggle(
+        'hidden',
+        !ClientState.pendingAbility || state.turnPhase !== 'ACTION_PHASE' || !ClientState.isMyTurn()
+    );
 
     const undoBtn = document.getElementById('undo-action-btn');
     if (undoBtn) {
         const isUndoEnabled = state.rules?.allowUndo;
-        undoBtn.classList.toggle('hidden', !isUndoEnabled);
+        undoBtn.classList.toggle('hidden', !isUndoEnabled || state.turnPhase !== 'ACTION_PHASE' || !ClientState.isMyTurn());
         const canUndo = isUndoEnabled && !isLocked && (state.lastRealActionIndex || 0) > ClientState.lastSafeUndoIndex;
         undoBtn.disabled = !canUndo;
         undoBtn.classList.toggle('opacity-50', !canUndo);
@@ -108,7 +113,14 @@ function updateActionButtons(state, isLocked) {
     }
 
     const restartBtn = document.getElementById('restart-match-btn');
-    if (restartBtn) restartBtn.classList.toggle('hidden', !(ClientState.roomCode && ClientState.roomCode.startsWith('TEST_')));
+    if (restartBtn) {
+        restartBtn.classList.toggle(
+            'hidden',
+            !(ClientState.roomCode && ClientState.roomCode.startsWith('TEST_')) ||
+            state.turnPhase !== 'ACTION_PHASE' ||
+            !ClientState.isMyTurn()
+        );
+    }
 }
 
 function updatePhaseInstructions() {
@@ -210,6 +222,7 @@ export function updateUI() {
     const isLocked = isPreview || !ClientState.isMyTurn();
 
     document.getElementById('match-tabletop-screen')?.classList.toggle('history-preview-mode', isPreview);
+    window.updateEndTurnButton?.();
 
     toggleDragTetherVisibility();
     const replayBar = document.getElementById('replay-bar-container');
@@ -241,7 +254,10 @@ export function updateUI() {
     updateOpponentDashboard(oppP, oppRole);
     updateHarvestPhaseUI(state, myP, isPreview);
 
-    document.getElementById('phase3-action-controls').classList.toggle('hidden', isPreview || state.turnPhase !== 'ACTION_PHASE');
+    document.getElementById('phase3-action-controls').classList.toggle(
+        'hidden',
+        isPreview || (state.turnPhase !== 'ACTION_PHASE' && ClientState.isMyTurn())
+    );
 
     renderEquator(state.equator);
     renderPlayerBattlelines(myP, 'player');

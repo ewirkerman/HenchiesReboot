@@ -198,7 +198,7 @@ async function configurePlayers(state, itemData, type, sandboxData) {
     let loadedDeck = [];
     try {
         const lastDeckName = localStorage.getItem('henchies_last_deck');
-        const usernameForFetch = window.HenchiesLocalSession?.getUser()?.trim() || '';
+        const usernameForFetch = window.HenchiesPlayerProfile?.username?.trim() || '';
 
         if (lastDeckName && usernameForFetch) {
             console.log(`[SANDBOX] Attempting to load real deck context: ${lastDeckName}`);
@@ -454,7 +454,7 @@ export async function launchSandboxMatch(itemData, type = 'card', mode = 'sandbo
         console.log("[SANDBOX] Fetching live database context...");
         const sandboxData = await fetchSandboxData();
 
-        const username = window.HenchiesLocalSession?.getUser()?.trim() || 'Tester';
+        const username = window.HenchiesPlayerProfile?.username?.trim() || 'Tester';
         const state = createInitialState(username, sandboxData.customTribes, sandboxData.cards, sandboxData.abilities, mode);
 
         console.log("[SANDBOX] Configuring players...");

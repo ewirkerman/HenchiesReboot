@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Create Account - Henchies 2</title>
+  <script src="src/local_session.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4 font-sans">
+  <main class="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900/90 p-6 shadow-2xl sm:p-8">
+    <div class="mb-6 text-center">
+      <p class="text-xs font-black uppercase tracking-[0.3em] text-amber-400">Henchies 2</p>
+      <h1 class="mt-2 text-2xl font-black text-white">Create your account</h1>
+      <p class="mt-2 text-sm text-slate-400">We’ll send a verification link to your email before you can use the app.</p>
+    </div>
+
+    <form id="registration-form" class="flex flex-col gap-4">
+      <div>
+        <label for="registration-email" class="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-300">Email address</label>
+        <input id="registration-email" name="email" type="email" autocomplete="email" maxlength="254" required
+          class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none focus:border-amber-400"
+          placeholder="you@example.com">
+      </div>
+
+      <div>
+        <label for="registration-password" class="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-300">Password</label>
+        <input id="registration-password" name="password" type="password" autocomplete="new-password" minlength="6" required
+          class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none focus:border-amber-400"
+          placeholder="At least 6 characters">
+      </div>
+
+      <div>
+        <label for="registration-password-confirm" class="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-300">Confirm password</label>
+        <input id="registration-password-confirm" name="password-confirm" type="password" autocomplete="new-password" minlength="6" required
+          class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none focus:border-amber-400"
+          placeholder="Enter your password again">
+      </div>
+
+      <p id="registration-error" role="alert" aria-live="polite" class="min-h-5 text-sm text-red-400"></p>
+      <p id="registration-status" role="status" aria-live="polite" class="min-h-5 text-sm text-amber-200"></p>
+
+      <button id="register-submit" type="submit"
+        class="rounded-lg bg-amber-400 px-4 py-3 text-sm font-black uppercase tracking-wider text-slate-950 transition hover:bg-amber-300 disabled:cursor-wait disabled:opacity-60">
+        Create account
+      </button>
+    </form>
+
+    <a id="sign-in-link" href="login.html" class="mt-5 block text-center text-sm font-bold text-sky-300 hover:text-sky-200">Already have an account? Sign in</a>
+    <p class="mt-6 rounded-lg border border-slate-700 bg-slate-950/60 p-3 text-xs leading-relaxed text-slate-400">
+      Use an email address you can access. New accounts remain blocked from the app until you verify that address.
+    </p>
+  </main>
+  <script type="module" src="src/local_register.js"></script>
+</body>
+</html>

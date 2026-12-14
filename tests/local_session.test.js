@@ -20,6 +20,7 @@ function loadSessionPage(path, initialCookie = '') {
     });
 
     const window = {
+        setTimeout: () => 1,
         location: {
             protocol: url.protocol,
             pathname: url.pathname,
@@ -38,12 +39,17 @@ function loadSessionPage(path, initialCookie = '') {
 describe('local prototype session', () => {
     test('remember me sets a 30-day cookie without storing the password', () => {
         const page = loadSessionPage('/login.html');
+        const startedAt = Date.now();
 
         page.window.HenchiesLocalSession.setSession('Player One', true);
 
         expect(page.getLastCookieAssignment()).toContain('Max-Age=2592000');
         expect(page.window.HenchiesLocalSession.getUser()).toBe('Player One');
         expect(page.document.cookie).not.toContain('password');
+        const encodedValue = page.document.cookie.split('=', 2)[1];
+        const session = JSON.parse(decodeURIComponent(encodedValue));
+        expect(session.expiresAt).toBeGreaterThanOrEqual(startedAt + 30 * 24 * 60 * 60 * 1000);
+        expect(session.expiresAt).toBeLessThanOrEqual(Date.now() + 30 * 24 * 60 * 60 * 1000);
     });
 
     test('unchecked remember me creates a browser-session cookie', () => {
@@ -54,15 +60,28 @@ describe('local prototype session', () => {
         expect(page.getLastCookieAssignment()).not.toContain('Max-Age');
         expect(page.getLastCookieAssignment()).not.toContain('Expires=');
         expect(page.window.HenchiesLocalSession.getUser()).toBe('Guest');
+        expect(page.window.HenchiesLocalSession.getSessionExpiresAt()).toBeNull();
     });
 
-    test('unauthenticated studio routes retain their destination when redirected to login', () => {
+    test('an expired remembered session is cleared', () => {
+        const cookieValue = encodeURIComponent(JSON.stringify({
+            username: 'Player One',
+            expiresAt: Date.now() - 1
+        }));
+        const page = loadSessionPage(
+            '/game.html',
+            `henchies_local_session=${cookieValue}`
+        );
+
+        expect(page.window.HenchiesLocalSession.getUser()).toBeNull();
+        expect(page.getLastCookieAssignment()).toContain('Max-Age=0');
+    });
+
+    test('the browser session cookie does not authenticate or redirect an application page', () => {
         const page = loadSessionPage('/studios/creator.html?tab=cards#draft');
 
-        expect(page.redirects).toHaveLength(1);
-        const redirect = new URL(page.redirects[0]);
-        expect(redirect.pathname).toBe('/login.html');
-        expect(redirect.searchParams.get('returnTo')).toBe('/studios/creator.html?tab=cards#draft');
+        expect(page.redirects).toHaveLength(0);
+        expect(page.window.HenchiesLocalSession.getUser()).toBeNull();
         expect(page.document.documentElement.style.visibility).toBeUndefined();
     });
 
@@ -75,7 +94,10 @@ describe('local prototype session', () => {
     });
 
     test('forced Google sign-in stays on the login page when a local session exists', () => {
-        const cookieValue = encodeURIComponent(JSON.stringify({ username: 'Player One' }));
+        const cookieValue = encodeURIComponent(JSON.stringify({
+            username: 'Player One',
+            expiresAt: null
+        }));
         const page = loadSessionPage(
             '/login.html?googleSignIn=1&returnTo=%2Fprofile.html',
             `henchies_local_session=${cookieValue}`

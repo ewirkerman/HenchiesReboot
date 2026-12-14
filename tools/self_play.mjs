@@ -14,6 +14,7 @@
  *   node scripts/self_play.mjs --p1-deck ./decks/robot.json --p2-deck ./decks/mythic.json --out ./report.md
  *   node scripts/self_play.mjs --p1-player Alice --p1-deck-name "Robot Rush" --p2-player Bob
  *   node scripts/self_play.mjs --list-decks Alice
+ * Player names are resolved to account UIDs before querying saved decks.
  */
 
 import fs from 'fs';
@@ -280,7 +281,34 @@ async function authenticateFirebaseAnonymously() {
   return data.idToken;
 }
 
-async function fetchUserDecksFromFirestore(username, idToken) {
+export async function fetchUserIdentityFromFirestore(username, idToken) {
+  const requestedUsername = typeof username === 'string' ? username.trim() : '';
+  if (!requestedUsername) {
+    throw new Error('A username is required to look up a Firestore account.');
+  }
+
+  const usernameKey = requestedUsername.toLowerCase();
+  const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_CONFIG.projectId}/databases/(default)/documents/usernameClaims/${encodeURIComponent(usernameKey)}`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${idToken}` }
+  });
+  const data = await res.json();
+  if (res.status === 404 || data?.error?.status === 'NOT_FOUND') return null;
+  if (!res.ok || data?.error) {
+    throw new Error(`Firestore username lookup failed: ${data?.error?.message || res.statusText}`);
+  }
+
+  const identity = mapFirestoreDocument(data.fields);
+  if (!identity.uid) {
+    throw new Error(`Firestore username claim for "${requestedUsername}" has no account UID.`);
+  }
+  return {
+    uid: identity.uid,
+    username: identity.username || requestedUsername
+  };
+}
+
+async function queryUserDecksFromFirestore(fieldPath, value, idToken) {
   const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_CONFIG.projectId}/databases/(default)/documents:runQuery`;
   const res = await fetch(url, {
     method: 'POST',
@@ -293,9 +321,9 @@ async function fetchUserDecksFromFirestore(username, idToken) {
         from: [{ collectionId: 'custom_decks' }],
         where: {
           fieldFilter: {
-            field: { fieldPath: 'username' },
+            field: { fieldPath },
             op: 'EQUAL',
-            value: { stringValue: username }
+            value: { stringValue: value }
           }
         }
       }
@@ -303,17 +331,37 @@ async function fetchUserDecksFromFirestore(username, idToken) {
   });
 
   const rows = await res.json();
-  if (rows?.error) {
-    throw new Error(`Firestore deck query failed: ${rows.error.message}`);
+  if (!res.ok || rows?.error) {
+    throw new Error(`Firestore deck query failed: ${rows?.error?.message || res.statusText}`);
   }
   if (!Array.isArray(rows)) return [];
+  return rows;
+}
+
+export async function fetchUserDecksFromFirestore(username, ownerUid, idToken) {
+  const [ownedRows, usernameRows] = await Promise.all([
+    ownerUid ? queryUserDecksFromFirestore('ownerUid', ownerUid, idToken) : [],
+    queryUserDecksFromFirestore('username', username, idToken)
+  ]);
 
   const decks = [];
-  for (const row of rows) {
+  const seenDocuments = new Set();
+  const candidates = [
+    ...ownedRows.map((row) => ({ row, isUsernameQuery: false })),
+    ...usernameRows.map((row) => ({ row, isUsernameQuery: true }))
+  ];
+  for (const { row, isUsernameQuery } of candidates) {
     if (!row?.document?.fields) continue;
     const parsed = mapFirestoreDocument(row.document.fields);
-    if (parsed.deckName && Array.isArray(parsed.deckData)) {
+    const documentKey = row.document.name || `${parsed.username}/${parsed.deckName}`;
+    if (
+      parsed.deckName &&
+      Array.isArray(parsed.deckData) &&
+      (!isUsernameQuery || !parsed.ownerUid || parsed.ownerUid === ownerUid) &&
+      !seenDocuments.has(documentKey)
+    ) {
       decks.push(parsed);
+      seenDocuments.add(documentKey);
     }
   }
   // Most recently updated first
@@ -363,10 +411,17 @@ async function resolvePlayerDeckFromFirestore(username, deckName, cardCatalog, a
   if (!authCache.token) {
     authCache.token = await authenticateFirebaseAnonymously();
   }
-  if (!deckCache.has(username)) {
-    deckCache.set(username, await fetchUserDecksFromFirestore(username, authCache.token));
+  const identity = await fetchUserIdentityFromFirestore(username, authCache.token);
+  const canonicalUsername = identity?.username || username.trim();
+  const ownerUid = identity?.uid || null;
+  const deckCacheKey = ownerUid || canonicalUsername.toLowerCase();
+  if (!deckCache.has(deckCacheKey)) {
+    deckCache.set(
+      deckCacheKey,
+      await fetchUserDecksFromFirestore(canonicalUsername, ownerUid, authCache.token)
+    );
   }
-  const userDecks = deckCache.get(username);
+  const userDecks = deckCache.get(deckCacheKey);
   if (userDecks.length === 0) {
     throw new Error(`No decks found in Firestore custom_decks for player "${username}".`);
   }
@@ -384,10 +439,10 @@ async function resolvePlayerDeckFromFirestore(username, deckName, cardCatalog, a
     chosen = selectDeckByName(userDecks, null);
   }
 
-  const cards = buildDeckFromDeckData(chosen.deckData, cardCatalog, `${username}/${chosen.deckName}`);
+  const cards = buildDeckFromDeckData(chosen.deckData, cardCatalog, `${canonicalUsername}/${chosen.deckName}`);
   return {
     deckName: chosen.deckName,
-    username,
+    username: canonicalUsername,
     cards,
     availableCount: userDecks.length
   };
@@ -1004,11 +1059,13 @@ async function main() {
 
   if (args.listDecks) {
     authCache.token = await authenticateFirebaseAnonymously();
-    const decks = await fetchUserDecksFromFirestore(args.listDecks, authCache.token);
+    const identity = await fetchUserIdentityFromFirestore(args.listDecks, authCache.token);
+    const username = identity?.username || args.listDecks.trim();
+    const decks = await fetchUserDecksFromFirestore(username, identity?.uid || null, authCache.token);
     if (decks.length === 0) {
       console.log(`No decks found for player "${args.listDecks}".`);
     } else {
-      console.log(`Decks for player "${args.listDecks}" (${decks.length}):`);
+      console.log(`Decks for player "${username}" (${decks.length}):`);
       for (const d of decks) {
         const avEntry = (d.deckData || []).find((entry) => {
           const q = typeof entry === 'string' ? entry : (entry?.id || entry?.name);
