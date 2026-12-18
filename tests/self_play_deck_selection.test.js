@@ -1,4 +1,7 @@
 import { jest } from '@jest/globals';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 describe('self-play deck name selection', () => {
   afterEach(() => {
@@ -33,6 +36,31 @@ describe('self-play deck name selection', () => {
 
     expect(selectDeckByName([mostRecent, fullDeck], null)).toBe(fullDeck);
     expect(selectDeckByName([mostRecent], '   ')).toBe(mostRecent);
+  });
+
+  test('treats nested deck as a Firestore deck name when a player is configured', async () => {
+    const { loadConfigFile } = await import('../tools/self_play.mjs');
+    const configDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'self-play-config-'));
+    const configPath = path.join(configDirectory, 'config.json');
+    try {
+      fs.writeFileSync(configPath, JSON.stringify({
+        p1: { player: 'Alice', deck: 'Carnie' },
+        p2: { player: 'Bob', deck: 'Earth and Fire Test' }
+      }));
+
+      const config = loadConfigFile(configPath);
+
+      expect(config).toMatchObject({
+        p1Player: 'Alice',
+        p1DeckName: 'Carnie',
+        p2Player: 'Bob',
+        p2DeckName: 'Earth and Fire Test'
+      });
+      expect(config.p1Deck).toBeUndefined();
+      expect(config.p2Deck).toBeUndefined();
+    } finally {
+      fs.rmSync(configDirectory, { recursive: true, force: true });
+    }
   });
 
   test('looks up the account UID using a case-insensitive username claim', async () => {

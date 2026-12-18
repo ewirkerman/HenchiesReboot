@@ -1,22 +1,23 @@
 {
     "workers": 10,
-    "games": 30,
+    "games": 20,
     "seed": 1337,
     "budget": 1500,
     "maxTurns": 25,
+    "uploadRecords": true,
     "abilities": "./llm_abilities_export.json",
     "cards": "./llm_cards_export.json",
     "out": "./self_play_report.md",
     "p1": {
         "profile": "CONTROL",
         "difficulty": "HARD",
-        "deck": "Alien deck",
-        "player": "u will lose"
+        "deck": "Pirates",
+        "player": "NSEnigma"
     },
     "p2": {
-        "profile": "AGGRO",
+        "profile": "BALANCED",
         "difficulty": "HARD",
-        "deck": "Earth and Fire Test",
-        "player": "NSEnigma"
+        "deck": "decko",
+        "player": "crookster"
     }
 }

@@ -1,5 +1,5 @@
 import { StudioState } from './state.js';
-import { updateJSONPreview } from './catalog_sync.js';
+import { updateJSONPreview, syncAbilityReadOnlyDOM } from './catalog_sync.js';
 import { ACTION_MANIFEST, EFFECT_TYPES, ACTION_CATEGORIES } from '../../engine/actions/action_index.js';
 import { getValidTargetMethods, getValidEffectTypes } from '../../ability_validation.js';
 import { generateEffectsHTML } from './ability_renderer.js';
@@ -40,6 +40,7 @@ export function calculateEffectiveZones(baseZones, payloads, currentIndex) {
 }
 
 export function handleAddEffectGroup() {
+    if (StudioState.isReadOnlyVersion) return;
     StudioState.effectGroups.push({
         targetMethod: 'SAME_AS_ACTIVATION',
         targetCount: 1,
@@ -62,12 +63,14 @@ export function handleAddEffectGroup() {
 }
 
 export function removeEffectGroup(index) {
+    if (StudioState.isReadOnlyVersion) return;
     StudioState.effectGroups.splice(index, 1);
     renderEffects();
     updateJSONPreview();
 }
 
 export function moveEffectGroup(index, direction) {
+    if (StudioState.isReadOnlyVersion) return;
     if (index + direction < 0 || index + direction >= StudioState.effectGroups.length) return;
     const temp = StudioState.effectGroups[index];
     StudioState.effectGroups[index] = StudioState.effectGroups[index + direction];
@@ -77,6 +80,7 @@ export function moveEffectGroup(index, direction) {
 }
 
 export function updateEffectGroup(index, field, value) {
+    if (StudioState.isReadOnlyVersion) return;
     if (!StudioState.effectGroups[index]) return;
     StudioState.effectGroups[index][field] = value;
     if (field === 'targetMethod') {
@@ -90,12 +94,13 @@ export function updateEffectGroup(index, field, value) {
 }
 
 export function addPayload(groupIndex) {
+    if (StudioState.isReadOnlyVersion) return;
     const group = StudioState.effectGroups[groupIndex];
     if (!group) return;
     let baseZones = group.quickTargeting?.zones || ['FIELD'];
     if (group.targetMethod === 'SAME_AS_ACTIVATION') baseZones = StudioState.activationQuickTargeting?.zones || ['FIELD'];
 
-    let effectiveZones = calculateEffectiveZones(baseZones, group.payloads, group.payloads.length);
+    const effectiveZones = calculateEffectiveZones(baseZones, group.payloads, group.payloads.length);
 
     const validActions = typeof getValidActionsForZones !== 'undefined'
         ? (group.targetMethod === 'SELF' ? EFFECT_TYPES : getValidActionsForZones(effectiveZones))
@@ -109,18 +114,24 @@ export function addPayload(groupIndex) {
 }
 
 export function removePayload(groupIndex, payloadIndex) {
+    if (StudioState.isReadOnlyVersion) return;
     StudioState.effectGroups[groupIndex].payloads.splice(payloadIndex, 1);
     renderEffects();
     updateJSONPreview();
 }
 
 export function handlePayloadDragStart(e, gIdx, pIdx) {
+    if (StudioState.isReadOnlyVersion) {
+        e.preventDefault();
+        return;
+    }
     StudioState.draggedPayloadInfo = { gIdx, pIdx };
     e.dataTransfer.effectAllowed = 'move';
     setTimeout(() => e.target.classList.add('opacity-50'), 0);
 }
 
 export function handlePayloadDragOver(e, gIdx) {
+    if (StudioState.isReadOnlyVersion) return;
     e.preventDefault();
     if (StudioState.draggedPayloadInfo && StudioState.draggedPayloadInfo.gIdx === gIdx) {
         e.dataTransfer.dropEffect = 'move';
@@ -130,6 +141,7 @@ export function handlePayloadDragOver(e, gIdx) {
 }
 
 export function handlePayloadDrop(e, targetGIdx, targetPIdx) {
+    if (StudioState.isReadOnlyVersion) return;
     e.preventDefault();
     if (!StudioState.draggedPayloadInfo || StudioState.draggedPayloadInfo.gIdx !== targetGIdx) return;
     const srcPIdx = StudioState.draggedPayloadInfo.pIdx;
@@ -244,6 +256,7 @@ function updatePayloadFields(payload, field, value) {
 }
 
 export function updatePayloadAtPath(groupIndex, payloadIndex, nestedPath, field, value) {
+    if (StudioState.isReadOnlyVersion) return;
     const payload = getPayloadAtPath(groupIndex, payloadIndex, nestedPath);
     if (!payload) return;
     updatePayloadFields(payload, field, value);
@@ -260,6 +273,7 @@ export function prettifyPayloadScript(groupIndex, payloadIndex, isNested = false
 }
 
 export function prettifyPayloadScriptAtPath(groupIndex, payloadIndex, nestedPath, button = null) {
+    if (StudioState.isReadOnlyVersion) return;
     const payload = getPayloadAtPath(groupIndex, payloadIndex, nestedPath);
     if (!payload || typeof payload.script !== 'string') return;
 
@@ -270,14 +284,18 @@ export function prettifyPayloadScriptAtPath(groupIndex, payloadIndex, nestedPath
 }
 
 export function updateGrantedAbility(gIdx, pIdx, value) {
+    if (StudioState.isReadOnlyVersion) return;
     StudioState.effectGroups[gIdx].payloads[pIdx].grantedAbilityId = resolveGrantedAbilityId(value);
-    renderEffects(); updateJSONPreview();
+    renderEffects();
+    updateJSONPreview();
 }
 
 export function updateSummonCard(gIdx, pIdx, value) {
+    if (StudioState.isReadOnlyVersion) return;
     const match = StudioState.allCards.find(c => c.name.toLowerCase() === value.toLowerCase());
     StudioState.effectGroups[gIdx].payloads[pIdx].cardId = match ? match.id : value;
-    renderEffects(); updateJSONPreview();
+    renderEffects();
+    updateJSONPreview();
 }
 
 export function updateNestedSummonCard(gIdx, pIdx, nIdx, value) {
@@ -285,6 +303,7 @@ export function updateNestedSummonCard(gIdx, pIdx, nIdx, value) {
 }
 
 export function updateSummonCardAtPath(gIdx, pIdx, nestedPath, value) {
+    if (StudioState.isReadOnlyVersion) return;
     const payload = getPayloadAtPath(gIdx, pIdx, nestedPath);
     if (!payload) return;
     const match = StudioState.allCards.find(c => c.name.toLowerCase() === value.toLowerCase());
@@ -294,6 +313,7 @@ export function updateSummonCardAtPath(gIdx, pIdx, nestedPath, value) {
 }
 
 export function addNestedPayloadAtPath(gIdx, pIdx, parentPath) {
+    if (StudioState.isReadOnlyVersion) return;
     const payload = getPayloadAtPath(gIdx, pIdx, parentPath);
     if (!payload?.nestedGroup) return;
     payload.nestedGroup.payloads.push({ type: 'MODIFY_STAT', amount: 1, stat: 'strength', duration: 'INSTANT' });
@@ -302,6 +322,7 @@ export function addNestedPayloadAtPath(gIdx, pIdx, parentPath) {
 }
 
 export function removeNestedPayloadAtPath(gIdx, pIdx, parentPath, nestedIndex) {
+    if (StudioState.isReadOnlyVersion) return;
     const payload = getPayloadAtPath(gIdx, pIdx, parentPath);
     if (!payload?.nestedGroup?.payloads) return;
     payload.nestedGroup.payloads.splice(nestedIndex, 1);
@@ -310,6 +331,7 @@ export function removeNestedPayloadAtPath(gIdx, pIdx, parentPath, nestedIndex) {
 }
 
 export function addElsePayload(gIdx, pIdx) {
+    if (StudioState.isReadOnlyVersion) return;
     const payload = StudioState.effectGroups[gIdx]?.payloads?.[pIdx];
     if (!payload) return;
     payload.elsePayloads = Array.isArray(payload.elsePayloads) ? payload.elsePayloads : [];
@@ -319,6 +341,7 @@ export function addElsePayload(gIdx, pIdx) {
 }
 
 export function removeElsePayload(gIdx, pIdx, elseIndex) {
+    if (StudioState.isReadOnlyVersion) return;
     const payload = StudioState.effectGroups[gIdx]?.payloads?.[pIdx];
     if (!Array.isArray(payload?.elsePayloads)) return;
     payload.elsePayloads.splice(elseIndex, 1);
@@ -327,6 +350,7 @@ export function removeElsePayload(gIdx, pIdx, elseIndex) {
 }
 
 export function updateGrantedAbilityAtPath(gIdx, pIdx, nestedPath, value) {
+    if (StudioState.isReadOnlyVersion) return;
     const payload = getPayloadAtPath(gIdx, pIdx, nestedPath);
     if (!payload) return;
     payload.grantedAbilityId = resolveGrantedAbilityId(value);
@@ -335,6 +359,7 @@ export function updateGrantedAbilityAtPath(gIdx, pIdx, nestedPath, value) {
 }
 
 export function updateAbilitySelectionAtPath(gIdx, pIdx, nestedPath, value) {
+    if (StudioState.isReadOnlyVersion) return;
     const payload = getPayloadAtPath(gIdx, pIdx, nestedPath);
     if (!payload) return;
     payload.abilityId = resolveGrantedAbilityId(value);
@@ -343,6 +368,7 @@ export function updateAbilitySelectionAtPath(gIdx, pIdx, nestedPath, value) {
 }
 
 export function updateNestedGroupAtPath(gIdx, pIdx, nestedPath, field, value) {
+    if (StudioState.isReadOnlyVersion) return;
     const payload = getPayloadAtPath(gIdx, pIdx, nestedPath);
     if (!payload?.nestedGroup) return;
     payload.nestedGroup[field] = value;
@@ -374,16 +400,17 @@ export function updateNestedGroup(gIdx, pIdx, field, value) {
 }
 
 export function revalidatePayloadTypes() {
+    if (StudioState.isReadOnlyVersion) return;
     if (typeof getValidActionsForZones === 'undefined') return;
 
     const fullTrigger = document.getElementById('ab-trigger') ? document.getElementById('ab-trigger').value.toUpperCase() : 'MANUAL';
 
-    StudioState.effectGroups.forEach((group, gIdx) => {
+    StudioState.effectGroups.forEach((group) => {
         let baseZones = group.quickTargeting?.zones || ['FIELD'];
         if (group.targetMethod === 'SAME_AS_ACTIVATION') baseZones = StudioState.activationQuickTargeting?.zones || ['FIELD'];
 
         group.payloads.forEach((payload, pIdx) => {
-            let effectiveZones = calculateEffectiveZones(baseZones, group.payloads, pIdx);
+            const effectiveZones = calculateEffectiveZones(baseZones, group.payloads, pIdx);
             const baseValidActions = group.targetMethod === 'SELF' ? EFFECT_TYPES : getValidActionsForZones(effectiveZones);
             const validActions = getValidEffectTypes(fullTrigger, baseValidActions);
 
@@ -430,7 +457,9 @@ export function revalidatePayloadTypes() {
 
                     if (manifest.hasNestedGroup) {
                         payload.nestedGroup = { targetMethod: 'AUTO_ALL', targetCount: 1, targetCountIsX: false, quickTargeting: { zones: ['FIELD'], alignment: ['FRIENDLY'], entityType: [CARD_TYPES.UNIT.toUpperCase()], ignoreBattlelines: false }, logicTree: { type: 'group', logicalOperator: 'AND', children: [] }, payloads: [] };
-                    } else { delete payload.nestedGroup; }
+                    } else {
+                        delete payload.nestedGroup;
+                    }
 
                     if (!manifest.validDurations.includes(payload.duration)) {
                         payload.duration = manifest.validDurations[0] || 'INSTANT';
@@ -467,10 +496,16 @@ export function renderEffects() {
         allAbilities: StudioState.allAbilities,
         allCards: StudioState.allCards,
         customTribesList: StudioState.customTribesList,
-        getValidTargetMethods
+        getValidTargetMethods,
+        requiresX: StudioState.requiresX,
+        isReadOnly: !!StudioState.isReadOnlyVersion
     };
 
     container.innerHTML = generateEffectsHTML(ctx);
+
+    if (StudioState.isReadOnlyVersion) {
+        syncAbilityReadOnlyDOM();
+    }
 }
 
 window.removeEffectGroup = removeEffectGroup;
@@ -501,7 +536,5 @@ window.updateSummonCardAtPath = updateSummonCardAtPath;
 window.updateNestedGrantedAbility = updateNestedGrantedAbility;
 window.updateNestedGroup = updateNestedGroup;
 window.revalidatePayloadTypes = revalidatePayloadTypes;
-window.addElsePayload = addElsePayload;
-window.removeElsePayload = removeElsePayload;
 window.addElsePayload = addElsePayload;
 window.removeElsePayload = removeElsePayload;

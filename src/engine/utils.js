@@ -59,6 +59,108 @@ export function getCatalogTribeMap(tribeCatalog) {
     return map;
 }
 
+/**
+ * Resolves an ability definition by `abilityId`, `instanceId`, or case-insensitive `name`.
+ * Checks `target.abilities` first, then uses the O(1) `WeakMap`-cached `state.abilityCatalog`
+ * index (or object map), falling back to live/unplayed Avatars in headless simulations.
+ */
+export function lookupCatalogAbility(state, abilityId, target = null) {
+    if (!abilityId) return null;
+    const needle = String(abilityId).toLowerCase();
+
+    const findInList = (list) => {
+        if (!Array.isArray(list)) return null;
+        for (let i = 0; i < list.length; i++) {
+            const ab = list[i];
+            if (
+                ab &&
+                (ab.abilityId === abilityId ||
+                    ab.instanceId === abilityId ||
+                    (ab.name && ab.name.toLowerCase() === needle))
+            ) {
+                return ab;
+            }
+        }
+        return null;
+    };
+
+    const onTarget = findInList(target?.abilities);
+    if (onTarget) return onTarget;
+
+    if (state?.abilityCatalog) {
+        if (Array.isArray(state.abilityCatalog)) {
+            const catIndex = getCatalogAbilityMap(state.abilityCatalog);
+            const indexed = catIndex
+                ? (catIndex.byId.get(abilityId) || catIndex.byLowerName.get(needle))
+                : null;
+            if (indexed) return indexed;
+        } else if (typeof state.abilityCatalog === 'object' && state.abilityCatalog[abilityId]) {
+            return state.abilityCatalog[abilityId];
+        }
+    }
+
+    if (state?.players) {
+        for (const pid of Object.keys(state.players)) {
+            const av = getAvatar(state, pid) || state.players[pid]?.unplayedAvatar;
+            const found = findInList(av?.abilities);
+            if (found) return found;
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Resolves a numeric payload magnitude according to the card/ability DSL,
+ * honoring `amountIsX` / `ability.paramX` before falling back to `amount`/`value`/`damage`/`delta`.
+ */
+export function resolvePayloadAmount(payload, ability = null) {
+    if (!payload || typeof payload !== 'object') return 0;
+    if (payload.amountIsX && ability?.paramX !== undefined && ability?.paramX !== null) {
+        const x = Number(ability.paramX);
+        return Number.isFinite(x) ? x : 0;
+    }
+    const raw = Number(payload.amount ?? payload.value ?? payload.damage ?? payload.delta);
+    return Number.isFinite(raw) ? raw : 0;
+}
+
+/**
+ * Fast O(board) lookup returning which battleline (`LINES`) `target` occupies on `player`,
+ * or `null` if `target` is not currently on `player.lines`.
+ */
+export function getEntityBoardLine(player, target) {
+    if (!player?.lines || !target) return null;
+    const targetId = target.instanceId || target.id;
+    for (let li = 0; li < LINES.length; li++) {
+        const lineName = LINES[li];
+        const units = player.lines[lineName];
+        if (!Array.isArray(units)) continue;
+        for (let i = 0; i < units.length; i++) {
+            const u = units[i];
+            if (u === target || (targetId && (u?.instanceId === targetId || u?.id === targetId))) {
+                return lineName;
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * Counts live non-avatar units across the specified battleline keys on `player`.
+ */
+export function countNonAvatarUnitsInLines(player, lineKeys) {
+    if (!player?.lines || !Array.isArray(lineKeys)) return 0;
+    let count = 0;
+    for (let k = 0; k < lineKeys.length; k++) {
+        const units = player.lines[lineKeys[k]];
+        if (!Array.isArray(units)) continue;
+        for (let i = 0; i < units.length; i++) {
+            if (units[i] && units[i].type !== 'avatar') count++;
+        }
+    }
+    return count;
+}
+
 export function isFieldZone(zone) {
     if (!zone) return false;
     return FIELD_ZONES.includes(String(zone).toLowerCase());
@@ -572,6 +674,7 @@ export function instantiateEntity(cardData, abilityCatalog, engineState = null, 
     if (typeof cardData === 'object' && cardData.instanceId) {
         const instance = cloneEntityFast(cardData, null);
         normalizeEntityCooldownGroups(instance);
+        if (!Array.isArray(instance.attachments)) instance.attachments = [];
         return instance;
     }
 
@@ -592,6 +695,7 @@ export function instantiateEntity(cardData, abilityCatalog, engineState = null, 
     instance.originalPower = instance.power || 0;
     instance.originalStrength = instance.strength !== undefined ? instance.strength : null;
     instance.attackedThisTurn = false;
+    if (!Array.isArray(instance.attachments)) instance.attachments = [];
 
     if (instance.abilities) {
         instance.abilities = instance.abilities.map(ab =>
@@ -604,27 +708,43 @@ export function instantiateEntity(cardData, abilityCatalog, engineState = null, 
 
 /**
  * Fast recursive structural cloner for plain JSON-compatible values.
- * Avoids JSON.stringify/parse overhead and strips undefined keys to match JSON semantics.
+ * Avoids JSON.stringify/parse overhead, strips undefined keys to match JSON semantics,
+ * and lazily guards against circular references past depth 16 with zero shallow overhead.
  */
-export function fastCloneValue(val) {
+function fastCloneInner(val, depth, seen) {
     if (val === null || typeof val !== 'object') return val;
+    if (seen) {
+        if (seen.has(val)) return seen.get(val);
+    } else if (depth > 16) {
+        seen = new WeakMap();
+    }
     if (Array.isArray(val)) {
         const len = val.length;
         const out = new Array(len);
+        if (seen) seen.set(val, out);
         for (let i = 0; i < len; i++) {
             const item = val[i];
-            out[i] = (item !== null && typeof item === 'object') ? fastCloneValue(item) : item;
+            out[i] = (item !== null && typeof item === 'object')
+                ? fastCloneInner(item, depth + 1, seen)
+                : item;
         }
         return out;
     }
     const out = {};
+    if (seen) seen.set(val, out);
     for (const key in val) {
         if (!Object.prototype.hasOwnProperty.call(val, key)) continue;
         const v = val[key];
         if (v === undefined) continue;
-        out[key] = (v !== null && typeof v === 'object') ? fastCloneValue(v) : v;
+        out[key] = (v !== null && typeof v === 'object')
+            ? fastCloneInner(v, depth + 1, seen)
+            : v;
     }
     return out;
+}
+
+export function fastCloneValue(val) {
+    return fastCloneInner(val, 0, null);
 }
 
 /**
@@ -655,6 +775,8 @@ export function cloneEntityFast(entity, host = null) {
             }
             out.attachments = clonedAtts;
         }
+    } else {
+        out.attachments = [];
     }
 
     const acts = entity.acts;
@@ -826,11 +948,42 @@ export function getAttackCost(state, entity) {
     return { readinessCost: hasEngineFlag(state, entity, 'ATTACK_EXHAUSTS') ? 'EXHAUSTS' : 'UNREADIES' };
 }
 
-export function checkReadinessAffordability(state, entity, cost, abilityKey, isHandAct = false) {
-    if (isHandAct || cost?.requiresNoReadiness) return true;
-    if (cost?.readinessCost && cost.readinessCost !== 'NONE' && cost.reuseIgnoresReadiness && (state?.abilityUses?.[abilityKey] || 0) > 0) return true;
-    const readiness = Number(entity?.readiness);
-    return (!isNaN(readiness) ? readiness : 0) >= 1;
+/**
+ * Checks whether an entity can pay an explicit readiness delta ('UNREADIES' = -1, 'EXHAUSTS' = -2)
+ * without dropping below its readiness floor (-1 normally; TIRELESS entities can always pay from >= 0).
+ */
+export function canPayReadinessDelta(state, entity, cost, abilityKey, isHandAct = false) {
+    if (isHandAct || cost?.freeAction) return true;
+    const readinessCost = cost?.readinessCost;
+    if (!readinessCost || readinessCost === 'NONE') return true;
+    if (cost.reuseIgnoresReadiness && (state?.abilityUses?.[abilityKey] || 0) > 0) return true;
+    if (hasEngineFlag(state, entity, 'TIRELESS')) return true;
+
+    const delta = readinessCost === 'EXHAUSTS' ? -2 : (readinessCost === 'UNREADIES' ? -1 : 0);
+    if (delta === 0) return true;
+
+    const raw = Number(entity?.readiness);
+    const currentReadiness = !isNaN(raw) ? raw : 0;
+    return currentReadiness + delta >= getReadinessFloor(state, entity);
+}
+
+/**
+ * Validates readiness requirements for an ability.
+ * - `requireReady = true` (default, used for MANUAL actions): requires `readiness >= 1` unless `requiresNoReadiness` is set, AND checks any explicit readiness delta.
+ * - `requireReady = false` (used for non-MANUAL triggered abilities): skips the `readiness >= 1` gate so passive triggers fire while unready/exhausted, while still requiring any explicit `readinessCost` delta (e.g. `1 -> 0` or `0 -> -1` for UNREADIES) to be payable.
+ */
+export function checkReadinessAffordability(state, entity, cost, abilityKey, isHandAct = false, requireReady = true) {
+    if (isHandAct) return true;
+    if (cost?.readinessCost && cost.readinessCost !== 'NONE' && cost.reuseIgnoresReadiness && (state?.abilityUses?.[abilityKey] || 0) > 0) {
+        return true;
+    }
+
+    if (requireReady && !cost?.requiresNoReadiness) {
+        const readiness = Number(entity?.readiness);
+        if ((!isNaN(readiness) ? readiness : 0) < 1) return false;
+    }
+
+    return canPayReadinessDelta(state, entity, cost, abilityKey, isHandAct);
 }
 
 function normalizeCostObject(costObj, isCardPlay, entityTribe) {

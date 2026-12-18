@@ -1,6 +1,7 @@
 import { Action, ACTION_REGISTRY, registerEffect } from './core.js';
-import { findEntityLocation, moveEntity, instantiateEntity } from '../utils.js';
+import { findEntityLocation, instantiateEntity, isFieldZone, moveEntity } from '../utils.js';
 import { shuffleArray } from '../prandom.js';
+import { FieldAction } from './field.js';
 
 export class SummonAction extends Action {
     emitOnEvents(engine) {
@@ -20,7 +21,9 @@ export class SummonAction extends Action {
         this.summonedInstances = [];
 
         const targetName = (this.payload.cardId || '').toLowerCase();
-        const card = engine.state.catalog ? engine.state.catalog.find(c => c.id === this.payload.cardId || (c.name && c.name.toLowerCase() === targetName)) : null;
+        const card = engine.state.catalog
+            ? engine.state.catalog.find(c => c.id === this.payload.cardId || (c.name && c.name.toLowerCase() === targetName))
+            : null;
         if (!card) return;
 
         const destZone = String(this.payload.zone || 'back').toLowerCase();
@@ -35,8 +38,12 @@ export class SummonAction extends Action {
         }
 
         const ownerId = fallbackOwner;
-
         const cardToSummon = { ...card, isToken: true };
+        const hasDurationEffect = Boolean(
+            this.payload.duration &&
+            !['INSTANT', 'PERMANENT', 'INDEFINITE'].includes(this.payload.duration)
+        );
+        const FieldActionClass = ACTION_REGISTRY['FIELD'] || FieldAction;
 
         for (let i = 0; i < (this.payload.amount ?? 1); i++) {
             const instance = instantiateEntity(cardToSummon, engine.state.abilityCatalog, engine.state, ownerId);
@@ -52,24 +59,53 @@ export class SummonAction extends Action {
                 instance.line = actualDest;
             }
 
-            moveEntity(engine, instance, ownerId, actualDest);
-            this.summonedInstances.push(instance);
+            if (instance.type !== 'spell' && isFieldZone(actualDest)) {
+                const fielded = new FieldActionClass({
+                    source: summoner,
+                    target: instance,
+                    destination: actualDest,
+                    eventContext: this.payload.eventContext,
+                    actingPlayerId,
+                    _ownerId: ownerId,
+                    _allowUnlocated: true,
+                    _suppressHistoryLog: true,
+                    _onPlaced: (eng, placed, finalZone) => {
+                        if (placed.type === 'unit') {
+                            placed.line = finalZone;
+                        }
+                        if (hasDurationEffect) {
+                            registerEffect(eng, placed, this.payload);
+                        }
+                        if (!eng.state?.simulation) {
+                            eng.state.history_log.push({
+                                text: `✨ Summoned ${placed.name} [instanceId=${placed.instanceId}].`,
+                                depth: this.getLogDepth(eng)
+                            });
+                        }
+                    }
+                }).run(engine);
 
-            if (this.payload.duration && !['INSTANT', 'PERMANENT', 'INDEFINITE'].includes(this.payload.duration)) {
-                registerEffect(engine, instance, this.payload);
-            }
+                if (fielded) {
+                    this.summonedInstances.push(instance);
+                }
+            } else {
+                moveEntity(engine, instance, ownerId, actualDest);
+                this.summonedInstances.push(instance);
 
-            engine.state.history_log.push({ text: `✨ Summoned ${instance.name} [instanceId=${instance.instanceId}].`, depth: this.getLogDepth(engine) });
+                if (hasDurationEffect) {
+                    registerEffect(engine, instance, this.payload);
+                }
 
-            if (instance.type !== 'spell' && engine.utils.isFieldZone(actualDest)) {
-                engine.emit('FIELD', { source: summoner, target: instance, eventContext: this.payload.eventContext });
-                engine.emit('BE_FIELDED', { source: summoner, target: instance, eventContext: this.payload.eventContext });
-                engine.emit('ON_FIELD', { source: summoner, target: instance, eventContext: this.payload.eventContext });
-                engine.emit('ON_BE_FIELDED', { source: summoner, target: instance, eventContext: this.payload.eventContext });
+                if (!engine.state?.simulation) {
+                    engine.state.history_log.push({
+                        text: `✨ Summoned ${instance.name} [instanceId=${instance.instanceId}].`,
+                        depth: this.getLogDepth(engine)
+                    });
+                }
             }
         }
 
-        if (this.payload.nestedGroup && this.payload.nestedGroup.payloads && this.payload.nestedGroup.payloads.length > 0) {
+        if (this.summonedInstances.length > 0 && this.payload.nestedGroup?.payloads?.length > 0) {
             const ng = this.payload.nestedGroup;
             let targets = [];
             if (ng.targetMethod === 'AUTO_ALL') targets = this.summonedInstances;

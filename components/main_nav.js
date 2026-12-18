@@ -2,7 +2,7 @@ export class MainNav extends HTMLElement {
     connectedCallback() {
         const activePage = this.getAttribute('active-page') || 'game';
         const subtitle = this.getAttribute('subtitle') || 'Match Setup Lobby';
-    
+
         // Dynamically resolve relative paths based on directory depth
         const isStudio = window.location.pathname.includes('/studios/');
         const prefix = isStudio ? '../' : './';
@@ -11,15 +11,17 @@ export class MainNav extends HTMLElement {
             { id: 'game', href: prefix + 'game.html', text: 'Game Table' },
             { id: 'deckbuilder', href: prefix + 'deckbuilder.html', text: 'Deckbuilder' },
             { id: 'creator_studio', href: isStudio ? 'creator.html' : 'studios/creator.html', text: 'Creator Studio' },
-            { id: 'tribe_studio', href: isStudio ? 'tribes.html' : 'studios/tribes.html', text: 'Tribe Studio' }
+            { id: 'tribe_studio', href: isStudio ? 'tribes.html' : 'studios/tribes.html', text: 'Tribe Studio' },
+            { id: 'statistics', href: prefix + 'statistics.html', text: 'Statistics' }
         ];
 
         const navLinksHtml = links.map(link => {
             const isActive = link.id === activePage;
-            const classes = isActive 
-                ? 'text-amber-400 border-b-2 border-amber-400 pb-0.5' 
+            const classes = isActive
+                ? 'text-amber-400 border-b-2 border-amber-400 pb-0.5'
                 : 'text-slate-400 hover:text-slate-200 transition-colors block py-2 md:py-0';
-            return `<a href="${link.href}" class="${classes}">${link.text}</a>`;
+            const ariaCurrent = isActive ? ' aria-current="page"' : '';
+            return `<a href="${link.href}" class="${classes}"${ariaCurrent}>${link.text}</a>`;
         }).join('');
         const profileLinkClass = activePage === 'profile'
             ? 'text-amber-400'

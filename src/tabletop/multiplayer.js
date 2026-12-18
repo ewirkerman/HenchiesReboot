@@ -1,12 +1,33 @@
 import { ClientState } from './client_state.js';
 import { updateUI } from './renderer.js';
-import { createGameRoom, subscribeToGameRoom, pushActionToLog, findOpenQueueRoom, sendDirectInvite, updateInviteStatus, markCompletedGameViewed } from '../firebase.js';
+import {
+    createGameRoom,
+    subscribeToGameRoom,
+    pushActionToLog,
+    findOpenQueueRoom,
+    sendDirectInvite,
+    updateInviteStatus,
+    markCompletedGameViewed,
+    recordCompletedMatch
+} from '../firebase.js';
 import { initGame, joinGame, cloneGameState, executeSacrificeDecision, playCard, executeEntityAction, endTurn, instantiateEntity, GameEngine, startTurn } from '../engine/index.js';
+import { generateAbilityDescription } from '../language_description.js';
 import { showToast } from '../ui.js';
 import { checkTurnStateForNotification } from '../profile.js';
 import { getMatchPlayerSlot } from './match_identity.js';
 
 const markedViewedGames = new Set();
+let activeRoomUnsubscribe = null;
+let lastReconstructedSnapshotKey = null;
+
+function cleanupActiveRoomSubscription() {
+    if (typeof activeRoomUnsubscribe === 'function') {
+        try { activeRoomUnsubscribe(); } catch (e) { }
+    }
+    activeRoomUnsubscribe = null;
+    lastReconstructedSnapshotKey = null;
+}
+
 const TIMELINE_STORAGE_PREFIX = 'henchies_timeline_';
 const TIMELINE_IDB_NAME = 'henchies_timeline_db';
 const TIMELINE_IDB_STORE = 'timelines';
@@ -137,7 +158,6 @@ export function resolveTimelineState(timeline, targetIndex) {
     if (!targetFrame) return null;
     if (!targetFrame.__isDelta) return deepClone(targetFrame);
 
-    // Walk backward to the nearest full keyframe
     let keyframeIdx = targetIndex;
     while (keyframeIdx > 0 && timeline[keyframeIdx]?.__isDelta) {
         keyframeIdx--;
@@ -210,8 +230,6 @@ async function loadTimelineFromIDB(roomCode) {
 async function saveTimelineToIDB(roomCode, timeline) {
     if (!roomCode || !Array.isArray(timeline) || timeline.length === 0) return;
 
-    // Never clobber IndexedDB while initial hydration is still in flight; wait for it
-    // and prepend any older frames before persisting.
     const pendingHydration = idbHydrationPromises.get(roomCode);
     let timelineToSave = timeline;
     if (pendingHydration) {
@@ -264,8 +282,6 @@ function compactTimelineSnapshot(state, isInitialFrame = false) {
         ? snap.historyLogLength
         : (Array.isArray(snap.history_log) ? snap.history_log.length : 0);
 
-    // Keep history_log & full decks on frame 0 so Restart Match has a complete pristine state;
-    // slim unrevealed deck arrays on later frames so localStorage stays ~85% smaller.
     if (!isInitialFrame) {
         snap.history_log = [];
         if (snap.players) {
@@ -289,8 +305,7 @@ function compactTimelineSnapshot(state, isInitialFrame = false) {
     return snap;
 }
 
-function loadPersistedTimeline(roomCode) {
-    // Timelines are stored in IndexedDB only so localStorage stays free for game saves.
+function loadPersistedTimeline() {
     return [];
 }
 
@@ -327,7 +342,6 @@ function hydrateTimelineFromIDB(roomCode) {
             currentFirstIdx
         });
 
-        // Backfill any earlier frames stored in IndexedDB
         if (current.length === 0 || idbFirstIdx < currentFirstIdx || idbTimeline.length > current.length) {
             const earlier = idbTimeline.filter(s => (s?.actionIndex ?? 0) < currentFirstIdx);
             ClientState.historyTimeline = current.length > 0 ? [...earlier, ...current] : idbTimeline;
@@ -387,8 +401,6 @@ function mergeHistoryTimeline(replayStates, data = null) {
         });
         ClientState.historyTimeline = nextTimeline;
     } else {
-        // Preserve all earlier frames before the current turn_start_state checkpoint,
-        // while replacing anything at or after firstActionIndex (cleanly pruning undone branches).
         const preserved = ClientState.historyTimeline.filter(s => (s?.actionIndex || 0) < firstActionIndex);
         let prevFull = preserved.length > 0
             ? resolveTimelineState(preserved, preserved.length - 1)
@@ -445,6 +457,9 @@ function hydrateAndValidateDeck(deckOption, deckLabel = 'Deck') {
             }
 
             const clone = instantiateEntity(fresh, rawAbs, null, null);
+            if (fresh.version !== undefined && clone.version === undefined) {
+                clone.version = fresh.version;
+            }
             if (clone.abilities) {
                 clone.abilities.forEach(hyd => {
                     if (hyd) {
@@ -524,6 +539,11 @@ export async function handleAIMatch(btn) {
     const username = await validateAndGetDeck();
     if (!username) return;
 
+    const localDeckOption = document.getElementById('setup-deck-select')?.value || '';
+    if (localDeckOption) {
+        localStorage.setItem('henchies_last_deck', localDeckOption);
+    }
+
     // Resolve optional custom AI deck (defaults to mirroring the player's deck)
     const aiDeckOption = document.getElementById('setup-ai-deck-select')?.value || '';
     let aiBattleDeck = ClientState.activeBattleDeck;
@@ -558,42 +578,65 @@ export async function handleAIMatch(btn) {
     const formatLabel = (key) => key.charAt(0) + key.slice(1).toLowerCase();
     const aiDisplayName = `AI (${formatLabel(difficultyKey)} • ${formatLabel(profileKey)})`;
 
-    btn.innerHTML = '⏳ Loading...';
-    btn.disabled = true;
+    const originalBtnLabel = btn ? btn.innerHTML : '🤖 Play vs AI';
+    if (btn) {
+        btn.innerHTML = '⏳ Loading...';
+        btn.disabled = true;
+    }
 
-    const gameId = 'TEST_AI_' + Date.now();
-    ClientState.roomCode = gameId;
-    ClientState.historyTimeline = [];
-    ClientState.historyTimelineRoomCode = gameId;
-    ClientState.historyPreview = null;
-    history.pushState(null, null, '#' + gameId);
+    try {
+        cleanupActiveRoomSubscription();
 
-    ClientState.localPlayerRole = 'player1';
-    ClientState.gameState = initGame(gameId, username, ClientState.activeBattleDeck, ClientState.allAbilitiesRegistry, ClientState.allCardsRegistry, ClientState.customTribesList);
-    ClientState.gameState.players.player1.startingDeck = [...ClientState.activeBattleDeck];
+        // Use ROOM_AI_ prefix so AI matches persist to Firestore and resume across navigation/devices,
+        // while keeping TEST_* strictly reserved for Creator Studio / Deckbuilder sandboxes.
+        const gameId = 'ROOM_AI_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+        ClientState.roomCode = gameId;
+        ClientState.historyTimeline = [];
+        ClientState.historyTimelineRoomCode = gameId;
+        ClientState.historyPreview = null;
 
-    ClientState.gameState = joinGame(ClientState.gameState, aiDisplayName, aiBattleDeck);
-    ClientState.gameState.players.player2.startingDeck = [...aiBattleDeck];
-    ClientState.gameState.players.player2.isAI = true;
-    ClientState.gameState.players.player2.aiDifficulty = difficultyKey;
-    ClientState.gameState.players.player2.aiProfile = profileKey;
+        ClientState.localPlayerRole = 'player1';
+        ClientState.gameState = initGame(gameId, username, ClientState.activeBattleDeck, ClientState.allAbilitiesRegistry, ClientState.allCardsRegistry, ClientState.customTribesList);
+        ClientState.gameState.queueType = 'ai';
+        ClientState.gameState.players.player1.startingDeck = [...ClientState.activeBattleDeck];
+        if (localDeckOption) ClientState.gameState.players.player1.deckId = localDeckOption;
 
-    const allowUndoChk = document.getElementById('setup-allow-undo');
-    if (allowUndoChk) ClientState.gameState.rules.allowUndo = allowUndoChk.checked;
-
-    const engine = new GameEngine(ClientState.gameState);
-    startTurn(ClientState.gameState, engine);
-
-    await createGameRoom(gameId, ClientState.gameState);
-
-    subscribeToGameRoom(gameId, (data) => {
-        if (data && data.turn_start_state) {
-            reconstructStateFromLog(data);
-            // checkTurnStateForNotification(ClientState.gameState, username); Removed local notification hook
+        ClientState.gameState = joinGame(ClientState.gameState, aiDisplayName, aiBattleDeck);
+        ClientState.gameState.queueType = 'ai';
+        ClientState.gameState.players.player2.startingDeck = [...aiBattleDeck];
+        ClientState.gameState.players.player2.isAI = true;
+        ClientState.gameState.players.player2.aiDifficulty = difficultyKey;
+        ClientState.gameState.players.player2.aiProfile = profileKey;
+        if (aiDeckOption || localDeckOption) {
+            ClientState.gameState.players.player2.deckId = aiDeckOption || localDeckOption;
         }
-    });
 
-    enterTabletop();
+        const allowUndoChk = document.getElementById('setup-allow-undo');
+        if (allowUndoChk) ClientState.gameState.rules.allowUndo = allowUndoChk.checked;
+
+        const engine = new GameEngine(ClientState.gameState);
+        startTurn(ClientState.gameState, engine);
+
+        const createTimeout = new Promise((_, rej) => setTimeout(() => rej(new Error('Database write timeout')), 5000));
+        await Promise.race([createGameRoom(gameId, ClientState.gameState), createTimeout]);
+
+        history.pushState(null, null, '#' + gameId);
+
+        activeRoomUnsubscribe = await subscribeToGameRoom(gameId, (data) => {
+            if (data && data.turn_start_state) {
+                reconstructStateFromLog(data);
+            }
+        });
+
+        enterTabletop();
+    } catch (err) {
+        console.error('[AI-MATCH] Failed to create cloud AI room:', err);
+        showToast('Failed to start AI match: ' + (err.message || 'Connection error'), 'error');
+        if (btn) {
+            btn.innerHTML = originalBtnLabel;
+            btn.disabled = false;
+        }
+    }
 }
 
 export async function handleSendChallenge(btn) {
@@ -641,8 +684,13 @@ export async function handleResumeMatch(gameId) {
         return;
     }
 
-    const username = await validateAndGetDeck();
-    if (!username) return;
+    // Resuming an existing PvP or AI match does not require re-validating a deck in the lobby dropdown,
+    // because both players' decks are already persisted inside the match's turn_start_state.
+    const username = window.HenchiesPlayerProfile?.username?.trim() || '';
+    if (!username) {
+        showToast('No signed-in username is available. Please sign in again.', 'error');
+        return;
+    }
 
     ClientState.roomCode = gameId;
     history.pushState(null, null, '#' + gameId);
@@ -650,14 +698,16 @@ export async function handleResumeMatch(gameId) {
 }
 
 export async function connectToMatch(gameId, username) {
+    cleanupActiveRoomSubscription();
     ClientState.roomCode = gameId;
     ClientState.historyTimeline = loadPersistedTimeline(gameId);
     ClientState.historyTimelineRoomCode = gameId;
     ClientState.historyPreview = null;
     await hydrateTimelineFromIDB(gameId);
     const deckSelect = document.getElementById('setup-deck-select');
-    if (deckSelect && deckSelect.value) {
-        localStorage.setItem('henchies_last_deck', deckSelect.value);
+    const selectedDeckName = deckSelect?.value || '';
+    if (selectedDeckName) {
+        localStorage.setItem('henchies_last_deck', selectedDeckName);
     }
 
     let isJoining = true;
@@ -672,13 +722,16 @@ export async function connectToMatch(gameId, username) {
     }, 8000);
 
     try {
-        await subscribeToGameRoom(gameId, async (data) => {
+        activeRoomUnsubscribe = await subscribeToGameRoom(gameId, async (data) => {
             try {
                 if (isJoining) {
                     clearTimeout(connectionTimeout);
                     isJoining = false;
 
                     if (!data || !data.turn_start_state) {
+                        if (!ClientState.activeBattleDeck) {
+                            await validateAndGetDeck();
+                        }
                         if (!ClientState.activeBattleDeck) {
                             showToast("Cannot initialize match: No deck selected. Returning to lobby.", "error");
                             document.getElementById('match-setup-screen')?.classList.remove('hidden');
@@ -689,6 +742,7 @@ export async function connectToMatch(gameId, username) {
                         ClientState.localPlayerRole = 'player1';
                         ClientState.gameState = initGame(gameId, username, ClientState.activeBattleDeck, ClientState.allAbilitiesRegistry, ClientState.allCardsRegistry, ClientState.customTribesList);
                         ClientState.gameState.players.player1.startingDeck = [...ClientState.activeBattleDeck];
+                        if (selectedDeckName) ClientState.gameState.players.player1.deckId = selectedDeckName;
 
                         const allowUndoChk = document.getElementById('setup-allow-undo');
                         if (allowUndoChk) ClientState.gameState.rules.allowUndo = allowUndoChk.checked;
@@ -714,6 +768,9 @@ export async function connectToMatch(gameId, username) {
                             enterTabletop();
                         } else if (parsedState.players.player2.isDummy) {
                             if (!ClientState.activeBattleDeck) {
+                                await validateAndGetDeck();
+                            }
+                            if (!ClientState.activeBattleDeck) {
                                 showToast("Cannot join match: No deck selected. Returning to lobby.", "error");
                                 document.getElementById('match-setup-screen')?.classList.remove('hidden');
                                 history.pushState(null, null, ' ');
@@ -724,6 +781,7 @@ export async function connectToMatch(gameId, username) {
                             reconstructStateFromLog(data);
                             ClientState.gameState = joinGame(ClientState.gameState, username, ClientState.activeBattleDeck);
                             ClientState.gameState.players.player2.startingDeck = [...ClientState.activeBattleDeck];
+                            if (selectedDeckName) ClientState.gameState.players.player2.deckId = selectedDeckName;
                             Object.defineProperty(ClientState.gameState, 'abilityCatalog', { value: ClientState.allAbilitiesRegistry, enumerable: false, configurable: true });
                             Object.defineProperty(ClientState.gameState, 'catalog', { value: ClientState.allCardsRegistry, enumerable: false, configurable: true });
                             Object.defineProperty(ClientState.gameState, 'tribeCatalog', { value: ClientState.customTribesList, enumerable: false, configurable: true });
@@ -750,7 +808,6 @@ export async function connectToMatch(gameId, username) {
                     if (data && data.turn_start_state) {
                         console.warn(`[DIAGNOSTIC-SYNC] Incoming Data Sync from Firebase. Action Log size: ${data.action_log ? data.action_log.length : 'none'}`);
                         reconstructStateFromLog(data);
-                        // checkTurnStateForNotification(ClientState.gameState, username); Removed local notification hook
                     }
                 }
             } catch (innerErr) {
@@ -772,7 +829,6 @@ export async function connectToMatch(gameId, username) {
 export function enterTabletop() {
     document.getElementById('header-room-badge').innerText = `Lobby: ${ClientState.roomCode}`;
 
-    // Safely hide lobby and anchor elements
     document.getElementById('match-setup-screen')?.classList.add('hidden');
     const anchor = document.getElementById('lobby-anchor');
     if (anchor) anchor.style.display = 'none';
@@ -782,22 +838,47 @@ export function enterTabletop() {
     updateUI();
 }
 
+function buildSnapshotReconstructionKey(roomCode, data) {
+    const rawTurnStart = typeof data.turn_start_state === 'string'
+        ? `${data.turn_start_state.length}:${data.turn_start_state.slice(0, 64)}:${data.turn_start_state.slice(-64)}`
+        : JSON.stringify(data.turn_start_state || '');
+    const actionSig = Array.isArray(data.action_log)
+        ? data.action_log.map(a => `${a?.type || ''}:${a?.actionIndex ?? ''}:${a?.targetIndex ?? ''}`).join('|')
+        : '';
+    return `${roomCode}::${data.status || 'active'}::${data.winner || ''}::${rawTurnStart}::${actionSig}`;
+}
+
 export function reconstructStateFromLog(data) {
     if (!data.turn_start_state) return;
 
-    //console.warn(`[DIAGNOSTIC-RECONSTRUCT] --- RECONSTRUCTION START ---`);
-
     try {
-        const baseState = JSON.parse(data.turn_start_state);
+        const roomCode = ClientState.roomCode || data?.gameId || '';
+        const snapshotKey = buildSnapshotReconstructionKey(roomCode, data);
+
+        // Skip duplicate Firestore server-ack snapshot echoes when we have already reconstructed
+        // the exact same turn_start_state + action_log sequence (prevents mid-AI-search clobbering).
+        if (
+            snapshotKey === lastReconstructedSnapshotKey &&
+            ClientState.gameState &&
+            Array.isArray(ClientState.historyTimeline) &&
+            ClientState.historyTimeline.length > 0
+        ) {
+            return;
+        }
+        lastReconstructedSnapshotKey = snapshotKey;
+
+        const baseState = typeof data.turn_start_state === 'string'
+            ? JSON.parse(data.turn_start_state)
+            : cloneGameState(data.turn_start_state);
+
         console.info('[HISTORY-DEBUG] reconstructStateFromLog input:', {
-            roomCode: ClientState.roomCode || data?.gameId,
+            roomCode,
             baseTurn: baseState.turnNumber,
             baseActionIndex: baseState.actionIndex || 0,
             baseHistoryLogLen: Array.isArray(baseState.history_log) ? baseState.history_log.length : null,
             payloadHistoryLogLen: Array.isArray(data.history_log) ? data.history_log.length : null,
             actionLogLen: Array.isArray(data.action_log) ? data.action_log.length : 0
         });
-        //console.warn(`[DIAGNOSTIC-RECONSTRUCT] Base State Active Player: ${baseState.activePlayerId}, Action Index: ${baseState.actionIndex}`);
 
         Object.defineProperty(baseState, 'abilityCatalog', { value: ClientState.allAbilitiesRegistry, enumerable: false, configurable: true });
         Object.defineProperty(baseState, 'catalog', { value: ClientState.allCardsRegistry, enumerable: false, configurable: true });
@@ -811,13 +892,12 @@ export function reconstructStateFromLog(data) {
         let lastRealActionIndex = 0;
 
         if (data.action_log && data.action_log.length > 0) {
-            //console.warn(`[DIAGNOSTIC-RECONSTRUCT] Action Log Length: ${data.action_log.length}`);
             const validActions = [];
             for (const action of data.action_log) {
                 if (action.type === 'UNDO') {
                     const idx = validActions.findIndex(a => a.actionIndex === action.targetIndex);
                     if (idx !== -1) validActions.splice(idx, 1);
-                    validActions.push(action); // Keep the UNDO marker to safely advance the sequence clock
+                    validActions.push(action);
                 } else {
                     validActions.push(action);
                 }
@@ -825,11 +905,8 @@ export function reconstructStateFromLog(data) {
 
             for (const action of validActions) {
                 if (action.actionIndex && action.actionIndex <= (liveState.actionIndex || 0)) {
-                    //console.warn(`[DIAGNOSTIC-RECONSTRUCT] SKIPPING action ${action.type} (Index ${action.actionIndex} <= ${liveState.actionIndex})`);
                     continue;
                 }
-
-                //console.warn(`[DIAGNOSTIC-RECONSTRUCT] EXECUTING action ${action.type} (Index ${action.actionIndex})`);
 
                 if (action.type === 'UNDO') {
                     console.log(`[REPLAY] Processed UNDO marker. Fast-forwarding clock to ${action.actionIndex}`);
@@ -889,14 +966,11 @@ export function reconstructStateFromLog(data) {
             }
         }
 
-        // Merge reconstructed snapshots into the persistent full-match history timeline
         mergeHistoryTimeline(ClientState.localReplayStates, data);
 
         liveState.lastRealActionIndex = lastRealActionIndex;
         liveState.isReconstructing = false;
         ClientState.gameState = liveState;
-
-        //console.warn(`[DIAGNOSTIC-RECONSTRUCT] FINAL STATE Active Player: ${ClientState.gameState.activePlayerId}`);
 
         Object.defineProperty(ClientState.gameState, 'abilityCatalog', { value: ClientState.allAbilitiesRegistry, enumerable: false, configurable: true });
         Object.defineProperty(ClientState.gameState, 'catalog', { value: ClientState.allCardsRegistry, enumerable: false, configurable: true });
@@ -906,9 +980,12 @@ export function reconstructStateFromLog(data) {
 
         const localUsername = window.HenchiesPlayerProfile?.username?.trim() || '';
         const localUid = window.HenchiesPlayerProfile?.uid || '';
-        checkTurnStateForNotification(ClientState.gameState, localUsername);
+        const isAiMatch = Boolean(liveState.players?.player1?.isAI || liveState.players?.player2?.isAI);
+        if (!isAiMatch) {
+            checkTurnStateForNotification(ClientState.gameState, localUsername);
+        }
 
-        // Persist completion + mark as viewed for this participant so the lobby hides it afterward
+        // 1. Cloud rooms (PvP and ROOM_AI_*): mark viewed in `games` and persist `match_records/{gameId}`
         if (liveState.status === 'finished' && ClientState.roomCode && (localUid || localUsername) && !ClientState.roomCode.startsWith('TEST_')) {
             const localPlayerId = getMatchPlayerSlot(data, localUid, localUsername);
             const isParticipant = Boolean(localPlayerId);
@@ -928,6 +1005,26 @@ export function reconstructStateFromLog(data) {
                         if (!ok) markedViewedGames.delete(dedupeKey);
                     });
                 }
+            }
+        } else if (
+            // 2. Legacy local Player-vs-AI (`TEST_AI_`) matches: upload `match_records/{gameId}`
+            // while excluding all Studio/Deckbuilder sandbox `TEST_` rooms (`PassAI` / non-`TEST_AI_`)
+            liveState.status === 'finished' &&
+            ClientState.roomCode?.startsWith('TEST_AI_') &&
+            !liveState.players?.player2?.isPassOnlyAI
+        ) {
+            const aiDedupeKey = `${ClientState.roomCode}::ai_record`;
+            if (!data.matchRecordSavedAt && !markedViewedGames.has(aiDedupeKey)) {
+                markedViewedGames.add(aiDedupeKey);
+                recordCompletedMatch(ClientState.roomCode, {
+                    roomData: data,
+                    finalState: liveState,
+                    completionMeta: {
+                        winner: liveState.winner || null
+                    }
+                }).then((saved) => {
+                    if (!saved) markedViewedGames.delete(aiDedupeKey);
+                });
             }
         }
 

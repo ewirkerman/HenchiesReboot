@@ -6,6 +6,160 @@ import { hydrateAbility } from '../../engine/utils.js';
 import { generateAbilityDescription } from '../../language_description.js';
 import { CARD_TYPES, CARD_TYPE_LABELS } from '../../engine/card_types.js';
 
+const CARD_GAMEPLAY_FIELDS = [
+    'type', 'tribe', 'genus', 'family', 'cost',
+    'power', 'health', 'maxHealth', 'strength', 'defaultLine'
+];
+
+/**
+ * Returns true only when gameplay-affecting fields or assigned abilities change.
+ * Cosmetic tweaks (art panning, developer notes, editor suffix, flavor text) do not bump versions.
+ */
+export function hasCardGameplayChanged(oldCard, newCard) {
+    if (!oldCard) return false;
+
+    for (const field of CARD_GAMEPLAY_FIELDS) {
+        if ((oldCard[field] ?? null) !== (newCard[field] ?? null)) {
+            return true;
+        }
+    }
+
+    const normalizeAbilities = (abs = []) => abs.map(a => {
+        if (typeof a === 'string') return { id: a, paramX: null, isSelectable: false };
+        return {
+            id: a.abilityId || a.id,
+            paramX: a.paramX ?? null,
+            isSelectable: !!a.isSelectable
+        };
+    });
+
+    return JSON.stringify(normalizeAbilities(oldCard.abilities)) !==
+        JSON.stringify(normalizeAbilities(newCard.abilities));
+}
+
+export const hasGameplayChanged = hasCardGameplayChanged;
+
+/**
+ * Injects a subtle version dropdown between #card-name and #card-name-suffix
+ * without disrupting either CSS Grid or Flexbox layouts.
+ */
+export function ensureVersionDropdownMounted() {
+    let selectEl = document.getElementById('card-version-select');
+    if (selectEl) return selectEl;
+
+    const nameInput = document.getElementById('card-name');
+    if (!nameInput) return null;
+
+    const suffixInput = document.getElementById('card-name-suffix');
+
+    selectEl = document.createElement('select');
+    selectEl.id = 'card-version-select';
+    selectEl.title = 'Card Version History (older versions open in read-only mode)';
+    selectEl.className = [
+        'bg-slate-900/80', 'border', 'border-slate-700/70', 'hover:border-slate-500',
+        'text-slate-400', 'text-[10px]', 'font-bold', 'rounded', 'px-1.5', 'py-1',
+        'outline-none', 'focus:border-amber-500', 'transition-colors', 'shrink-0',
+        'cursor-pointer', 'hidden'
+    ].join(' ');
+
+    selectEl.addEventListener('change', (e) => {
+        e.stopPropagation(); // Prevent bubbling into dirty-state tracker
+        const targetVer = parseInt(e.target.value, 10);
+        if (!isNaN(targetVer) && window.switchCardVersion) {
+            window.switchCardVersion(targetVer);
+        }
+    });
+
+    if (suffixInput && nameInput.parentElement === suffixInput.parentElement) {
+        // Direct siblings in the same flex/inline row: insert right between Name and Suffix
+        nameInput.parentElement.insertBefore(selectEl, suffixInput);
+    } else {
+        // Inputs are in separate labeled column wrappers (e.g. a 2-col grid):
+        // Wrap #card-name in a tight flex row so the selector sits right between Name and Suffix
+        const parent = nameInput.parentElement;
+        const rowWrapper = document.createElement('div');
+        rowWrapper.className = 'flex items-center gap-1.5 w-full';
+        parent.insertBefore(rowWrapper, nameInput);
+        nameInput.classList.add('flex-1', 'min-w-0');
+        rowWrapper.appendChild(nameInput);
+        rowWrapper.appendChild(selectEl);
+    }
+
+    return selectEl;
+}
+
+/**
+ * Locks or unlocks the card workspace when inspecting a historical version.
+ */
+export function setCardWorkspaceReadOnly(isReadOnly, viewingVersion = 1, latestVersion = 1) {
+    CardState.isReadOnlyVersion = !!isReadOnly;
+
+    const workspace = document.getElementById('workspace-card');
+    const selectEl = ensureVersionDropdownMounted();
+
+    // Manage subtle read-only banner at the top of the card workspace
+    let banner = document.getElementById('card-readonly-version-banner');
+    if (workspace && !banner) {
+        banner = document.createElement('div');
+        banner.id = 'card-readonly-version-banner';
+        banner.className = 'hidden items-center justify-between gap-2 px-3 py-1.5 mb-2 rounded-lg bg-amber-950/50 border border-amber-700/50 text-[11px] text-amber-200';
+        workspace.prepend(banner);
+    }
+
+    if (banner) {
+        if (isReadOnly) {
+            banner.innerHTML = `
+                <span>🔒 Viewing immutable snapshot <strong>v${viewingVersion}</strong> (Read-Only)</span>
+                <button type="button" data-allow-readonly="true" onclick="window.switchCardVersion(${latestVersion})"
+                        class="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold text-[10px] transition">
+                    Return to v${latestVersion} (Latest)
+                </button>
+            `;
+            banner.classList.remove('hidden');
+            banner.classList.add('flex');
+        } else {
+            banner.classList.add('hidden');
+            banner.classList.remove('flex');
+        }
+    }
+
+    if (workspace) {
+        const controls = workspace.querySelectorAll('input, select, textarea, button');
+        controls.forEach(el => {
+            if (el.id === 'card-version-select' || el.dataset.allowReadonly === 'true') {
+                el.disabled = false;
+                return;
+            }
+            el.disabled = !!isReadOnly;
+        });
+    }
+
+    if (!isReadOnly) {
+        // Re-apply type-based stat disabling rules when returning to editable mode
+        toggleStatFields();
+    }
+
+    if (selectEl) {
+        if (isReadOnly) {
+            selectEl.classList.remove('text-slate-400', 'border-slate-700/70');
+            selectEl.classList.add('text-amber-300', 'border-amber-500/70', 'bg-amber-950/50');
+        } else {
+            selectEl.classList.add('text-slate-400', 'border-slate-700/70');
+            selectEl.classList.remove('text-amber-300', 'border-amber-500/70', 'bg-amber-950/50');
+        }
+    }
+
+    // Dim/disable Save and Delete buttons while viewing an older snapshot (Clone & Test remain usable)
+    const saveBtn = document.getElementById('btn-save') || document.getElementById('save-card-btn');
+    const deleteBtn = document.getElementById('btn-delete');
+    [saveBtn, deleteBtn].forEach(btn => {
+        if (!btn) return;
+        btn.disabled = !!isReadOnly;
+        btn.classList.toggle('opacity-40', !!isReadOnly);
+        btn.classList.toggle('pointer-events-none', !!isReadOnly);
+    });
+}
+
 export function populateCardTypes() {
     const typeSelect = document.getElementById('card-type');
     if (!typeSelect) return;
@@ -62,7 +216,9 @@ export function populateFamily(currentFamily = '') {
 }
 
 export function toggleStatFields() {
-    const type = document.getElementById('card-type').value;
+    const typeEl = document.getElementById('card-type');
+    if (!typeEl) return;
+    const type = typeEl.value;
     const typeUpper = type.toUpperCase();
 
     const fieldMapping = {
@@ -76,13 +232,15 @@ export function toggleStatFields() {
     };
 
     const healthInput = document.getElementById('card-health');
-    if (type === CARD_TYPES.AVATAR && healthInput.value === '1') {
-        healthInput.value = '20';
-    } else if (type === CARD_TYPES.UNIT && healthInput.value === '20') {
-        healthInput.value = '1';
-    } else if (type !== CARD_TYPES.AVATAR && type !== CARD_TYPES.UNIT) {
-        if (healthInput.value === '1' || healthInput.value === '20') {
-            healthInput.value = ''; // Clear it out to show it is optional
+    if (healthInput && !CardState.isReadOnlyVersion) {
+        if (type === CARD_TYPES.AVATAR && healthInput.value === '1') {
+            healthInput.value = '20';
+        } else if (type === CARD_TYPES.UNIT && healthInput.value === '20') {
+            healthInput.value = '1';
+        } else if (type !== CARD_TYPES.AVATAR && type !== CARD_TYPES.UNIT) {
+            if (healthInput.value === '1' || healthInput.value === '20') {
+                healthInput.value = ''; // Clear it out to show it is optional
+            }
         }
     }
 
@@ -95,14 +253,14 @@ export function toggleStatFields() {
 
         if (manifestDef && (manifestDef.allowedTypes.includes('ALL') || manifestDef.allowedTypes.includes(typeUpper))) {
             container.classList.remove('opacity-40', 'pointer-events-none', 'grayscale');
-            if (inputEl) inputEl.disabled = false;
+            if (inputEl && !CardState.isReadOnlyVersion) inputEl.disabled = false;
         } else {
             container.classList.add('opacity-40', 'pointer-events-none', 'grayscale');
             if (inputEl) inputEl.disabled = true;
         }
     }
 
-    if (type === CARD_TYPES.EQUIPMENT) {
+    if (!CardState.isReadOnlyVersion && type === CARD_TYPES.EQUIPMENT) {
         const attachAb = CardState.allAbilities.find(a => a.name.toLowerCase() === 'attach to a unit' || a.name.toLowerCase() === 'attach');
         if (attachAb && !CardState.currentAbilities.some(a => a.id === attachAb.abilityId)) {
             CardState.currentAbilities.push({ id: attachAb.abilityId, paramX: null, isSelectable: false });
@@ -114,7 +272,17 @@ export function toggleStatFields() {
 
 export function resetForm() {
     CardState.currentEditingId = null;
+    CardState.latestVersion = 1;
+    CardState.viewingVersion = 1;
+    CardState.isReadOnlyVersion = false;
+    CardState.activeVersionAbilitySnapshots = null;
     window.location.hash = '';
+
+    const selectEl = ensureVersionDropdownMounted();
+    if (selectEl) {
+        selectEl.innerHTML = `<option value="1">v1</option>`;
+        selectEl.classList.add('hidden');
+    }
 
     const titleEl = document.getElementById('form-title') || document.getElementById('workspace-title');
     if (titleEl) titleEl.innerText = '⚡ Design New Card';
@@ -155,7 +323,7 @@ export function resetForm() {
     if (topbar) topbar.showButtons(false);
 
     populateCardTypes();
-    toggleStatFields();
+    setCardWorkspaceReadOnly(false, 1, 1);
     renderAssignedAbilities();
     updatePreview();
 }
@@ -192,8 +360,21 @@ export function buildCardState(forceId = null) {
     const selectedTribe = document.getElementById('card-tribe').value;
     const selectedTribeDefinition = CardState.customTribes.find(t => t.id === selectedTribe);
 
+    // When viewing a historical read-only version, hydrate abilities against that snapshot's frozen abilities
+    const abilityPool = (CardState.isReadOnlyVersion && Array.isArray(CardState.activeVersionAbilitySnapshots) && CardState.activeVersionAbilitySnapshots.length > 0)
+        ? [
+            ...CardState.activeVersionAbilitySnapshots,
+            ...CardState.allAbilities.filter(live => !CardState.activeVersionAbilitySnapshots.some(snap => snap.abilityId === live.abilityId))
+        ]
+        : CardState.allAbilities;
+
+    const resolvedVersion = CardState.isReadOnlyVersion && CardState.viewingVersion
+        ? CardState.viewingVersion
+        : (existingCard ? (Number(existingCard.version) || 1) : 1);
+
     const state = {
         id: searchId || ('card_' + Date.now()),
+        version: resolvedVersion,
         updatedAt: existingCard ? existingCard.updatedAt : Date.now(),
         name: document.getElementById('card-name').value || 'Unnamed Card',
         editorNameSuffix: document.getElementById('card-name-suffix')?.value.trim() || '',
@@ -220,7 +401,7 @@ export function buildCardState(forceId = null) {
         nanoArtY: nanoY,
         nanoArtScale: !isNaN(nanoScale) ? nanoScale : 110,
         abilities: (CardState.currentAbilities || []).map(obj => {
-            const ab = CardState.allAbilities.find(a => a.abilityId === obj.id);
+            const ab = abilityPool.find(a => a.abilityId === obj.id);
             if (!ab) return null;
 
             let hasX = !!ab.requiresX;
@@ -231,11 +412,13 @@ export function buildCardState(forceId = null) {
             let pX = obj.paramX;
             if (hasX && (pX === null || pX === undefined)) pX = 1;
 
-            let hydrated = hydrateAbility({ abilityId: obj.id, paramX: pX, isSelectable: obj.isSelectable }, CardState.allAbilities);
+            const hydrated = hydrateAbility({ abilityId: obj.id, paramX: pX, isSelectable: obj.isSelectable }, abilityPool);
             if (!hydrated) return null;
 
+            hydrated.version = Number(ab.version || obj.abilityVersion) || 1;
+
             try {
-                hydrated.displayDescription = generateAbilityDescription(hydrated, CardState.allAbilities, CardState.allCards, CardState.customTribes);
+                hydrated.displayDescription = generateAbilityDescription(hydrated, abilityPool, CardState.allCards, CardState.customTribes);
             } catch (e) {
                 console.warn("Failed to generate description for hydrated ability", e);
             }

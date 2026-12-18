@@ -11,5 +11,12 @@ export const CardState = {
     customTribes: [],
     currentEditingId: null,
     currentAbilities: [],
-    draggedAbilityIndex: null
+    draggedAbilityIndex: null,
+
+    // Version history & historical read-only state
+    latestVersion: 1,
+    viewingVersion: 1,
+    isReadOnlyVersion: false,
+    cardVersionsCache: {},
+    activeVersionAbilitySnapshots: null
 };

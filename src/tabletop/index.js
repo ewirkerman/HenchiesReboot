@@ -1,14 +1,41 @@
 import { CARD_CATALOG, GLOBAL_UNDO_POLICY } from '../engine/index.js';
 import { showToast, loadUI } from '../ui.js';
-import { fetchCustomAbilities, fetchCustomCards, fetchUserDecks, fetchCustomTribes, subscribeToGameRoom, subscribeToUserInvites, subscribeToActiveMatches, pushActionToLog, markCompletedGameViewed, fetchAccountProfile, db, messaging } from '../firebase.js';
+import {
+    fetchCustomAbilities,
+    fetchCustomCards,
+    fetchUserDecks,
+    fetchCustomTribes,
+    subscribeToGameRoom,
+    subscribeToUserInvites,
+    subscribeToActiveMatches,
+    pushActionToLog,
+    markCompletedGameViewed,
+    fetchAccountProfile,
+    db,
+    messaging
+} from '../firebase.js';
 import { generateAbilityDescription } from '../language_description.js';
 import { loadPlayProfile, enableTurnNotifications, listenForForegroundNotifications } from '../profile.js';
 
 import { ClientState } from './client_state.js';
 import { getMatchOpponentName, getMatchPlayerSlot } from './match_identity.js';
 import { updateUI } from './renderer.js';
-import { handleQueueMatch, handleAIMatch, handleSendChallenge, handleAcceptInvite, handleResumeMatch, connectToMatch, reconstructStateFromLog } from './multiplayer.js';
-import { handleSacrificeConfirm, handleSacrificeDecision, handleEndTurn, handleUndo, handleRestartMatch } from './interactions.js';
+import {
+    handleQueueMatch,
+    handleAIMatch,
+    handleSendChallenge,
+    handleAcceptInvite,
+    handleResumeMatch,
+    connectToMatch,
+    reconstructStateFromLog
+} from './multiplayer.js';
+import {
+    handleSacrificeConfirm,
+    handleSacrificeDecision,
+    handleEndTurn,
+    handleUndo,
+    handleRestartMatch
+} from './interactions.js';
 
 window.ClientState = ClientState;
 
@@ -67,9 +94,12 @@ window.addEventListener("unhandledrejection", function (event) {
 
 window.addEventListener('hashchange', () => {
     const newHash = window.location.hash;
-    // If the Service Worker just dropped us into a room, force a hard reload to bypass the lobby
-    if (newHash.includes('ROOM_')) {
-        console.log("[INIT] Dynamic room navigation detected. Reloading...");
+    const targetRoom = newHash.replace(/^#/, '');
+    if (targetRoom === (ClientState.roomCode || '')) return;
+
+    // Reload cleanly when navigating via Service Worker, direct hash change, or Browser Back/Forward
+    if (newHash.includes('ROOM_') || (!targetRoom && ClientState.roomCode)) {
+        console.log("[INIT] Dynamic room/lobby navigation detected. Reloading...");
         window.location.reload();
     }
 });
@@ -123,7 +153,7 @@ async function initializeApp() {
                 }
             });
         } else if (urlRoom && savedName) {
-            // Direct Room URL Routing (BYPASS LOBBY ENTIRELY)
+            // Direct Room URL Routing (BYPASS LOBBY ENTIRELY — works for both PvP ROOM_* and AI ROOM_AI_*)
             console.log(`[INIT] Direct room link detected. Connecting to ${urlRoom}...`);
 
             const anchor = document.getElementById('lobby-anchor');
@@ -158,19 +188,18 @@ async function initializeApp() {
 
             await updateLobbyData();
 
-            // Auto-trigger AI match if routed from the Deckbuilder
+            // Auto-trigger AI match if routed from the Deckbuilder.
+            // Clean up the query string BEFORE clicking so replaceState never overwrites handleAIMatch's #ROOM_AI_* hash.
             if (window.location.search.includes('auto_ai=true')) {
+                window.history.replaceState({}, document.title, window.location.pathname);
                 const btn = document.getElementById('ai-match-btn');
                 if (btn) btn.click();
-                // Clean up the URL to prevent reloading loops
-                window.history.replaceState({}, document.title, window.location.pathname);
             }
         }
 
         console.log(`[NOTIF-DEBUG] App initialized. Firebase messaging instance available: ${!!messaging}`);
 
         // Listen for foreground push notifications on the client
-        // Note: Removed the `messaging` parameter to match the updated profile.js signature
         listenForForegroundNotifications((title, body) => {
             console.log(`[NOTIF-DEBUG] Foreground callback executed! Title: ${title}`);
             showToast(`${title}: ${body}`, "info");
@@ -313,10 +342,11 @@ function getEnrichedMatches(matches, username) {
         let activePlayerName = m.players ? m.players[realActivePlayerId + "Name"] : null;
         let realStatus = m.status || 'active';
         let realWinner = m.winner || null;
+        let stateObj = null;
 
         if (m.turn_start_state) {
             try {
-                const stateObj = typeof m.turn_start_state === 'string' ? JSON.parse(m.turn_start_state) : m.turn_start_state;
+                stateObj = typeof m.turn_start_state === 'string' ? JSON.parse(m.turn_start_state) : m.turn_start_state;
                 realActivePlayerId = stateObj.activePlayerId || realActivePlayerId;
                 realTurnNumber = stateObj.turnNumber || realTurnNumber;
                 realTurnPhase = stateObj.turnPhase || realTurnPhase;
@@ -330,10 +360,37 @@ function getEnrichedMatches(matches, username) {
 
         const isCompleted = realStatus === 'finished';
         const myPlayerId = getMatchPlayerSlot(m, uid, username);
-        const isMyTurn = !isCompleted && (
-            myPlayerId ? realActivePlayerId === myPlayerId : activePlayerName === username
+
+        const isAiMatch = Boolean(
+            m.isAI ||
+            m.queueType === 'ai' ||
+            String(m.gameId || '').startsWith('ROOM_AI_') ||
+            m.initialDecks?.player1?.isAI ||
+            m.initialDecks?.player2?.isAI ||
+            stateObj?.players?.player1?.isAI ||
+            stateObj?.players?.player2?.isAI
         );
-        return { ...m, isCompleted, realWinner, isMyTurn, myPlayerId, realTurnNumber, realTurnPhase };
+
+        const isHumanTurn = myPlayerId
+            ? realActivePlayerId === myPlayerId
+            : activePlayerName === username;
+
+        // Because the AI executes client-side in the human player's browser, an AI match paused
+        // during the AI's turn still requires the human player to open/resume it to continue.
+        const isAiActiveTurn = !isCompleted && isAiMatch && !isHumanTurn;
+        const isMyTurn = !isCompleted && (isHumanTurn || isAiActiveTurn);
+
+        return {
+            ...m,
+            isCompleted,
+            realWinner,
+            isMyTurn,
+            isAiMatch,
+            isAiActiveTurn,
+            myPlayerId,
+            realTurnNumber,
+            realTurnPhase
+        };
     });
 }
 
@@ -428,17 +485,19 @@ function renderCombinedLobbyList(username) {
         `;
     });
 
-    // Group 1: Your Turn (Matches)
+    // Group 1: Your Turn / Resumable AI Matches
     myTurnMatches.forEach(m => {
         const oppName = getMatchOpponentName(m, uid, username);
         const phaseStr = (m.realTurnPhase || 'Setup').replace('_', ' ');
+        const turnBadgeLabel = m.isAiActiveTurn ? 'AI TURN (PAUSED)' : 'YOUR TURN';
+        const actionBtnLabel = m.isAiActiveTurn ? 'RESUME' : 'PLAY';
         html += `
             <div class="flex justify-between items-center p-1.5 sm:p-2 rounded-md border border-amber-500/80 bg-amber-950/30 hover:bg-amber-950/50 shadow-[0_0_8px_rgba(245,158,11,0.1)] transition group mb-1.5 cursor-pointer" onclick="window.handleResumeMatch('${m.gameId}')">
                 <div class="flex flex-col gap-0.5 flex-1 min-w-0">
                     <span class="text-[10px] sm:text-[11px] font-black text-amber-400 uppercase tracking-wider leading-none truncate">vs ${oppName}</span>
                     <div class="flex items-center gap-1.5 mt-0.5">
                         <span class="text-[9px] font-bold text-amber-500 animate-pulse flex items-center gap-1 leading-none">
-                            <span class="h-1.5 w-1.5 rounded-full bg-amber-500 shadow-[0_0_4px_#f59e0b]"></span> YOUR TURN
+                            <span class="h-1.5 w-1.5 rounded-full bg-amber-500 shadow-[0_0_4px_#f59e0b]"></span> ${turnBadgeLabel}
                         </span>
                         <span class="text-[9px] text-amber-600/70 font-semibold truncate hidden sm:inline">• T${m.realTurnNumber} • ${phaseStr}</span>
                     </div>
@@ -446,7 +505,7 @@ function renderCombinedLobbyList(username) {
                 <div class="flex items-center gap-1 shrink-0 ml-2">
                     <button onclick="if(event)event.stopPropagation(); window.handleForfeitFromLobby('${m.gameId}')" class="text-[9px] text-amber-700 hover:text-red-500 font-bold px-1.5 py-0.5 rounded transition" title="Forfeit Match">🏳️</button>
                     <button class="bg-gradient-to-r from-amber-600 to-amber-500 hover:from-amber-500 hover:to-amber-400 text-black px-2.5 sm:px-3 py-1 rounded text-[9px] font-black shadow-md transition-all active:scale-95">
-                        PLAY
+                        ${actionBtnLabel}
                     </button>
                 </div>
             </div>
@@ -474,7 +533,7 @@ function renderCombinedLobbyList(username) {
         `;
     });
 
-    // Group 3: Waiting on Opponent (Matches)
+    // Group 3: Waiting on Opponent (PvP Matches)
     waitingMatches.forEach(m => {
         const oppName = getMatchOpponentName(m, uid, username);
         const phaseStr = (m.realTurnPhase || 'Setup').replace('_', ' ');
@@ -652,16 +711,32 @@ async function updateLobbyData() {
     });
 }
 
+let pendingLobbyForfeitGameId = null;
+let pendingLobbyForfeitUntil = 0;
+
 window.handleForfeitFromLobby = async (gameId) => {
     const username = getSessionUsername();
     if (!username) {
         showToast("No signed-in username is available.", "error");
         return;
     }
-    if (!confirm("Are you sure you want to forfeit this match?")) return;
+
+    const now = Date.now();
+    if (pendingLobbyForfeitGameId !== gameId || now > pendingLobbyForfeitUntil) {
+        pendingLobbyForfeitGameId = gameId;
+        pendingLobbyForfeitUntil = now + 4000;
+        showToast("Click 🏳️ again within 4 seconds to forfeit this match.", "info");
+        return;
+    }
+
+    pendingLobbyForfeitGameId = null;
+    pendingLobbyForfeitUntil = 0;
 
     const match = latestMatches.find(item => item.gameId === gameId);
-    const playerId = getMatchPlayerSlot(match, window.HenchiesPlayerProfile?.uid || '', username);
+    const resolvedSlot = getMatchPlayerSlot(match, window.HenchiesPlayerProfile?.uid || '', username);
+    const isAiRoom = Boolean(match?.isAI || match?.queueType === 'ai' || String(gameId).startsWith('ROOM_AI_'));
+    const playerId = resolvedSlot || (isAiRoom ? 'player1' : null);
+
     const actionPayload = { type: 'FORFEIT', playerId, playerName: username, actionIndex: Date.now() };
     await pushActionToLog(gameId, actionPayload, null, null);
     showToast("Match forfeited.", "info");

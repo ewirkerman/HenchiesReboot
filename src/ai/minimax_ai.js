@@ -1,7 +1,16 @@
 // Minimax AI Engine
 import { BaseAIEngine, getActionEntityId, getFreeActionKey } from './base.js';
-import { executeSacrificeDecision } from '../engine/flow.js';
-import { getOwnerId, resolveTargetById } from '../engine/index.js';
+import { canPlayCard, executeSacrificeDecision } from '../engine/flow.js';
+import {
+  GameEngine,
+  canAffordCost,
+  evaluatePayment,
+  getEntityAvailableActions,
+  getOwnerId,
+  hasEngineFlag,
+  isNameOrIdOnBoard,
+  resolveTargetById
+} from '../engine/index.js';
 import {
   nowMs,
   getOpponentId,
@@ -28,7 +37,19 @@ import {
   isDominatedTacticalOption,
   orderActionsForPop
 } from './minimax/heuristics.js';
-import { hasBadPassiveFlag, isBriefSummon } from './minimax/ability_heuristics.js';
+import {
+  isBriefSummon,
+  isCardPlayAction,
+  resolveActionAbilities,
+  inspectAbilityPacificationProfile,
+  evaluatePacificationTargetImpact
+} from './minimax/ability_heuristics.js';
+import {
+  summarizeOpposingAttackers,
+  computeUnblockedNextTurnDamage,
+  getFairHiddenThreat
+} from './minimax/board_heuristics.js';
+import { getProfileHpWeights } from './minimax/heuristic_profiles.js';
 import { isBlockerAction } from './minimax/action_ordering.js';
 import {
   ACTION_COST_PER_STEP,
@@ -69,120 +90,81 @@ export const AI_DIFFICULTIES = {
   EASY: 50
 };
 
-const HARD_REMOVAL_PAYLOAD_TYPES = new Set([
-  'DESTROY',
-  'KILL',
-  'TRASH',
-  'BANISH',
-  'VANISH',
-  'SACRIFICE',
-  'EXILE',
-  'BOUNCE',
-  'RETURN_TO_HAND',
-  'UNFIELD',
-  'BLINK',
-  'SEND_TO_DECK',
-  'PUT_IN_DECK',
-  'STEAL',
-  'TAKE_CONTROL',
-  'TRANSFORM'
+// Tiny per-step tie-breaker on deterministic lethal scores (99999 - 0.005 * depth)
+// so 2-step direct kills strictly outrank 6-step Blocker/filler kills while still
+// satisfying >= 90000 terminal checks and formatting as 99999.0 in telemetry.
+const LETHAL_STEP_PENALTY = 0.005;
+const SHORTEST_LETHAL_REFINE_MS = 150;
+
+const MANDATORY_TARGETED_PLAY_TRIGGERS = new Set([
+  'PLAY',
+  'ON_BE_PLAYED',
+  'ON_PLAY',
+  'ON_PLAYED',
+  'MODIFY_PLAY',
+  'PLAYED'
 ]);
 
 /**
- * Inspects an ability's payloads to classify removal / disabling strength:
- * - `tier 3`: Hard removal, bounce, vanish, blink, or lethal direct damage
- * - `tier 2`: Non-lethal direct damage
- * - `tier 1.5`: Battleline displacement (`Sideline`) or strength/flag pacification (`Fear`, `Chicken`)
+ * Updates `rootMove` across an entire reused depth-1 child subtree (including
+ * attached `passChild` MIN nodes) so deeper lethal discoveries match the live
+ * root child reference and preserve `cachedSubtree` across multi-step kills.
  */
-function inspectAbilityRemovalPayloads(ability, targetDurability = Infinity) {
-  if (!Array.isArray(ability?.effects)) return { tier: 0, hitsEnemyOrAll: false, hitsAllUnits: false };
-
-  let tier = 0;
-  let maxDamage = 0;
-  let hitsEnemyOrAll = false;
-  let hitsAllUnits = false;
-
-  for (let gi = 0; gi < ability.effects.length; gi++) {
-    const group = ability.effects[gi];
-    if (!group || !Array.isArray(group.payloads)) continue;
-    const tm = String(group.targetMethod || '').toUpperCase();
-    if (tm.includes('ENEMY') || tm.includes('OPPONENT')) {
-      hitsEnemyOrAll = true;
-    } else if (tm === 'ALL_UNITS' || tm === 'ALL_OTHER_UNITS' || tm === 'ALL_NON_AVATAR_UNITS') {
-      hitsEnemyOrAll = true;
-      hitsAllUnits = true;
+function updateSubtreeRootMove(rootChild, newRootMove) {
+  const stack = [rootChild];
+  while (stack.length > 0) {
+    const curr = stack.pop();
+    if (!curr) continue;
+    curr.rootMove = newRootMove;
+    if (curr.passChild) {
+      curr.passChild.rootMove = newRootMove;
     }
-
-    for (let pi = 0; pi < group.payloads.length; pi++) {
-      const p = group.payloads[pi];
-      if (!p || typeof p !== 'object') continue;
-      const pType = String(p.type || '').toUpperCase();
-      const stat = String(p.stat || '').toLowerCase();
-
-      if (HARD_REMOVAL_PAYLOAD_TYPES.has(pType)) {
-        tier = Math.max(tier, 3);
-      } else if (pType === 'DEAL_DAMAGE' || pType === 'DAMAGE') {
-        const dmg = Math.max(0, Number(p.amount ?? p.value ?? p.damage) || 0);
-        maxDamage = Math.max(maxDamage, dmg);
-        tier = Math.max(tier, dmg > 0 && dmg >= targetDurability ? 3 : 2);
-      } else if (pType === 'MODIFY_STAT') {
-        const delta = Number(p.amount ?? p.delta ?? p.value) || 0;
-        if (stat === 'health' && delta < 0) {
-          const dmg = -delta;
-          maxDamage = Math.max(maxDamage, dmg);
-          tier = Math.max(tier, dmg >= targetDurability ? 3 : 2);
-        } else if ((stat === 'strength' || stat === 'readiness') && delta < 0) {
-          tier = Math.max(tier, 1.5);
-        }
-      } else if (pType === 'SET_STAT') {
-        const valStr = String(p.amount ?? p.value ?? '').toLowerCase();
-        const valNum = Number(p.amount ?? p.value);
-        if (stat === 'line' && valStr === 'sideline') {
-          tier = Math.max(tier, 1.75);
-        } else if (stat === 'strength' && Number.isFinite(valNum) && valNum <= 0) {
-          tier = Math.max(tier, 1.5);
-        }
-      } else if (pType === 'GRANT_ABILITY') {
-        const granted = p.ability;
-        if (granted && typeof granted === 'object' && hasBadPassiveFlag(granted)) {
-          tier = Math.max(tier, 1.5);
-        }
-      }
+    for (let i = 0; i < curr.children.length; i++) {
+      stack.push(curr.children[i]);
     }
   }
+}
 
-  return { tier, maxDamage, hitsEnemyOrAll, hitsAllUnits };
+/**
+ * Counts how many active attackers on `actorPlayer`'s board are fragile against
+ * `retaliationStr` (durability <= `retaliationStr`), optionally requiring `readiness >= 1`.
+ */
+function countActorFragileAttackers(state, actorPlayer, retaliationStr, readyOnly = false) {
+  if (!actorPlayer || retaliationStr <= 0) return 0;
+  if (!readyOnly) {
+    const summary = summarizeOpposingAttackers(state, actorPlayer);
+    if (retaliationStr === 1) return summary.hpLe1;
+    if (retaliationStr === 2) return summary.hpLe2;
+    if (retaliationStr === 3) return summary.hpLe3;
+    return summary.attackerCount;
+  }
+
+  let count = 0;
+  forEachBoardUnit(actorPlayer, (u) => {
+    const readiness = u.readiness !== undefined ? Number(u.readiness) : 1;
+    if (readiness < 1) return;
+    if ((Number(u.strength) || 0) <= 0) return;
+    const dur = Math.max(1, (Number(u.health) || 0) + (Number(u.armor) || 0));
+    if (dur <= retaliationStr) count++;
+  });
+  return count;
 }
 
 /**
  * Computes a positive priority boost for non-attack removal and disabling actions
  * (`Vanish`, `Bounce`, `Blink`, `Stomp`, `The Main Event`, `Sideshow`, `Fear`,
- * `Crack the Whip`, `Shiv`) targeting opposing threats so both MAX and MIN
- * (`FULL_CONTROL` and guard-clearing `FULL_FACE`) explore removal ahead of passive setup.
+ * `Siren's Song`, `Turn to Stone`, `Crack the Whip`, `Shiv`) targeting opposing threats.
+ * Uses channel-matched scoring for pacification spells so `Fear` / `Siren's Song` /
+ * `Turn to Stone` prioritize 2+ strength threats, manual engines (`Warhead`),
+ * equipped hosts, and anti-swarm walls (`1/6` vs `1/1`s) while giving `0` boost
+ * to zero-impact targets (`0/1 Bone Guard`) and vanilla `1/1`s.
  */
 function computeRemovalOrderingBoost(state, option, actorId, defenderId, rolloutType = null) {
   const act = option?.action;
   if (!state || !act || act.type === 'PASS') return 0;
   if (act.actionType === 'ATTACK' || act.abilityId === 'native_attack') return 0;
 
-  const sourceId = getActionEntityId(act);
-  const sourceEntity = sourceId ? resolveTargetById(state, sourceId) : null;
-  if (!sourceEntity || !Array.isArray(sourceEntity.abilities)) return 0;
-
-  const isPlay = act.type === 'PLAY_CARD' || act.actionType === 'PLAY';
-  const candidateAbilities = [];
-  for (let i = 0; i < sourceEntity.abilities.length; i++) {
-    const ab = sourceEntity.abilities[i];
-    if (!ab || typeof ab !== 'object' || ab.abilityId === 'native_attack') continue;
-    if (act.abilityId && act.abilityId !== 'native_play') {
-      if (ab.abilityId === act.abilityId) candidateAbilities.push(ab);
-    } else if (isPlay && ab.abilityId !== 'native_play') {
-      const trig = String(ab.trigger || '').toUpperCase();
-      if (trig !== 'MANUAL' && trig !== 'ACTIVATE') {
-        candidateAbilities.push(ab);
-      }
-    }
-  }
+  const candidateAbilities = resolveActionAbilities(state, act);
   if (candidateAbilities.length === 0) return 0;
 
   if (option.targetId) {
@@ -195,10 +177,28 @@ function computeRemovalOrderingBoost(state, option, actorId, defenderId, rollout
       1,
       (Number(targetEntity.health) || 0) + (Number(targetEntity.armor) || 0)
     );
+
     let bestTier = 0;
+    let bestPacifyProfile = null;
     for (let i = 0; i < candidateAbilities.length; i++) {
-      const info = inspectAbilityRemovalPayloads(candidateAbilities[i], targetDurability);
-      if (info.tier > bestTier) bestTier = info.tier;
+      const prof = inspectAbilityPacificationProfile(state, candidateAbilities[i]);
+      let tier = 0;
+      if (prof.hasHardRemoval) {
+        tier = 3;
+      } else if (prof.maxDamage > 0) {
+        tier = prof.maxDamage >= targetDurability ? 3 : 2;
+      } else if (prof.setsLine === 'sideline') {
+        tier = 1.75;
+      } else if (prof.hasPacifyEffect) {
+        tier = 1.5;
+      }
+
+      if (tier > bestTier) {
+        bestTier = tier;
+      }
+      if ((prof.hasPacifyEffect || prof.setsLine) && !bestPacifyProfile) {
+        bestPacifyProfile = prof;
+      }
     }
     if (bestTier <= 0) return 0;
 
@@ -211,6 +211,88 @@ function computeRemovalOrderingBoost(state, option, actorId, defenderId, rollout
       defLines?.bodyguard?.includes(targetEntity) ||
       defLines?.taunt?.includes(targetEntity)
     );
+
+    // Channel-matched scoring for pure pacification and positional-pacification spells
+    if (bestTier < 2 && bestPacifyProfile) {
+      const impact = evaluatePacificationTargetImpact(
+        state,
+        bestPacifyProfile,
+        targetEntity,
+        targetOwner
+      );
+      if (!impact.hasAnyImpact) return 0;
+
+      if (rolloutType === 'FULL_FACE') {
+        if (impact.lineImpact === 'UNBLOCKS_ENEMY' && isGuard) {
+          return 130 + (Math.min(6, targetDurability) * 10);
+        }
+        if (impact.retaliationStrStopped > 0 && isGuard) {
+          const readyFragile = countActorFragileAttackers(
+            state,
+            state.players?.[actorId],
+            impact.retaliationStrStopped,
+            true
+          );
+          if (readyFragile >= 2 || (readyFragile >= 1 && targetDurability >= 3)) {
+            return 70 + (readyFragile * 16);
+          }
+        }
+        return 0;
+      }
+
+      const offenseBoost = impact.effectiveStrStopped >= 2
+        ? (impact.effectiveStrStopped * 22)
+        : (impact.effectiveStrStopped > 0 ? 4 : 0);
+      const burstBoost = (impact.powerStopped * 18) + (impact.attackBurstStopped ? 28 : 0);
+      const manualBoost = impact.manualCountStopped * 26;
+      const gearBoost = impact.friendlyAttachmentCount * 22;
+      const sidelineBoost = impact.lineImpact === 'UNBLOCKS_ENEMY'
+        ? (isGuard ? 65 : 40)
+        : 0;
+
+      let antiSwarmRetalBoost = 0;
+      if (impact.retaliationStrStopped > 0 && impact.isBlockingTarget && targetDurability >= 3) {
+        const fragileAttackers = countActorFragileAttackers(
+          state,
+          state.players?.[actorId],
+          impact.retaliationStrStopped,
+          false
+        );
+        if (fragileAttackers >= 2) {
+          antiSwarmRetalBoost = 24 + Math.min(36, targetDurability * 6);
+        }
+      }
+
+      // Give vanilla 1/1s (no manuals, bursts, gear, swarm-blocking, or displacement) 0 boost
+      // so proactive plays and attacks always explore first.
+      if (
+        sidelineBoost === 0 &&
+        manualBoost === 0 &&
+        burstBoost === 0 &&
+        gearBoost === 0 &&
+        antiSwarmRetalBoost === 0 &&
+        impact.effectiveStrStopped <= 1 &&
+        targetDurability <= 2
+      ) {
+        return 0;
+      }
+
+      const guardGiftPenalty = impact.lineImpact === 'GIFTS_ENEMY_GUARD' ? 28 : 0;
+      const channelScore =
+        offenseBoost +
+        burstBoost +
+        manualBoost +
+        gearBoost +
+        sidelineBoost +
+        antiSwarmRetalBoost -
+        guardGiftPenalty;
+      if (channelScore <= 0) return 0;
+
+      const durabilityTie = channelScore >= 20 ? Math.min(18, targetDurability * 3) : 0;
+      return Math.max(12, 45 + channelScore + durabilityTie);
+    }
+
+    // Hard removal & direct damage (`tier >= 2`)
     if (rolloutType === 'FULL_FACE' && !isGuard) return 0;
 
     const isSideline = Boolean(defLines?.sideline?.includes(targetEntity));
@@ -233,10 +315,11 @@ function computeRemovalOrderingBoost(state, option, actorId, defenderId, rollout
   let bestUntargetedTier = 0;
   let hitsAll = false;
   for (let i = 0; i < candidateAbilities.length; i++) {
-    const info = inspectAbilityRemovalPayloads(candidateAbilities[i], 2);
-    if (info.hitsEnemyOrAll && info.tier > bestUntargetedTier) {
-      bestUntargetedTier = info.tier;
-      hitsAll = info.hitsAllUnits;
+    const prof = inspectAbilityPacificationProfile(state, candidateAbilities[i]);
+    const tier = prof.hasHardRemoval ? 3 : (prof.maxDamage >= 2 ? 3 : (prof.maxDamage > 0 ? 2 : 0));
+    if (prof.hitsEnemyOrAll && tier > bestUntargetedTier) {
+      bestUntargetedTier = tier;
+      hitsAll = prof.hitsAllUnits;
     }
   }
   if (bestUntargetedTier < 2 || !defenderId) return 0;
@@ -484,6 +567,17 @@ export class MinimaxAI extends BaseAIEngine {
   }
 
   /**
+   * Returns true only when `sim.lethal` is 100% deterministic under the active
+   * difficulty mode (always in `UNFAIR`; requires zero ancestor or current-step
+   * RNG/hidden-deck sampling in Fair mode).
+   */
+  isGuaranteedDeterministicLethal(parentNode, sim) {
+    if (!sim?.lethal) return false;
+    if (this.unfair) return true;
+    return !parentNode?.nonDeterministic && !sim.nonDeterministic;
+  }
+
+  /**
    * Captures a canonical signature for a `Blocker` activation in `parentState`
    * so directly consecutive `Blocker` activations from the same source break
    * symmetry lexicographically without restricting interleaved `Scurry` / attack combos.
@@ -500,6 +594,85 @@ export class MinimaxAI extends BaseAIEngine {
       'blocker';
     const targetSig = getSourceBranchSignature(parentState, opt.targetId);
     return `${actorId}|${abilKey}::${targetSig}`;
+  }
+
+  /**
+   * Computes a step-level play-commitment patience offset (Approach C) when casting
+   * a pure pacification spell (or a positional-pacification spell whose line shift
+   * does not unblock anything) from hand onto an enemy unit.
+   * Keeps `scoreHand` / card draw / sacrifice math untouched while holding `Fear`
+   * (even with 2 copies in hand) against vanilla `1/1`s unless facing lethal danger.
+   */
+  computePlayCommitmentPenalty(baseState, move, opponentId) {
+    if (this.myopicHeuristics || !baseState || !move?.action || !move.targetId) return 0;
+    const act = move.action;
+    if (!isCardPlayAction(act)) return 0;
+
+    const sourceId = getActionEntityId(act);
+    const sourceEntity = sourceId ? resolveTargetById(baseState, sourceId) : null;
+    if (!sourceEntity || String(sourceEntity.type || '').toLowerCase() !== 'spell') return 0;
+
+    const targetEntity = resolveTargetById(baseState, move.targetId);
+    if (!targetEntity || targetEntity.type === 'avatar') return 0;
+    const targetOwner = targetEntity.ownerId || getOwnerId(baseState, targetEntity);
+    if (!targetOwner || targetOwner === this.playerId) return 0;
+
+    const abilities = resolveActionAbilities(baseState, act);
+    if (abilities.length === 0) return 0;
+
+    let appliesCommitment = true;
+    for (let i = 0; i < abilities.length; i++) {
+      const prof = inspectAbilityPacificationProfile(baseState, abilities[i]);
+      if (!prof.isPureOrPositionalPacify) {
+        appliesCommitment = false;
+        break;
+      }
+      if (!prof.isPurePacify) {
+        const impact = evaluatePacificationTargetImpact(baseState, prof, targetEntity, targetOwner);
+        if (impact.lineImpact === 'UNBLOCKS_ENEMY') {
+          appliesCommitment = false;
+          break;
+        }
+      }
+    }
+    if (!appliesCommitment) return 0;
+
+    const boardWeight = this.profile?.boardWeight || 3;
+    const { selfHpWeight } = getProfileHpWeights(this.profile || {});
+    const baseCommitment = (2.6 * boardWeight) + (1.6 * selfHpWeight);
+
+    // Keep patience strong for 1 and 2 copies in hand; relax only on 3+ copies.
+    const actor = baseState.players?.[this.playerId];
+    let copiesInHand = 0;
+    if (Array.isArray(actor?.hand) && sourceEntity.id) {
+      for (let i = 0; i < actor.hand.length; i++) {
+        if (actor.hand[i]?.id === sourceEntity.id) copiesInHand++;
+      }
+    }
+    let mult = copiesInHand >= 3 ? 0.40 : (copiesInHand === 2 ? 0.88 : 1.0);
+
+    // Relax patience immediately if facing lethal danger on the opposing turn.
+    const opponent = opponentId ? baseState.players?.[opponentId] : null;
+    if (opponentId && opponent) {
+      const incoming = computeUnblockedNextTurnDamage(baseState, opponentId, this.playerId);
+      const pHp = incoming.defenderHealth || 0;
+      const effIncoming = incoming.unblockedDamage + getFairHiddenThreat(baseState, opponent);
+      if (pHp > 0 && (pHp <= 4 || effIncoming >= pHp - 1)) {
+        mult *= 0.20;
+      } else if (pHp > 0 && pHp <= 7 && effIncoming >= pHp - 3) {
+        mult *= 0.50;
+      }
+
+      const oppHandLen = opponent.hand?.length || 0;
+      const oppDeckLen = opponent.deck?.length || 0;
+      if (oppHandLen === 0 && oppDeckLen === 0) {
+        mult *= 0.25;
+      } else if (oppHandLen === 0) {
+        mult *= 0.65;
+      }
+    }
+
+    return baseCommitment * mult;
   }
 
   refineTopNonDeterministicChildren(simState, rootNode, opponentId) {
@@ -558,7 +731,8 @@ export class MinimaxAI extends BaseAIEngine {
       );
       if (!more.success) continue;
 
-      const prevRaw = child.staticScore + ACTION_COST_PER_STEP;
+      const childCommitment = child._commitmentPenalty || 0;
+      const prevRaw = child.staticScore + ACTION_COST_PER_STEP + childCommitment;
       const totalCount = child.sampleCount + more.samples;
       const combinedRecords = (Array.isArray(child._sampleRecords) && Array.isArray(more.sampleRecords))
         ? [...child._sampleRecords, ...more.sampleRecords]
@@ -566,7 +740,7 @@ export class MinimaxAI extends BaseAIEngine {
 
       let blendedRaw;
       if (combinedRecords && combinedRecords.length > 0 && combinedRecords.every((r) => r.lethal)) {
-        blendedRaw = 99999;
+        blendedRaw = this.unfair ? 99999 : 4500;
       } else {
         blendedRaw = ((prevRaw * child.sampleCount) + (more.rawScore * more.samples)) / totalCount;
       }
@@ -576,7 +750,10 @@ export class MinimaxAI extends BaseAIEngine {
         child.stateHash = hashGameState(child.state);
       }
 
-      child.staticScore = blendedRaw >= 90000 ? 99999 : (blendedRaw - ACTION_COST_PER_STEP);
+      child.staticScore = blendedRaw >= 90000
+        ? (99999 - LETHAL_STEP_PENALTY)
+        : (blendedRaw - ACTION_COST_PER_STEP - childCommitment);
+      child.stagnantSteps = child.staticScore > (rootNode.staticScore + 0.05) ? 0 : 1;
       child.sampleCount = totalCount;
       extraSamples += more.samples;
     }
@@ -727,11 +904,12 @@ export class MinimaxAI extends BaseAIEngine {
    */
   materializeCachedRollout(entry, passMin, captureDebugEndState) {
     const rawReply = entry.depthNeutralReplyScore;
+    const parentCommitment = passMin.parent?._commitmentPenalty || 0;
     const adjustedReply = !Number.isFinite(rawReply)
       ? Infinity
       : (Math.abs(rawReply) >= 80000
         ? rawReply
-        : rawReply - (ACTION_COST_PER_STEP * passMin.depth));
+        : rawReply - (ACTION_COST_PER_STEP * passMin.depth) - parentCommitment);
 
     const beatsPassStatic = adjustedReply < passMin.staticScore;
     return {
@@ -770,10 +948,16 @@ export class MinimaxAI extends BaseAIEngine {
     }
 
     let initialMinScore = maxNode.staticScore;
-    if (isPlayerDead(oppState, this.playerId)) {
+    const parentCommitment = maxNode._commitmentPenalty || 0;
+    const selfDeadAtHandover = isPlayerDead(oppState, this.playerId);
+    const oppDeadAtHandover = Boolean(opponentId && isPlayerDead(oppState, opponentId));
+    if (selfDeadAtHandover) {
       initialMinScore = -99999;
-    } else if (opponentId && isPlayerDead(oppState, opponentId)) {
-      initialMinScore = 99999;
+    } else if (oppDeadAtHandover) {
+      // Never promote a Fair-mode single-sample (`chosenState`) RNG kill up to 99999.
+      initialMinScore = (!this.unfair && maxNode.nonDeterministic)
+        ? maxNode.staticScore
+        : (99999 - (LETHAL_STEP_PENALTY * maxNode.depth));
     } else {
       let oppEval = evaluateStateWithProfile(oppState, this.playerId, this.profile, false).total;
       if (!Number.isNaN(oppEval)) {
@@ -782,7 +966,7 @@ export class MinimaxAI extends BaseAIEngine {
         }
         initialMinScore = Math.abs(oppEval) >= 80000
           ? oppEval
-          : (oppEval - (ACTION_COST_PER_STEP * maxNode.depth));
+          : (oppEval - (ACTION_COST_PER_STEP * maxNode.depth) - parentCommitment);
       }
     }
 
@@ -801,7 +985,34 @@ export class MinimaxAI extends BaseAIEngine {
 
     minNode.rolloutStateHash = rolloutStateHash;
     minNode.oppStateKey = oppStateKey;
-    minNode.minFrontier = [minNode];
+    if (selfDeadAtHandover || oppDeadAtHandover) {
+      minNode.minRollouts = [
+        {
+          type: 'FULL_CONTROL',
+          complete: true,
+          score: initialMinScore,
+          steps: [],
+          status: 'terminal',
+          endState: (this.debug && !this.isPondering) ? oppState : null,
+          postStateHash: rolloutStateHash
+        },
+        {
+          type: 'FULL_FACE',
+          complete: true,
+          score: initialMinScore,
+          steps: [],
+          status: 'terminal',
+          endState: (this.debug && !this.isPondering) ? oppState : null,
+          postStateHash: rolloutStateHash
+        }
+      ];
+      minNode.totalMinExpansions = 2;
+      minNode.minimaxScore = initialMinScore;
+      minNode.exhausted = true;
+      minNode.minFrontier = [];
+    } else {
+      minNode.minFrontier = [minNode];
+    }
     maxNode.passChild = minNode;
     backpropagate(maxNode);
     return minNode;
@@ -1040,9 +1251,10 @@ export class MinimaxAI extends BaseAIEngine {
       const depthNeutralScore = isTerminalScore
         ? rawScore
         : rawScore + (OPPONENT_STEP_TIEBREAKER * (step + 1));
+      const parentCommitment = passMin.parent?._commitmentPenalty || 0;
       score = isTerminalScore
         ? rawScore
-        : depthNeutralScore - (ACTION_COST_PER_STEP * passMin.depth);
+        : depthNeutralScore - (ACTION_COST_PER_STEP * passMin.depth) - parentCommitment;
 
       steps.push({ move: selectedAction, label: selectedLabel });
 
@@ -1234,7 +1446,7 @@ export class MinimaxAI extends BaseAIEngine {
 
   expandMaxNode(node, maxFrontier, visitedMaxHashes, opponentId, stats) {
     const maxDepthCap = this.getEffectiveMaxSearchDepth();
-    if (node.depth >= maxDepthCap) {
+    if (node.depth >= maxDepthCap || (opponentId && isPlayerDead(node.state, opponentId))) {
       node.exhausted = true;
       return null;
     }
@@ -1318,24 +1530,53 @@ export class MinimaxAI extends BaseAIEngine {
       if (nextMove.action.isFree && nextMove.action.actionKey) {
         lethalFreeActions.add(getFreeActionKey(nextMove.action, nextMove.targetId));
       }
-      const lethalNode = createSearchNode({
+
+      if (this.isGuaranteedDeterministicLethal(node, sim)) {
+        const lethalScore = 99999 - (LETHAL_STEP_PENALTY * childDepth);
+        const lethalNode = createSearchNode({
+          type: 'MAX',
+          state: sim.state,
+          stateHash: sim.stateHash,
+          staticScore: lethalScore,
+          parent: node,
+          rootMove: node.rootMove,
+          move: nextMove,
+          depth: childDepth,
+          usedFreeActions: lethalFreeActions,
+          nonDeterministic: node.nonDeterministic || sim.nonDeterministic,
+          sampleCount: sim.samples
+        });
+        lethalNode.exhausted = true;
+        lethalNode.minimaxScore = lethalScore;
+        node.children.push(lethalNode);
+        backpropagate(lethalNode);
+        return { rootMove: node.rootMove, depth: childDepth, score: lethalScore };
+      }
+
+      // Fair-mode stochastic / post-sample lethal: reward proportional to parent board
+      // value (or 4500 if all samples of a clean-prefix RNG move killed immediately)
+      // without falsely claiming a deterministic 99999 win or aborting search early.
+      const rawStochasticLethal = !node.nonDeterministic
+        ? 4500
+        : Math.min(4000, node.staticScore + 60);
+      const adjustedStochasticScore = rawStochasticLethal - (ACTION_COST_PER_STEP * childDepth);
+      const stochasticLethalNode = createSearchNode({
         type: 'MAX',
         state: sim.state,
         stateHash: sim.stateHash,
-        staticScore: 99999,
+        staticScore: adjustedStochasticScore,
         parent: node,
         rootMove: node.rootMove,
         move: nextMove,
         depth: childDepth,
         usedFreeActions: lethalFreeActions,
-        nonDeterministic: node.nonDeterministic || sim.nonDeterministic,
+        nonDeterministic: true,
         sampleCount: sim.samples
       });
-      lethalNode.exhausted = true;
-      lethalNode.minimaxScore = 99999;
-      node.children.push(lethalNode);
-      backpropagate(lethalNode);
-      return node.rootMove;
+      stochasticLethalNode.exhausted = true;
+      node.children.push(stochasticLethalNode);
+      this.ensurePassMinChild(stochasticLethalNode, opponentId);
+      return null;
     }
 
     // Culprit C: Record single-sample deterministic UNFAIR moves (including deck draws)
@@ -1344,7 +1585,9 @@ export class MinimaxAI extends BaseAIEngine {
       visitedMaxHashes.set(sim.stateHash, childDepth);
     }
 
-    const adjustedScore = sim.rawScore - (ACTION_COST_PER_STEP * childDepth);
+    const stepCommitment = this.computePlayCommitmentPenalty(node.state, nextMove, opponentId);
+    const totalCommitment = (node._commitmentPenalty || 0) + stepCommitment;
+    const adjustedScore = sim.rawScore - (ACTION_COST_PER_STEP * childDepth) - totalCommitment;
     const childFreeActions = new Set(node.usedFreeActions);
     if (nextMove.action.isFree && nextMove.action.actionKey) {
       childFreeActions.add(getFreeActionKey(nextMove.action, nextMove.targetId));
@@ -1363,7 +1606,11 @@ export class MinimaxAI extends BaseAIEngine {
       nonDeterministic: node.nonDeterministic || sim.nonDeterministic,
       sampleCount: sim.samples
     });
+    childNode._commitmentPenalty = totalCommitment;
     childNode.lastBlockerParentSig = childBlockerSig;
+    childNode.stagnantSteps = adjustedScore > (node.staticScore + 0.05)
+      ? 0
+      : ((node.stagnantSteps || 0) + 1);
 
     node.children.push(childNode);
     if (childDepth < maxDepthCap) {
@@ -1424,6 +1671,8 @@ export class MinimaxAI extends BaseAIEngine {
     const maxDepthCap = this.getEffectiveMaxSearchDepth();
     let activeMaxDepth = Math.min(maxDepthCap, Math.max(this.baselineMaxDepth, initialMaxDepth));
     let lastRoundLeaderUnverified = false;
+    let bestLethal = null;
+    let lethalRefineDeadline = deadline;
 
     // Establish baseline Delta_MIN(root) up front so every unverified Ply-1 child
     // and deeper MAX node inherits a realistic opponent-turn prior immediately.
@@ -1444,20 +1693,31 @@ export class MinimaxAI extends BaseAIEngine {
       }
     }
 
-    while (nowMs() < deadline) {
+    while (nowMs() < (bestLethal ? lethalRefineDeadline : deadline)) {
       const now = nowMs();
+      const effectiveDeadline = bestLethal ? lethalRefineDeadline : deadline;
+      const effectiveDepthCap = bestLethal
+        ? Math.max(1, bestLethal.depth - 1)
+        : maxDepthCap;
+      if (activeMaxDepth > effectiveDepthCap) {
+        activeMaxDepth = effectiveDepthCap;
+      }
+
       const currentLeader = findCurrentWinningMaxLeaf(rootNode);
       const leaderMinAlreadyExhausted = Boolean(
+        bestLethal ||
         !minOpponentId ||
         isMaxLeafVerified(currentLeader, minOpponentId, this.minVerificationChecks)
       );
 
       // Verification-debt gating: allow one initial cold-tree burst to build depth > 1,
       // then pause MAX expansion whenever the active #1 leaf is still unverified.
+      // Once a deterministic lethal is found at depth > 2, spend a brief MAX-only pass
+      // checking strictly shallower depths (`< bestLethal.depth - 1`) for direct kills.
       const allowInitialColdBurst = initialMaxDepth <= 1 && stats.pingPongRounds === 0;
       const canExpandMax =
         maxFrontier.length > 0 &&
-        now < maxFreezeCutoff &&
+        (bestLethal ? now < effectiveDeadline : now < maxFreezeCutoff) &&
         (allowInitialColdBurst || leaderMinAlreadyExhausted);
 
       if (canExpandMax) {
@@ -1465,43 +1725,75 @@ export class MinimaxAI extends BaseAIEngine {
         const activeMaxSliceMs = lastRoundLeaderUnverified
           ? Math.max(25, Math.floor(this.maxSliceMs * 0.4))
           : this.maxSliceMs;
-        const sliceEnd = now < maxCutoff
-          ? Math.min(maxCutoff, maxFreezeCutoff, now + activeMaxSliceMs)
-          : Math.min(maxFreezeCutoff, now + 25);
+        const sliceEnd = bestLethal
+          ? effectiveDeadline
+          : (now < maxCutoff
+            ? Math.min(maxCutoff, maxFreezeCutoff, now + activeMaxSliceMs)
+            : Math.min(maxFreezeCutoff, now + 25));
         const maxStart = nowMs();
 
         while (nowMs() < sliceEnd && maxFrontier.length > 0) {
           let pick = pickBestMaxNode(maxFrontier, activeMaxDepth, this.maxExpansionDecay);
 
-          if (!pick.node && pick.hasDepthDeferred && activeMaxDepth < maxDepthCap) {
-            activeMaxDepth = Math.min(maxDepthCap, activeMaxDepth + 2);
+          if (!pick.node && pick.hasDepthDeferred && activeMaxDepth < effectiveDepthCap) {
+            activeMaxDepth = Math.min(effectiveDepthCap, activeMaxDepth + 2);
             pick = pickBestMaxNode(maxFrontier, activeMaxDepth, this.maxExpansionDecay);
           }
 
           if (!pick.node) {
-            stats.maxStopReason = 'exhausted';
+            stats.maxStopReason = bestLethal ? 'lethal' : 'exhausted';
             break;
           }
 
-          const lethalMove = this.expandMaxNode(
+          const lethalHit = this.expandMaxNode(
             pick.node,
             maxFrontier,
             visitedMaxHashes,
             opponentId,
             stats
           );
-          if (lethalMove) {
-            stats.maxStopReason = 'lethal';
-            stats.maxMs += nowMs() - maxStart;
-            stats.minStopReason = 'skipped';
-            return { lethalMove, stats };
+          if (lethalHit) {
+            const isShorterLethal =
+              !bestLethal ||
+              lethalHit.depth < bestLethal.depth ||
+              (lethalHit.depth === bestLethal.depth && lethalHit.score > bestLethal.score);
+
+            if (isShorterLethal) {
+              if (!bestLethal) {
+                lethalRefineDeadline = Math.min(deadline, nowMs() + SHORTEST_LETHAL_REFINE_MS);
+              }
+              bestLethal = lethalHit;
+            }
+
+            // Depth <= 2 cannot be shortened further (Phase 1 already scanned all 1-ply moves).
+            if (bestLethal.depth <= 2 || this.isPondering) {
+              stats.maxStopReason = 'lethal';
+              stats.maxMs += nowMs() - maxStart;
+              stats.minStopReason = 'skipped';
+              return { lethalMove: bestLethal.rootMove, stats };
+            }
+
+            const nextCap = Math.max(1, bestLethal.depth - 1);
+            if (activeMaxDepth > nextCap) activeMaxDepth = nextCap;
+            if (nowMs() >= lethalRefineDeadline) break;
           }
         }
 
         stats.maxMs += nowMs() - maxStart;
+        if (bestLethal) {
+          stats.maxStopReason = 'lethal';
+          stats.minStopReason = 'skipped';
+          return { lethalMove: bestLethal.rootMove, stats };
+        }
         if (maxFrontier.length === 0) {
           stats.maxStopReason = 'exhausted';
         }
+      }
+
+      if (bestLethal) {
+        stats.maxStopReason = 'lethal';
+        stats.minStopReason = 'skipped';
+        return { lethalMove: bestLethal.rootMove, stats };
       }
 
       if (!minOpponentId) {
@@ -1581,6 +1873,190 @@ export class MinimaxAI extends BaseAIEngine {
   // Public BaseAIEngine Contract Implementation
   // ==========================================================================
 
+  /**
+   * Evaluates actual turn-playability of the remaining hand on a post-sacrifice
+   * `simState` (where `turnPhase === 'ACTION_PHASE'` and post-harvest resources are active):
+   * - Credits genuinely playable cards (including 3:1 Carnie-converted `2–3` cost tribe units
+   *   and `FRIENDLY` `FIELD` equipment/buffs sequenced after a playable unit in hand).
+   * - Penalizes affordable-but-stalled cards with 0 valid targets or unmet conditions
+   *   (e.g. `Reanimate` with no matching units in `discard`, or targetless reactive spells)
+   *   so `determineSacrifice` harvests dead conditional cards ahead of live plays.
+   * - Breaks equal-ramp ties in favor of keeping unique proactive bodies (`unit`/`artifact`/`equipment`)
+   *   and higher-curve plays rather than defaulting to `hand[0]` insertion order.
+   */
+  evaluateSacrificeHandPlayability(simState) {
+    const simPlayer = simState?.players?.[this.playerId];
+    const hand = simPlayer?.hand;
+    if (!simPlayer || !Array.isArray(hand) || hand.length === 0) return 0;
+
+    let sharedEngine = null;
+    const getEngine = () => {
+      if (!sharedEngine) sharedEngine = new GameEngine(simState);
+      return sharedEngine;
+    };
+
+    let hasFriendlyUnitOnBoard = false;
+    forEachBoardUnit(simPlayer, () => {
+      hasFriendlyUnitOnBoard = true;
+    });
+
+    const entries = new Array(hand.length);
+    const playableUnitEntries = [];
+
+    for (let i = 0; i < hand.length; i++) {
+      const card = hand[i];
+      if (!card) {
+        entries[i] = null;
+        continue;
+      }
+
+      const payment = evaluatePayment(simState, simPlayer, card, card.cost, 0, true);
+      const affordable = Boolean(payment?.success || canAffordCost(simState, simPlayer, card, card.cost, 0, true)?.success);
+      let playableNow = false;
+
+      if (affordable && canPlayCard(simState, this.playerId, card)?.success) {
+        const cardId = card.instanceId || card.id;
+        const available = getEntityAvailableActions(simState, this.playerId, cardId, {
+          entity: card,
+          zone: 'hand',
+          getEngine
+        });
+        const hasMandatoryTargetedPlay = Boolean(
+          card.abilities?.some(
+            (ab) =>
+              MANDATORY_TARGETED_PLAY_TRIGGERS.has(ab.trigger) &&
+              ab.activation?.method === 'PLAYER_CHOICE'
+          )
+        );
+        playableNow = available.some((act) => {
+          if (act.type !== 'PLAY' && !act.isPlayAbility) return false;
+          if (act.abilityId === 'native_play' && hasMandatoryTargetedPlay) return false;
+          if (act.requiresTarget && (!Array.isArray(act.validTargets) || act.validTargets.length === 0)) {
+            return false;
+          }
+          return true;
+        });
+      }
+
+      const costByTribe = getCardCostByTribe(simState, simPlayer, card);
+      let totalCost = 0;
+      for (const req of Object.values(costByTribe)) {
+        totalCost += Number(req) || 0;
+      }
+
+      const entry = {
+        card,
+        payment,
+        affordable,
+        playableNow,
+        totalCost
+      };
+      entries[i] = entry;
+      if (playableNow && card.type === 'unit') {
+        playableUnitEntries.push(entry);
+      }
+    }
+
+    // Detect friendly-field equipment/buffs (e.g. `Skull Shovel`) whose only barrier
+    // at turn start is an empty ally board when another playable unit in hand can deploy first.
+    if (!hasFriendlyUnitOnBoard && playableUnitEntries.length > 0) {
+      const availCarnie = simPlayer.resources?.Carnie?.current || 0;
+
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry || !entry.affordable || entry.playableNow) continue;
+        const { card, payment: cPay } = entry;
+        if (!cPay?.success) continue;
+        if (hasEngineFlag(simState, card, 'UNIQUE_ENTITY') && isNameOrIdOnBoard(simState, this.playerId, card)) {
+          continue;
+        }
+
+        const mandatoryChoices = Array.isArray(card.abilities)
+          ? card.abilities.filter(
+            (ab) =>
+              MANDATORY_TARGETED_PLAY_TRIGGERS.has(ab.trigger) &&
+              ab.activation?.method === 'PLAYER_CHOICE'
+          )
+          : [];
+        if (mandatoryChoices.length === 0) continue;
+
+        const targetsFriendlyFieldUnit = mandatoryChoices.every((ab) => {
+          const qt = ab.activation?.quickTargeting;
+          if (!qt?.zones?.includes('FIELD')) return false;
+          const align = qt.alignment;
+          const allowsFriendly = !Array.isArray(align) || align.length === 0 ||
+            align.includes('FRIENDLY') || align.includes('ANY');
+          const types = qt.entityType;
+          const allowsUnit = !Array.isArray(types) || types.length === 0 || types.includes('UNIT');
+          return allowsFriendly && allowsUnit;
+        });
+        if (!targetsFriendlyFieldUnit) continue;
+
+        const canSequenceAfterUnit = playableUnitEntries.some((uEntry) => {
+          if (uEntry.card === card || !uEntry.payment?.success) return false;
+          const uPay = uEntry.payment;
+          if ((uPay.carnieDeduct || 0) + (cPay.carnieDeduct || 0) > availCarnie) return false;
+          if (
+            uPay.entityTribe &&
+            uPay.entityTribe !== 'Carnie' &&
+            uPay.entityTribe === cPay.entityTribe
+          ) {
+            const availTribe = simPlayer.resources?.[uPay.entityTribe]?.current || 0;
+            if ((uPay.tribeDeduct || 0) + (cPay.tribeDeduct || 0) > availTribe) return false;
+          } else if (cPay.entityTribe && cPay.entityTribe !== 'Carnie') {
+            const availTribe = simPlayer.resources?.[cPay.entityTribe]?.current || 0;
+            if ((cPay.tribeDeduct || 0) > availTribe) return false;
+          }
+
+          return mandatoryChoices.every(
+            (ab) =>
+              !ab.activation?.logicTree ||
+              getEngine().evaluateLogicTree(ab.activation.logicTree, uEntry.card, card, null)
+          );
+        });
+
+        if (canSequenceAfterUnit) {
+          entry.playableNow = true;
+        }
+      }
+    }
+
+    let adjustment = 0;
+    const seenPlayableIds = new Set();
+    const seenStalledIds = new Set();
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry) continue;
+      const { card, affordable, playableNow, totalCost } = entry;
+      const cardKey = card.id || card.name || '';
+
+      if (playableNow) {
+        if (!seenPlayableIds.has(cardKey)) {
+          seenPlayableIds.add(cardKey);
+          const isProactivePermanent =
+            card.type === 'unit' ||
+            card.type === 'artifact' ||
+            card.type === 'equipment';
+          adjustment += 2.5 +
+            (isProactivePermanent ? 1.25 : 0) +
+            (Math.min(4, totalCost) * 0.35);
+        } else {
+          adjustment += 0.4;
+        }
+      } else if (affordable) {
+        if (!seenStalledIds.has(cardKey)) {
+          seenStalledIds.add(cardKey);
+          adjustment -= 5.0;
+        } else {
+          adjustment -= 7.0;
+        }
+      }
+    }
+
+    return adjustment;
+  }
+
   determineSacrifice(state) {
     this.cachedSubtree = null;
     this.cachedSubtreeSkipReason = null;
@@ -1651,6 +2127,8 @@ export class MinimaxAI extends BaseAIEngine {
         sacrificeEval: true
       }).total;
       if (Number.isNaN(score)) continue;
+
+      score += this.evaluateSacrificeHandPlayability(simState);
 
       const simPlayer = simState.players?.[this.playerId];
       const simMaxResByTribe = getPlayerMaxResByTribe(simPlayer);
@@ -1803,7 +2281,10 @@ export class MinimaxAI extends BaseAIEngine {
     } else {
       rootNode = this.cachedSubtree;
       rootNode.state = simState;
-      rootNode.staticScore = currentScore - (ACTION_COST_PER_STEP * rootNode.depth);
+      rootNode.staticScore =
+        currentScore -
+        (ACTION_COST_PER_STEP * rootNode.depth) -
+        (rootNode._commitmentPenalty || 0);
       rootNode.usedFreeActions = new Set(this.usedFreeActions);
 
       const rebased = rebaseSubtreeAsRoot(rootNode, maxDepthCap, this.unfair);
@@ -1857,10 +2338,10 @@ export class MinimaxAI extends BaseAIEngine {
       const existingChild = rootNode.children.find((c) => isActionSameSignature(c.rootMove, opt));
 
       if (existingChild) {
-        existingChild.rootMove = opt;
+        updateSubtreeRootMove(existingChild, opt);
         existingChild.move = opt;
         existingChild.lastBlockerParentSig = ply1BlockerSig;
-        if (existingChild.staticScore >= 90000) {
+        if (existingChild.staticScore >= 90000 && (this.unfair || !existingChild.nonDeterministic)) {
           if (this.debug) console.log(`[MinimaxAI] LETHAL REUSED (Ply 1). Executing.`);
           return { move: opt, minimaxScore: 99999, passBaselineScore: currentScore, exhausted: true };
         }
@@ -1912,13 +2393,17 @@ export class MinimaxAI extends BaseAIEngine {
         entityBestMoves[entityId].attempted++;
       }
 
-      if (sim.lethal) {
+      if (this.isGuaranteedDeterministicLethal(rootNode, sim)) {
         if (this.debug) console.log(`[MinimaxAI] LETHAL DISCOVERED (Ply 1). Executing.`);
         return { move: opt, minimaxScore: 99999, passBaselineScore: currentScore, exhausted: true };
       }
 
+      const rawPly1Score = sim.lethal ? 4500 : sim.rawScore;
+      const ply1Commitment = sim.lethal
+        ? 0
+        : this.computePlayCommitmentPenalty(simState, opt, opponentId);
       const jitter = Math.random() * 0.01;
-      const finalScore = (sim.rawScore - ACTION_COST_PER_STEP) + jitter;
+      const finalScore = (rawPly1Score - ACTION_COST_PER_STEP - ply1Commitment) + jitter;
 
       if (entityId && entityBestMoves[entityId]) {
         if (!entityBestMoves[entityId].best || finalScore > entityBestMoves[entityId].best.score) {
@@ -1954,9 +2439,11 @@ export class MinimaxAI extends BaseAIEngine {
         nonDeterministic: sim.nonDeterministic,
         sampleCount: sim.samples
       });
+      childNode._commitmentPenalty = ply1Commitment;
       childNode.deckChanged = Boolean(sim.deckChanged);
       childNode._sampleRecords = sim.sampleRecords || null;
       childNode.lastBlockerParentSig = ply1BlockerSig;
+      childNode.stagnantSteps = finalScore > (currentScore + 0.05) ? 0 : 1;
 
       rootNode.children.push(childNode);
       if (maxDepthCap > 1) {
@@ -1970,10 +2457,16 @@ export class MinimaxAI extends BaseAIEngine {
 
     // Immediately execute any legal, already-proven multi-step lethal preserved by
     // TreeReuse instead of re-entering Phase 2 and risking a time-cap drop.
+    // Prefers shortest remaining deterministic lethal (`child.minimaxScore` carries `-0.005 * depth`).
     let reusedLethalChild = null;
     for (const child of rootNode.children) {
       if (child.minimaxScore >= 90000 && dedupedOptions.includes(child.rootMove)) {
-        if (!reusedLethalChild || child.staticScore > reusedLethalChild.staticScore) {
+        if (
+          !reusedLethalChild ||
+          child.minimaxScore > reusedLethalChild.minimaxScore ||
+          (child.minimaxScore === reusedLethalChild.minimaxScore &&
+            child.staticScore > reusedLethalChild.staticScore)
+        ) {
           reusedLethalChild = child;
         }
       }
@@ -2033,7 +2526,9 @@ export class MinimaxAI extends BaseAIEngine {
           `MAX:+${stats.maxExpanded}, MIN:+${stats.minExpanded}, TreeReuse:${stats.reuseStatus}). Executing.`
         );
       }
-      const chosenLethalChild = rootNode.children.find((c) => c.rootMove === lethalMove);
+      const chosenLethalChild = rootNode.children.find(
+        (c) => c.rootMove === lethalMove || isActionSameSignature(c.rootMove, lethalMove)
+      );
       if (this.reuseTree && chosenLethalChild) {
         if (this.unfair || !chosenLethalChild.nonDeterministic) {
           this.cachedSubtree = chosenLethalChild;
@@ -2129,18 +2624,14 @@ export class MinimaxAI extends BaseAIEngine {
     let bestChosenLeaf = null;
     let bestMinimaxScore = passBaselineScore;
 
-    if (bestStrictChild) {
-      if (!passVerified || bestStrictScore > passBaselineScore) {
-        bestChild = bestStrictChild;
-        bestChosenLeaf = bestStrictLeaf;
-        bestMinimaxScore = bestStrictScore;
-      }
-    } else if (bestAnyChild) {
-      if (!passVerified || bestAnyScore > passBaselineScore) {
-        bestChild = bestAnyChild;
-        bestChosenLeaf = bestAnyLeaf;
-        bestMinimaxScore = bestAnyScore;
-      }
+    if (bestStrictChild && (!passVerified || bestStrictScore > passBaselineScore)) {
+      bestChild = bestStrictChild;
+      bestChosenLeaf = bestStrictLeaf;
+      bestMinimaxScore = bestStrictScore;
+    } else if (bestAnyChild && (!passVerified || bestAnyScore > passBaselineScore)) {
+      bestChild = bestAnyChild;
+      bestChosenLeaf = bestAnyLeaf;
+      bestMinimaxScore = bestAnyScore;
     }
 
     // Difficulty-based suboptimal root move selection (EASY / MEDIUM):
@@ -2157,12 +2648,13 @@ export class MinimaxAI extends BaseAIEngine {
         passVerified ? passBaselineScore : -Infinity,
         bestMinimaxScore - this.selectionScoreSlack
       );
+      const useStrictPool = Boolean(bestStrictChild && bestChild === bestStrictChild);
       const eligibleRootPool = [];
 
       for (const child of rootNode.children) {
         let candScore = child.minimaxScore;
         let candLeaf = findCurrentWinningMaxLeaf(child);
-        if (bestStrictChild) {
+        if (useStrictPool) {
           const strictSub = getVerifiedMaxSubtree(child, minOpponentId, strictChecks);
           if (!strictSub.leaf) continue;
           candScore = strictSub.score;

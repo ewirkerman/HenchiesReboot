@@ -61,13 +61,9 @@ export class TransformAction extends Action {
             originalOwnerId: target.originalOwnerId,
             readiness: target.readiness,
             acts: target.acts,
-            isToken: target.isToken
+            isToken: target.isToken,
+            attachments: keptAttachments
         };
-
-        // Only re-apply the attachments array if we actually kept something
-        if (keptAttachments.length > 0) {
-            preserved.attachments = keptAttachments;
-        }
 
         const loc = findEntityLocation(engine, target);
 

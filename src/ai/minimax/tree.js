@@ -15,6 +15,14 @@ export const MAX_FRONTIER_EFFECTIVE_SPAN_FLOOR = 15.0;
 export const MAX_FRONTIER_EFFECTIVE_SPAN_CAP = 120.0;
 export const MAX_FRONTIER_DEPTH_PENALTY = 0.025;
 export const MAX_FRONTIER_DEPTH_CAP = 6;
+// Progressive penalty for 2+ consecutive non-improving MAX steps (leaves improving
+// moves and 1-step setup/sacrifice plays at 0 penalty while curbing flat 2^k subsets).
+export const MAX_FRONTIER_STAGNANT_PENALTY = 0.22;
+
+function getNodeCommitmentPenalty(node) {
+  const val = Number(node?._commitmentPenalty);
+  return Number.isFinite(val) ? Math.max(0, val) : 0;
+}
 
 /**
  * Builds the canonical transposition table key used across `visitedMaxHashes`
@@ -48,6 +56,7 @@ export function createSearchNode({
     stateHash,
     staticScore,
     minimaxScore: staticScore,
+    _commitmentPenalty: 0,
     parent,
     children: [],
     passChild: null,
@@ -63,6 +72,7 @@ export function createSearchNode({
     sampleCount: sampleCount || 1,
     deckChanged: false,
     lastBlockerParentSig: null,
+    stagnantSteps: 0,
     visitedMinHashes,
     minFrontier: [],
     totalMinExpansions: 0,
@@ -283,16 +293,18 @@ export function recomputeMinSubtree(
   parentStaticScore,
   rootMove,
   depthShift = 0,
-  rolloutStateHash = null
+  rolloutStateHash = null,
+  commitmentShift = 0
 ) {
   minNode.depth = newDepth;
   minNode.rootMove = rootMove;
 
-  // Shift `minNode.staticScore` by the rebased MAX step-cost offset without
-  // overwriting `oppDepth === 0`'s evaluated post-handover `oppState` score
+  // Shift `minNode.staticScore` by the rebased MAX step-cost and commitment offsets
+  // without overwriting `oppDepth === 0`'s evaluated post-handover `oppState` score
   // (or terminal +/-99999 handover outcomes) with `parentStaticScore`.
-  if (depthShift !== 0 && Math.abs(minNode.staticScore) < 80000) {
-    minNode.staticScore += ACTION_COST_PER_STEP * depthShift;
+  const totalScoreShift = (ACTION_COST_PER_STEP * depthShift) + (Number(commitmentShift) || 0);
+  if (totalScoreShift !== 0 && Math.abs(minNode.staticScore) < 80000) {
+    minNode.staticScore += totalScoreShift;
   }
 
   const rolloutIdentityMismatch = Array.isArray(minNode.minRollouts) &&
@@ -309,10 +321,10 @@ export function recomputeMinSubtree(
   }
   if (rolloutStateHash) minNode.rolloutStateHash = rolloutStateHash;
 
-  if (depthShift !== 0 && Array.isArray(minNode.minRollouts)) {
+  if (totalScoreShift !== 0 && Array.isArray(minNode.minRollouts)) {
     for (const rollout of minNode.minRollouts) {
       if (rollout.complete && Math.abs(rollout.score) < 80000) {
-        rollout.score += ACTION_COST_PER_STEP * depthShift;
+        rollout.score += totalScoreShift;
       }
       if (rollout.complete && rollout.postStateHash &&
         rollout.postStateHash !== rolloutStateHash) {
@@ -333,7 +345,15 @@ export function recomputeMinSubtree(
     ? minNode.minimaxScore
     : minNode.staticScore;
   for (const child of minNode.children) {
-    const childScore = recomputeMinSubtree(child, newDepth, parentStaticScore, rootMove, depthShift);
+    const childScore = recomputeMinSubtree(
+      child,
+      newDepth,
+      parentStaticScore,
+      rootMove,
+      depthShift,
+      null,
+      commitmentShift
+    );
     if (childScore < worst) worst = childScore;
   }
 
@@ -343,8 +363,8 @@ export function recomputeMinSubtree(
 
 /**
  * Rebases a cached child subtree as the new depth-0 root for the next action in the same turn,
- * shifting step-cost offsets cleanly, propagating verified ancestor priors to unverified nodes,
- * and rebuilding `visitedMaxHashes` (`Map<hash, minDepth>`) and `maxFrontier`.
+ * shifting step-cost and commitment offsets cleanly, propagating verified ancestor priors to
+ * unverified nodes, and rebuilding `visitedMaxHashes` (`Map<hash, minDepth>`) and `maxFrontier`.
  *
  * When `allowSingleSampleTranspositions` is true (e.g. `UNFAIR` mode where deck order and
  * PRNG trajectories are single-sample deterministic), single-sample nodes still populate
@@ -356,10 +376,12 @@ export function rebaseSubtreeAsRoot(
   allowSingleSampleTranspositions = false
 ) {
   const depthShift = newRoot.depth;
+  const rootCommitmentShift = getNodeCommitmentPenalty(newRoot);
   newRoot.parent = null;
   newRoot.rootMove = null;
   newRoot.move = null;
   newRoot.lastBlockerParentSig = null;
+  newRoot.stagnantSteps = 0;
 
   const visitedMaxHashes = new Map();
   const maxFrontier = [];
@@ -372,8 +394,21 @@ export function rebaseSubtreeAsRoot(
     node.depth = Math.max(0, node.depth - depthShift);
     node.rootMove = topLevelRootMove;
 
-    if (depthShift !== 0 && Math.abs(node.staticScore) < 80000) {
-      node.staticScore += ACTION_COST_PER_STEP * depthShift;
+    const prevCommitment = getNodeCommitmentPenalty(node);
+    const nextCommitment = Math.max(0, prevCommitment - rootCommitmentShift);
+    node._commitmentPenalty = nextCommitment;
+    const scoreShift = (ACTION_COST_PER_STEP * depthShift) + (prevCommitment - nextCommitment);
+
+    if (scoreShift !== 0 && Math.abs(node.staticScore) < 80000) {
+      node.staticScore += scoreShift;
+    }
+
+    if (node.depth === 0 || !node.parent) {
+      node.stagnantSteps = 0;
+    } else {
+      node.stagnantSteps = node.staticScore > (node.parent.staticScore + 0.05)
+        ? 0
+        : ((node.parent.stagnantSteps || 0) + 1);
     }
 
     const hash = node.stateHash || (node.state ? hashGameState(node.state) : null);
@@ -417,7 +452,8 @@ export function rebaseSubtreeAsRoot(
         node.staticScore,
         topLevelRootMove,
         depthShift,
-        hash
+        hash,
+        rootCommitmentShift
       );
       rebuildMinFrontier(node.passChild);
       reusedMinChecks += node.passChild.totalMinExpansions || 0;
@@ -566,7 +602,11 @@ export function pickBestMaxNode(maxFrontier, activeMaxDepth, expansionDecay = 0.
 
     const expPenalty = node.expansions / (node.expansions + halfSat);
     const depthPenalty = Math.min(node.depth, MAX_FRONTIER_DEPTH_CAP) * MAX_FRONTIER_DEPTH_PENALTY;
-    const priority = norm - expPenalty - depthPenalty;
+    const stagnantSteps = node.stagnantSteps || 0;
+    const stagnantPenalty = stagnantSteps > 1
+      ? Math.min(1.5, (stagnantSteps - 1) * MAX_FRONTIER_STAGNANT_PENALTY)
+      : 0;
+    const priority = norm - expPenalty - depthPenalty - stagnantPenalty;
 
     if (priority > bestPriority) {
       bestPriority = priority;

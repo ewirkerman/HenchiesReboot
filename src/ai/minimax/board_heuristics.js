@@ -24,9 +24,11 @@ import {
   hasBadPassiveFlag,
   isPureFlagWrapper,
   hasSelfDestructEffect,
+  getSelfDestructPayoffTier,
   isSacrificeUnit,
   isSpentEntryAbility,
   isPureSelfAttackStrengthAbility,
+  isAttackGatedAbility,
   getHarmfulSelfAbilityMagnitude,
   isHarmfulAbility,
   getPermanentUnitStats,
@@ -296,7 +298,8 @@ export function isUnitProtectedByBattleline(lineName, occupiedLines) {
 /**
  * Decomposes a unit's permanent non-play abilities into independent capability buckets:
  * - `manualScore`: activated `MANUAL`/`ACTIVATE` abilities (gated by `!BLOCK_ACT`, boosted when protected).
- * - `proactivePassiveScore`: non-combat/offensive triggered passives & auras (boosted when protected).
+ * - `attackGatedPassiveScore`: `ON_ATTACK` / `MODIFY_ATTACK` / `WOULD_ATTACK` bursts (gated by `!BLOCK_ATTACK`).
+ * - `proactivePassiveScore`: non-combat/aura triggered passives (boosted when protected).
  * - `reactivePassiveScore`: personal `BE_ATTACKED`/`BE_HIT`/`BE_KILLED`/`BE_TRASHED`/`BE_UNFIELDED` triggers (valued most when exposed).
  * - `harmfulPassiveScore`: self-harm debuffs like `Burning` (always penalized).
  * - `hasTapManual`: whether the unit has a readiness-gated manual ability.
@@ -304,19 +307,20 @@ export function isUnitProtectedByBattleline(lineName, occupiedLines) {
 export function analyzeUnitAbilities(unit, state = null) {
   const result = {
     manualScore: 0,
+    attackGatedPassiveScore: 0,
     proactivePassiveScore: 0,
     reactivePassiveScore: 0,
     harmfulPassiveScore: 0,
     hasTapManual: false
   };
-  if (!Array.isArray(unit?.abilities)) return result;
+  if (!unit) return result;
 
-  for (let i = 0; i < unit.abilities.length; i++) {
-    const ab = unit.abilities[i];
+  const seenAbilityIds = new Set();
+  const scoreSingleAbility = (ab, hostEntity) => {
     if (
       !ab ||
       typeof ab !== 'object' ||
-      isTemporaryAbility(unit, ab) ||
+      isTemporaryAbility(hostEntity, ab) ||
       ab.abilityId === 'native_attack' ||
       ab.abilityId === 'native_play' ||
       isSpentEntryAbility(ab) ||
@@ -324,27 +328,42 @@ export function analyzeUnitAbilities(unit, state = null) {
       hasBadPassiveFlag(ab) ||
       isPureFlagWrapper(ab)
     ) {
-      continue;
+      return;
     }
+
+    if (ab.abilityId) seenAbilityIds.add(ab.abilityId);
 
     const harmfulSelfMag = getHarmfulSelfAbilityMagnitude(ab, state);
     if (harmfulSelfMag > 0) {
-      const permX = getPermanentAbilityParamX(unit, ab);
+      const permX = getPermanentAbilityParamX(hostEntity, ab);
       const durationScale = permX > 0 ? Math.min(3.0, Math.sqrt(permX)) : 1.0;
       result.harmfulPassiveScore -= Math.min(4.5, harmfulSelfMag * 0.9 * durationScale);
-      continue;
+      return;
     }
 
     const isSelfDestruct = hasSelfDestructEffect(ab);
-    const baseVal = isSelfDestruct ? 0.35 : 2.0;
-    const permX = getPermanentAbilityParamX(unit, ab);
+    let baseVal = 2.0;
+    let isFodderSelfDestruct = false;
+    if (isSelfDestruct) {
+      const payoffTier = getSelfDestructPayoffTier(ab);
+      if (payoffTier === 'HARD_REMOVAL') {
+        baseVal = 2.5;
+      } else if (payoffTier === 'ACTIVE_PAYOFF') {
+        baseVal = 1.4;
+      } else {
+        baseVal = 0.35;
+        isFodderSelfDestruct = true;
+      }
+    }
+
+    const permX = getPermanentAbilityParamX(hostEntity, ab);
     const permXBonus = permX > 0 ? Math.min(2.5, Math.sqrt(permX) * 0.8) : 0;
     const val = baseVal + permXBonus;
     const trigger = String(ab.trigger || '').toUpperCase();
 
     if (trigger === 'MANUAL' || trigger === 'ACTIVATE') {
       result.manualScore += val;
-      if (!isSelfDestruct) {
+      if (!isFodderSelfDestruct) {
         const cost = ab.cost;
         const isFreeOrNoReadiness = Boolean(
           cost?.freeAction ||
@@ -355,10 +374,34 @@ export function analyzeUnitAbilities(unit, state = null) {
           result.hasTapManual = true;
         }
       }
+    } else if (isAttackGatedAbility(ab)) {
+      result.attackGatedPassiveScore += val;
     } else if (isReactiveExposedTrigger(ab)) {
       result.reactivePassiveScore += val;
     } else {
       result.proactivePassiveScore += val;
+    }
+  };
+
+  if (Array.isArray(unit.abilities)) {
+    for (let i = 0; i < unit.abilities.length; i++) {
+      scoreSingleAbility(unit.abilities[i], unit);
+    }
+  }
+
+  // Also include `HOST`-scoped abilities living directly on attached equipment
+  // (e.g. `Acorn of the Ages`'s `Nutholder`) without double-counting granted abilities.
+  if (Array.isArray(unit.attachments)) {
+    for (let ai = 0; ai < unit.attachments.length; ai++) {
+      const att = unit.attachments[ai];
+      if (!Array.isArray(att?.abilities)) continue;
+      for (let i = 0; i < att.abilities.length; i++) {
+        const ab = att.abilities[i];
+        if (!ab || typeof ab !== 'object') continue;
+        if (String(ab.triggerScope || '').toUpperCase() !== 'HOST') continue;
+        if (ab.abilityId && seenAbilityIds.has(ab.abilityId)) continue;
+        scoreSingleAbility(ab, att);
+      }
     }
   }
 
@@ -372,9 +415,12 @@ export function analyzeUnitAbilities(unit, state = null) {
 export function scoreNonPlayAbilities(unit, positionCtx = null, state = null) {
   const analysis = analyzeUnitAbilities(unit, state);
   const canAct = !state || !hasEngineFlag(state, unit, 'BLOCK_ACT');
+  const canAttack = !state || (!hasEngineFlag(state, unit, 'BLOCK_ATTACK') && canUnitAttack(unit));
   const manualVal = canAct ? analysis.manualScore : 0;
+  const attackGatedVal = canAttack ? analysis.attackGatedPassiveScore : 0;
   const reactiveScale = (positionCtx && !positionCtx.isActiveDeterrentLine) ? 0.35 : 1.0;
   return manualVal +
+    attackGatedVal +
     analysis.proactivePassiveScore +
     (analysis.reactivePassiveScore * reactiveScale) +
     analysis.harmfulPassiveScore;
@@ -424,7 +470,8 @@ export function hasAttackOrTapAbility(unit, activeStrength = 0) {
     if (!ab || typeof ab !== 'object' || isTemporaryAbility(unit, ab)) return false;
     if (ab.abilityId === 'native_play') return false;
     if (ab.abilityId === 'native_attack') return activeStrength > 0;
-    if (hasBadPassiveFlag(ab) || isPureFlagWrapper(ab) || hasSelfDestructEffect(ab)) return false;
+    if (hasBadPassiveFlag(ab) || isPureFlagWrapper(ab)) return false;
+    if (hasSelfDestructEffect(ab) && getSelfDestructPayoffTier(ab) === 'PURE_FODDER') return false;
 
     const trigger = String(ab.trigger || '').toUpperCase();
     if (trigger !== 'MANUAL' && trigger !== 'ACTIVATE') return false;
@@ -445,6 +492,54 @@ export function getEntityPower(state, player, entity) {
 }
 
 /**
+ * Single-pass O(board) summary of a player's active attackers (`attackerCount`,
+ * `totalStrength`, and durability buckets `hpLe1`/`hpLe2`/`hpLe3`) so `scoreBoardSide`
+ * can price high-HP blocker retaliation against `1/1` swarms vs. single large attackers.
+ */
+export function summarizeOpposingAttackers(state, opposingPlayer) {
+  const summary = {
+    attackerCount: 0,
+    totalStrength: 0,
+    hpLe1: 0,
+    hpLe2: 0,
+    hpLe3: 0
+  };
+  if (!opposingPlayer) return summary;
+
+  forEachBoardUnit(opposingPlayer, (unit) => {
+    if (isTemporarySummon(unit)) return;
+    if (hasEngineFlag(state, unit, 'BLOCK_ATTACK') || !canUnitAttack(unit)) return;
+
+    const perm = getPermanentUnitStats(unit);
+    const atkStr = perm.strength + getAttackTriggerStrengthBonus(unit, true);
+    const hasAttackOutput =
+      atkStr > 0 ||
+      perm.power > 0 ||
+      (Array.isArray(unit.abilities) && unit.abilities.some((ab) => isAttackGatedAbility(ab)));
+    if (!hasAttackOutput) return;
+
+    summary.attackerCount++;
+    summary.totalStrength += Math.max(1, atkStr);
+    const durability = perm.health + perm.armor;
+    if (durability <= 1) summary.hpLe1++;
+    if (durability <= 2) summary.hpLe2++;
+    if (durability <= 3) summary.hpLe3++;
+  });
+
+  return summary;
+}
+
+function countFragileAttackersForRetaliation(opposingAttackers, retaliationStr) {
+  if (!opposingAttackers || opposingAttackers.attackerCount === 0 || retaliationStr <= 0) {
+    return 0;
+  }
+  if (retaliationStr === 1) return opposingAttackers.hpLe1;
+  if (retaliationStr === 2) return opposingAttackers.hpLe2;
+  if (retaliationStr === 3) return opposingAttackers.hpLe3;
+  return opposingAttackers.attackerCount;
+}
+
+/**
  * Evaluates all permanent non-avatar units on `player`'s side of the board.
  * `targetHpWeight` is the HP weight of the opposing Avatar threatened by `player`'s units
  * (`oppHpWeight` when `isOpponent === false`, `selfHpWeight` when `isOpponent === true`).
@@ -458,7 +553,8 @@ export function scoreBoardSide(
   targetHpWeight,
   avatarHp,
   details,
-  collectDetails
+  collectDetails,
+  opposingAttackers = null
 ) {
   let total = 0;
   const sign = isOpponent ? -1 : 1;
@@ -495,7 +591,7 @@ export function scoreBoardSide(
     const attackTriggerStr = canAttack ? getAttackTriggerStrengthBonus(unit, true) : 0;
     const activeStrength = canAttack ? (permStats.strength + attackTriggerStr) : 0;
     const concentrationBonus = (canAttack && !hasBlockTargetAvatar && activeStrength > 1)
-      ? Math.min(8, ((activeStrength - 1) * 0.6) + (Math.max(0, activeStrength - 2) * 0.2))
+      ? Math.min(9, ((activeStrength - 1) * 0.85) + (Math.max(0, activeStrength - 2) * 0.25))
       : 0;
     const attackScore = activeStrength + concentrationBonus;
     const powerScore = (canAttack || canAct) ? permStats.power : 0;
@@ -503,23 +599,42 @@ export function scoreBoardSide(
 
     let retaliationScore = 0;
     if (canRetaliate) {
-      const durabilityHits = Math.min(3, Math.max(1, permStats.health + permStats.armor));
+      const durabilityPool = Math.max(1, permStats.health + permStats.armor);
       const isDirectGuard = line === 'bodyguard' || line === 'taunt';
+      let durabilityHits = Math.min(3, durabilityPool);
+
+      // Matchup-aware anti-swarm retaliation: a 1/6 blocker facing fragile 1/1 attackers
+      // threatens fatal retaliation across up to 6 swings, whereas vs. a 4/4 it only pokes 1-2x.
+      if (opposingAttackers && opposingAttackers.attackerCount > 0 && (isDirectGuard || isBlocking)) {
+        const avgOppAtk = opposingAttackers.totalStrength / opposingAttackers.attackerCount;
+        const swingsToClear = Math.min(6, Math.ceil(durabilityPool / Math.max(1, avgOppAtk)));
+        const fragileCount = countFragileAttackersForRetaliation(opposingAttackers, permStats.strength);
+        const fragileRatio = fragileCount / opposingAttackers.attackerCount;
+        if (fragileCount > 0 && swingsToClear > 1) {
+          durabilityHits = Math.max(
+            durabilityHits,
+            1.5 + Math.min(4.0, (swingsToClear - 1) * (0.30 + (0.50 * fragileRatio)))
+          );
+        } else {
+          durabilityHits = Math.min(durabilityHits, Math.max(1, swingsToClear));
+        }
+      }
+
       if (!canAttack) {
         if (!isExposed) {
           retaliationScore = permStats.strength * 0.10;
         } else if (isSideline) {
           retaliationScore = permStats.strength * 0.15;
         } else if (isDirectGuard) {
-          retaliationScore = permStats.strength * (0.45 + (0.20 * durabilityHits));
+          retaliationScore = permStats.strength * (0.45 + (0.22 * durabilityHits));
         } else {
-          retaliationScore = permStats.strength * (0.35 + (0.15 * durabilityHits));
+          retaliationScore = permStats.strength * (0.35 + (0.16 * durabilityHits));
         }
       } else if (isExposed && !isSideline) {
         if (isDirectGuard) {
-          retaliationScore = permStats.strength * (0.20 + (0.22 * durabilityHits));
+          retaliationScore = permStats.strength * (0.20 + (0.24 * durabilityHits));
         } else if (isBlocking) {
-          retaliationScore = permStats.strength * (0.10 + (0.12 * durabilityHits));
+          retaliationScore = permStats.strength * (0.10 + (0.16 * durabilityHits));
         } else {
           retaliationScore = permStats.strength * (0.08 + (0.06 * durabilityHits));
         }
@@ -528,6 +643,7 @@ export function scoreBoardSide(
 
     const abilAnalysis = analyzeUnitAbilities(unit, state);
     const actingScore = canAct ? abilAnalysis.manualScore : 0;
+    const attackGatedPassiveScore = canAttack ? abilAnalysis.attackGatedPassiveScore : 0;
     const proactivePassiveScore = abilAnalysis.proactivePassiveScore;
     const reactivePassiveScale = (isExposed && !isSideline)
       ? (isBlocking ? 1.15 : 1.0)
@@ -535,33 +651,61 @@ export function scoreBoardSide(
     const reactivePassiveScore = abilAnalysis.reactivePassiveScore * reactivePassiveScale;
     const harmfulPassiveScore = abilAnalysis.harmfulPassiveScore;
     const passiveFlagScore = scoreUnitPassiveFlags(unit, activeStrength);
+
+    // 3. Attachments: separate friendly gear (stranded if host is pacified) from enemy curse gear
+    let friendlyAttachmentCount = 0;
+    let hasEnemyAttachment = false;
+    if (Array.isArray(unit.attachments) && unit.attachments.length > 0) {
+      for (let ai = 0; ai < unit.attachments.length; ai++) {
+        const att = unit.attachments[ai];
+        if (!att) continue;
+        if ((att.ownerId || ownerId) === ownerId) {
+          friendlyAttachmentCount++;
+        } else {
+          hasEnemyAttachment = true;
+        }
+      }
+    }
+
+    const isHostBrickedForGear =
+      friendlyAttachmentCount > 0 &&
+      hasBlockAttack &&
+      (hasBlockAct || abilAnalysis.manualScore === 0) &&
+      attackGatedPassiveScore === 0 &&
+      proactivePassiveScore === 0;
+    const strandedAttachmentPenalty = isHostBrickedForGear
+      ? -(0.75 * friendlyAttachmentCount)
+      : 0;
+
     const abilitiesVal =
       actingScore +
+      attackGatedPassiveScore +
       proactivePassiveScore +
       reactivePassiveScore +
       harmfulPassiveScore +
-      passiveFlagScore;
+      passiveFlagScore +
+      strandedAttachmentPenalty;
 
-    // 3. Protected boost for attacking, acting, power, and proactive passives
+    // 4. Protected boost for attacking, acting, power, and proactive/attack-gated passives
     const protectedValue =
       attackScore +
       actingScore +
+      attackGatedPassiveScore +
       powerScore +
       Math.max(0, proactivePassiveScore);
     const protectedBonus = isProtected
       ? Math.min(2.0, protectedValue * 0.15)
       : 0;
 
-    // 4. Emergent role check & exposed durability (attachments valued strictly by their effects)
-    const hasEnemyAttachment = Boolean(
-      Array.isArray(unit.attachments) &&
-      unit.attachments.some((att) => att && (att.ownerId || ownerId) !== ownerId)
-    );
-    const hasRole =
+    // 5. Emergent role check & smoothed aliveBonus (no oversized 1->0 cliff on vanilla 1/1s)
+    const hasActiveCapability =
       attackScore > 0 ||
       actingScore > 0 ||
+      attackGatedPassiveScore > 0 ||
       powerScore > 0 ||
-      proactivePassiveScore > 0 ||
+      proactivePassiveScore > 0;
+    const hasRole =
+      hasActiveCapability ||
       reactivePassiveScore > 0 ||
       retaliationScore > 0 ||
       isBlocking ||
@@ -571,7 +715,7 @@ export function scoreBoardSide(
     const isPurePassiveFodder =
       isSacrificeFodder &&
       activeStrength === 0 &&
-      (actingScore + proactivePassiveScore + reactivePassiveScore) <= 0.5;
+      (actingScore + attackGatedPassiveScore + proactivePassiveScore + reactivePassiveScore) <= 0.5;
 
     const healthVal = permStats.health;
     let healthScore = 0;
@@ -586,10 +730,9 @@ export function scoreBoardSide(
       healthScore = healthVal * healthMultiplier;
       armorScore = permStats.armor * armorMultiplier;
 
-      const isZeroOffenseBody = activeStrength === 0 && powerScore === 0;
       aliveBonus = isPurePassiveFodder
         ? 0.25
-        : (isSacrificeFodder ? 0.5 : (isZeroOffenseBody ? 1.0 : 2.5));
+        : (isSacrificeFodder ? 0.5 : (hasActiveCapability ? 2.2 : 1.65));
       minBodyStats = isSacrificeFodder ? 0.5 : 1.25;
     } else if (isPurePassiveFodder) {
       healthScore = healthVal * 0.40;
@@ -597,25 +740,22 @@ export function scoreBoardSide(
       aliveBonus = 0.15;
       minBodyStats = 0.35;
     } else {
-      // Non-sacrifice units pacified to 0 offense (e.g. Sideline Drackel hit by Fear)
-      // retain their base 1x body durability and zero-offense alive presence (can still
-      // be buffed, cleansed, moved via Blocker, or sacrificed), avoiding a phantom-kill cliff.
+      // Non-sacrifice units pacified to 0 offense/manuals retain their 1x body durability
+      // and pacified alive presence (can still use Blocker, hold buffs, or be sacrificed),
+      // avoiding an exaggerated body-kill bonus on vanilla 1/1s.
       healthScore = healthVal * 1.25;
       armorScore = permStats.armor * 0.90;
-      aliveBonus = isSacrificeFodder ? 0.5 : 1.0;
-      minBodyStats = isSacrificeFodder ? 0.5 : 1.0;
+      aliveBonus = isSacrificeFodder ? 0.5 : 1.55;
+      minBodyStats = isSacrificeFodder ? 0.5 : 1.25;
     }
 
-    // 5. Readiness gated strictly on attacking or acting, signed symmetrically per side:
+    // 6. Readiness gated strictly on attacking or acting, signed symmetrically per side:
     //    - Ready ally (+0.5) / ready enemy (-0.5)
     //    - Tapped ally (-1.0) / tapped enemy (+1.0)
     //    - Stunned ally (< -1.0) / stunned enemy (> +1.0)
-    //    Caps the per-turn stun cost so total R1 -> R-1 drop (kpMod + pThreat + pCrackBack)
-    //    never exceeds realized face damage (`activeStrength * targetHpWeight`), preventing
-    //    slow 1-attack units in CONTROL (e.g. Jumbo) from passing up free open-board hits.
     const readiness = getUnitReadiness(unit);
     let rawKpMod = 0;
-    if ((canAttack && activeStrength > 0) || (canAct && abilAnalysis.hasTapManual)) {
+    if ((canAttack && (activeStrength > 0 || attackGatedPassiveScore > 0)) || (canAct && abilAnalysis.hasTapManual)) {
       if (readiness > 0) {
         rawKpMod = 0.5;
       } else if (readiness === 0) {
@@ -638,7 +778,9 @@ export function scoreBoardSide(
 
     let positionPenalty = 0;
     if (!isOpponent && (line === 'bodyguard' || line === 'taunt')) {
+      const isIdlePacifiedBody = hasBlockAttack && !abilAnalysis.hasTapManual;
       const isFragileEngine =
+        !isIdlePacifiedBody &&
         activeStrength <= 2 &&
         permStats.health <= 3 &&
         hasInnateBacklineEngine(unit, state);
@@ -700,6 +842,38 @@ export function getActiveThreat(state, player) {
     if (isTemporarySummon(unit)) return;
     if (!hasEngineFlag(state, unit, 'BLOCK_ATTACK') && canUnitAttack(unit)) {
       if (getUnitReadiness(unit) >= 0) {
+        const permStats = getPermanentUnitStats(unit);
+        const atkBonus = getAttackTriggerStrengthBonus(unit, true);
+        const atk = permStats.strength + atkBonus + permStats.power;
+        const avatarScale = hasEngineFlag(state, unit, 'BLOCK_TARGET_AVATAR') ? 0.4 : 1.0;
+        threat += atk * avatarScale;
+      }
+    }
+  });
+  return threat;
+}
+
+/**
+ * Handover-continuous attack threat that `ownerId` can swing on `ownerId`'s
+ * current/upcoming turn:
+ * - Before `ownerId`'s turn starts (`state.activePlayerId !== ownerId`): units receive
+ *   `+1` readiness at turn start, so `readiness >= 0` will be ready to attack while
+ *   stunned `readiness <= -1` units wake at `R0` and cannot attack.
+ * - During `ownerId`'s turn (`state.activePlayerId === ownerId`, e.g. `oppState` and
+ *   MIN rollouts): `+1` refresh has already run, so `readiness >= 1 || unit.attackedThisTurn`
+ *   matches the exact same pre-handover attacker set without dropping mid-rollout after swings.
+ */
+export function getIncomingTurnThreat(state, player, ownerId) {
+  let threat = 0;
+  const isOwnersTurn = Boolean(ownerId && state?.activePlayerId === ownerId);
+  forEachBoardUnit(player, (unit) => {
+    if (isTemporarySummon(unit)) return;
+    if (!hasEngineFlag(state, unit, 'BLOCK_ATTACK') && canUnitAttack(unit)) {
+      const readiness = getUnitReadiness(unit);
+      const canSwingThisCycle = isOwnersTurn
+        ? (readiness >= 1 || Boolean(unit.attackedThisTurn))
+        : (readiness >= 0);
+      if (canSwingThisCycle) {
         const permStats = getPermanentUnitStats(unit);
         const atkBonus = getAttackTriggerStrengthBonus(unit, true);
         const atk = permStats.strength + atkBonus + permStats.power;

@@ -1077,6 +1077,25 @@ export function prepareOpponentTurnState(simState, opponentId, options = {}) {
 // Canonical State Hashing (Collision-Free Commutative Action Deduplication)
 // ============================================================================
 
+/**
+ * Builds a canonical hash signature for a card in `discard` or `banish`.
+ * Uses bare `card.id` for spells, and full `getEntitySignature` for revivable/recoverable
+ * entities (preserving inherited readiness, spent same-turn cooldowns, and permanent stats)
+ * while normalizing negative overkill HP to `0` so overkill amounts do not split transpositions.
+ */
+function getPileCardHashSignature(state, card) {
+  if (!card) return '';
+  if (card.type === 'spell') return card.id || '';
+  const sig = getEntitySignature(state, card);
+  if (typeof card.health === 'number' && card.health < 0) {
+    const prefix = `${card.id}:${card.health}/`;
+    if (sig.startsWith(prefix)) {
+      return `${card.id}:0/${sig.slice(prefix.length)}`;
+    }
+  }
+  return sig;
+}
+
 export function hashGameState(state) {
   const players = state.players || {};
   const hasCanonicalPlayers = players.player1 !== undefined && players.player2 !== undefined &&
@@ -1117,24 +1136,28 @@ export function hashGameState(state) {
     let discardPart = '';
     if (Array.isArray(p.discard) && p.discard.length > 0) {
       if (p.discard.length === 1) {
-        discardPart = p.discard[0].id;
+        discardPart = getPileCardHashSignature(state, p.discard[0]);
       } else {
-        const ids = new Array(p.discard.length);
-        for (let i = 0; i < p.discard.length; i++) ids[i] = p.discard[i].id;
-        ids.sort();
-        discardPart = ids.join(',');
+        const sigs = new Array(p.discard.length);
+        for (let i = 0; i < p.discard.length; i++) {
+          sigs[i] = getPileCardHashSignature(state, p.discard[i]);
+        }
+        sigs.sort();
+        discardPart = sigs.join(';');
       }
     }
 
     let banishPart = '';
     if (Array.isArray(p.banish) && p.banish.length > 0) {
       if (p.banish.length === 1) {
-        banishPart = p.banish[0].id;
+        banishPart = getPileCardHashSignature(state, p.banish[0]);
       } else {
-        const ids = new Array(p.banish.length);
-        for (let i = 0; i < p.banish.length; i++) ids[i] = p.banish[i].id;
-        ids.sort();
-        banishPart = ids.join(',');
+        const sigs = new Array(p.banish.length);
+        for (let i = 0; i < p.banish.length; i++) {
+          sigs[i] = getPileCardHashSignature(state, p.banish[i]);
+        }
+        sigs.sort();
+        banishPart = sigs.join(';');
       }
     }
 

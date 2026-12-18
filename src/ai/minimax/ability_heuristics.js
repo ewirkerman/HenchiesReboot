@@ -1,11 +1,15 @@
 import {
-  LINES,
-  getAvatar,
   getOwnerId,
   hasEngineFlag,
   isAttackAbility,
   resolveTargetById
 } from '../../engine/index.js';
+import {
+  lookupCatalogAbility,
+  resolvePayloadAmount,
+  getEntityBoardLine,
+  countNonAvatarUnitsInLines
+} from '../../engine/utils.js';
 import { getActionEntityId } from '../base.js';
 import {
   getUnitReadiness,
@@ -20,12 +24,16 @@ import {
   ATTACK_SELF_BUFF_TRIGGERS,
   DEFAULT_PLAY_TRIGGERS,
   SELF_DESTRUCT_PAYLOADS,
-  NON_RESOURCE_ABILITY_COST_KEYS,
   DAMAGE_ACTION_TYPES,
   HARD_BAD_ACTION_TYPES,
   SOFT_BAD_ACTION_TYPES,
   GOOD_ACTION_TYPES
 } from './heuristic_profiles.js';
+
+const ABILITY_PACIFY_PROFILE_CACHE = new WeakMap();
+const NO_CATALOG_PACIFY_CACHE = new WeakMap();
+
+const ATTACK_GATED_TRIGGER_REGEX = /^(?:(?:ON|WOULD|MODIFY)_)?ATTACK$/i;
 
 // ============================================================================
 // Temporary Effect Filtering (Zero Static Value Without Discounting Base Stats)
@@ -257,22 +265,73 @@ export function hasSelfDestructEffect(ability) {
 }
 
 /**
- * Identifies disposable Sacrifice / self-destruct fodder (e.g., Pet Rock, Spark)
- * that generally does not require card draw to replace.
+ * Distinguishes pure self-sacrifice fodder keywords (`'PURE_FODDER'`, e.g. `Pet Rock`)
+ * from high-impact self-sacrificing activated weapons/engines (`'HARD_REMOVAL'` like
+ * `Warhead`'s `Nuke`, or `'ACTIVE_PAYOFF'` like `Dead Poet`'s `Eulogy` / damage bursts).
+ */
+export function getSelfDestructPayoffTier(ability) {
+  if (!ability || !Array.isArray(ability.effects)) return 'PURE_FODDER';
+
+  let hasActivePayoff = false;
+  for (let gi = 0; gi < ability.effects.length; gi++) {
+    const group = ability.effects[gi];
+    if (!group || !Array.isArray(group.payloads)) continue;
+    const isSelfGroup = group.targetMethod === 'SELF';
+
+    for (let pi = 0; pi < group.payloads.length; pi++) {
+      const p = group.payloads[pi];
+      if (!p || typeof p !== 'object' || p.isCost) continue;
+      if (isSelfGroup && SELF_DESTRUCT_PAYLOADS.has(p.type)) continue;
+
+      if (!isSelfGroup && HARD_BAD_ACTION_TYPES.has(p.type)) {
+        return 'HARD_REMOVAL';
+      }
+      if (
+        DAMAGE_ACTION_TYPES.has(p.type) ||
+        GOOD_ACTION_TYPES.has(p.type) ||
+        SOFT_BAD_ACTION_TYPES.has(p.type) ||
+        p.type === 'MODIFY_STAT' ||
+        p.type === 'MODIFY_RESOURCE' ||
+        p.type === 'GRANT_ABILITY' ||
+        p.type === 'CUSTOM_SCRIPT'
+      ) {
+        hasActivePayoff = true;
+      }
+    }
+  }
+
+  return hasActivePayoff ? 'ACTIVE_PAYOFF' : 'PURE_FODDER';
+}
+
+/**
+ * Identifies disposable low-cost Sacrifice / self-destruct fodder (`Pet Rock`, `Spark`)
+ * while excluding multi-ability / higher-cost tactical weapons like `Warhead` (`Arm` + `Nuke`).
  */
 export function isSacrificeUnit(unit) {
   if (!Array.isArray(unit?.abilities)) return false;
+  if ((Number(unit?.cost) || 0) > 1) return false;
+
+  let hasFodderSelfDestruct = false;
   for (let i = 0; i < unit.abilities.length; i++) {
     const ab = unit.abilities[i];
-    if (ab && typeof ab === 'object' && !isTemporaryAbility(unit, ab) && hasSelfDestructEffect(ab)) {
-      return true;
+    if (!ab || typeof ab !== 'object' || isTemporaryAbility(unit, ab)) continue;
+    if (ab.abilityId === 'native_attack' || ab.abilityId === 'native_play') continue;
+
+    if (hasSelfDestructEffect(ab)) {
+      if (getSelfDestructPayoffTier(ab) === 'HARD_REMOVAL') return false;
+      hasFodderSelfDestruct = true;
+    } else {
+      const trig = String(ab.trigger || '').toUpperCase();
+      if ((trig === 'MANUAL' || trig === 'ACTIVATE') && !hasBadPassiveFlag(ab) && !isPureFlagWrapper(ab)) {
+        return false;
+      }
     }
   }
-  return false;
+  return hasFodderSelfDestruct;
 }
 
 // ============================================================================
-// Action Ordering Priority (Card Plays & Manual Abilities Before Attacks)
+// Action Ability Resolution
 // ============================================================================
 
 export function resolveActionAbility(state, action, resolveEntity = null) {
@@ -296,10 +355,7 @@ export function resolveActionAbility(state, action, resolveEntity = null) {
   }
 
   if (action.abilityId && state?.abilityCatalog) {
-    if (Array.isArray(state.abilityCatalog)) {
-      return state.abilityCatalog.find((ab) => ab?.abilityId === action.abilityId) || null;
-    }
-    return state.abilityCatalog[action.abilityId] || null;
+    return lookupCatalogAbility(state, action.abilityId);
   }
   return null;
 }
@@ -327,56 +383,6 @@ export function resolveActionAbilities(state, action, resolveEntity = null) {
       DEFAULT_PLAY_TRIGGERS.has(ab.trigger) &&
       ab.activation?.method !== 'PLAYER_CHOICE'
   );
-}
-
-export function resolvePayloadAmount(payload, ability) {
-  if (!payload || typeof payload !== 'object') return 0;
-  if (payload.amountIsX && ability?.paramX !== undefined && ability?.paramX !== null) {
-    const x = Number(ability.paramX);
-    return Number.isFinite(x) ? x : 0;
-  }
-  const raw = Number(payload.amount);
-  return Number.isFinite(raw) ? raw : 0;
-}
-
-export function lookupCatalogAbility(state, abilityId, target = null) {
-  if (!abilityId) return null;
-  const needle = String(abilityId).toLowerCase();
-
-  const findInList = (list) => {
-    if (!Array.isArray(list)) return null;
-    return list.find(
-      (ab) =>
-        ab &&
-        (ab.abilityId === abilityId ||
-          ab.instanceId === abilityId ||
-          ab.name?.toLowerCase() === needle)
-    ) || null;
-  };
-
-  const onTarget = findInList(target?.abilities);
-  if (onTarget) return onTarget;
-
-  if (state?.abilityCatalog) {
-    if (Array.isArray(state.abilityCatalog)) {
-      const found = findInList(state.abilityCatalog);
-      if (found) return found;
-    } else if (state.abilityCatalog[abilityId]) {
-      return state.abilityCatalog[abilityId];
-    }
-  }
-
-  // Fallback scan across live Avatars so `Taunt` / `Taunt (Dueled)` always resolve
-  // even in headless worker simulations without `state.abilityCatalog`.
-  if (state?.players) {
-    for (const pid of Object.keys(state.players)) {
-      const av = getAvatar(state, pid) || state.players[pid]?.unplayedAvatar;
-      const found = findInList(av?.abilities);
-      if (found) return found;
-    }
-  }
-
-  return null;
 }
 
 /**
@@ -491,6 +497,457 @@ export function getAttackTriggerStrengthBonus(unit, permanentOnly = false) {
     bonus += getSelfAttackStrengthDelta(ab);
   }
   return bonus;
+}
+
+/**
+ * Identifies personal abilities strictly gated on declaring an attack (`ON_ATTACK`,
+ * `MODIFY_ATTACK`, `WOULD_ATTACK`, `ATTACK`, or custom `isAttackAbility` bursts),
+ * excluding defensive `BE_ATTACKED`/`BE_HIT` triggers that still fire while pacified.
+ */
+export function isAttackGatedAbility(ability) {
+  if (!ability || typeof ability !== 'object') return false;
+  if (ability.abilityId === 'native_attack' || ability.abilityId === 'native_play') return false;
+  if ((ability.triggerScope || 'PERSONAL') === 'GLOBAL') return false;
+  if (isAttackAbility(ability)) return true;
+
+  if (typeof ability.trigger === 'string' && ATTACK_GATED_TRIGGER_REGEX.test(ability.trigger)) {
+    return true;
+  }
+  if (Array.isArray(ability.additionalTriggers)) {
+    for (let i = 0; i < ability.additionalTriggers.length; i++) {
+      const t = ability.additionalTriggers[i];
+      if (typeof t === 'string' && ATTACK_GATED_TRIGGER_REGEX.test(t)) return true;
+    }
+  }
+  return false;
+}
+
+function isAttachmentEquipMovementAbility(ability) {
+  if (!ability || !Array.isArray(ability.effects)) return false;
+  const nameLower = String(ability.name || '').toLowerCase();
+  if (nameLower === 're-equip' || nameLower.startsWith('equip')) return true;
+  return ability.effects.every(
+    (group) =>
+      Array.isArray(group?.payloads) &&
+      group.payloads.length > 0 &&
+      group.payloads.every((p) => p?.type === 'ATTACH')
+  );
+}
+
+/**
+ * Counts active non-fodder `MANUAL`/`ACTIVATE` abilities on `unit` (including any
+ * `HOST`-scoped manual abilities on attached equipment) that are shut off by `BLOCK_ACT`.
+ */
+export function countUnitActiveManualAbilities(state, unit) {
+  if (!unit || hasEngineFlag(state, unit, 'BLOCK_ACT')) return 0;
+  let count = 0;
+
+  if (Array.isArray(unit.abilities)) {
+    for (let i = 0; i < unit.abilities.length; i++) {
+      const ab = unit.abilities[i];
+      if (!ab || typeof ab !== 'object' || isTemporaryAbility(unit, ab)) continue;
+      if (ab.abilityId === 'native_attack' || ab.abilityId === 'native_play') continue;
+      const trig = String(ab.trigger || '').toUpperCase();
+      if (trig !== 'MANUAL' && trig !== 'ACTIVATE') continue;
+      if (hasBadPassiveFlag(ab) || isPureFlagWrapper(ab)) continue;
+      if (hasSelfDestructEffect(ab) && getSelfDestructPayoffTier(ab) === 'PURE_FODDER') continue;
+      count++;
+    }
+  }
+
+  if (Array.isArray(unit.attachments)) {
+    for (let ai = 0; ai < unit.attachments.length; ai++) {
+      const att = unit.attachments[ai];
+      if (!Array.isArray(att?.abilities)) continue;
+      for (let i = 0; i < att.abilities.length; i++) {
+        const ab = att.abilities[i];
+        if (!ab || typeof ab !== 'object') continue;
+        const trig = String(ab.trigger || '').toUpperCase();
+        if (trig !== 'MANUAL' && trig !== 'ACTIVATE') continue;
+        if (String(ab.triggerScope || '').toUpperCase() !== 'HOST') continue;
+        if (isAttachmentEquipMovementAbility(ab)) continue;
+        count++;
+      }
+    }
+  }
+
+  return count;
+}
+
+export function unitHasActiveManualAbility(state, unit) {
+  return countUnitActiveManualAbilities(state, unit) > 0;
+}
+
+/**
+ * Checks whether `unit` currently projects offensive attack value (`!BLOCK_ATTACK`
+ * with positive strength, power, or an attack-gated burst/trigger ability).
+ */
+export function unitHasActiveAttackChannel(state, unit) {
+  if (!unit || hasEngineFlag(state, unit, 'BLOCK_ATTACK')) return false;
+  const canDeclareAttack =
+    (unit.strength !== null && unit.strength !== undefined) ||
+    (Array.isArray(unit.abilities) && unit.abilities.some((ab) => ab && typeof ab === 'object' && isAttackAbility(ab)));
+  if (!canDeclareAttack) return false;
+
+  const perm = getPermanentUnitStats(unit);
+  if (perm.strength + getAttackTriggerStrengthBonus(unit, false) > 0) return true;
+  if (perm.power > 0) return true;
+
+  if (Array.isArray(unit.abilities)) {
+    for (let i = 0; i < unit.abilities.length; i++) {
+      const ab = unit.abilities[i];
+      if (!ab || typeof ab !== 'object') continue;
+      if (isAttackGatedAbility(ab) && !isHarmfulAbility(ab, state)) return true;
+    }
+  }
+  return false;
+}
+
+export function unitHasActiveRetaliationChannel(state, unit) {
+  if (!unit || hasEngineFlag(state, unit, 'BLOCK_RETALIATE')) return false;
+  if (unit.strength === null || unit.strength === undefined) return false;
+  return getPermanentUnitStats(unit).strength > 0;
+}
+
+// ============================================================================
+// Generalized Ability Channel & Pacification Profiler (O(1) WeakMap Cached)
+// ============================================================================
+
+function computeAbilityPacificationProfileUncached(state, ability) {
+  const profile = {
+    hasHardRemoval: false,
+    maxDamage: 0,
+    setsLine: null,
+    blocksAttack: false,
+    blocksAct: false,
+    blocksRetaliate: false,
+    blocksAvatarTarget: false,
+    strengthReduction: 0,
+    readinessReduction: 0,
+    hasOtherNonPacifyPayloads: false,
+    hitsEnemyOrAll: false,
+    hitsAllUnits: false,
+    hasPacifyEffect: false,
+    isPurePacify: false,
+    isPureOrPositionalPacify: false
+  };
+
+  if (!ability || !Array.isArray(ability.effects)) return profile;
+
+  const absorbGrantedFlags = (granted) => {
+    if (!granted || typeof granted !== 'object') return false;
+    let matchedFlag = false;
+    if (Array.isArray(granted.passiveFlags)) {
+      for (let fi = 0; fi < granted.passiveFlags.length; fi++) {
+        const flag = granted.passiveFlags[fi];
+        if (flag === 'BLOCK_ATTACK') {
+          profile.blocksAttack = true;
+          matchedFlag = true;
+        } else if (flag === 'BLOCK_ACT') {
+          profile.blocksAct = true;
+          matchedFlag = true;
+        } else if (flag === 'BLOCK_RETALIATE') {
+          profile.blocksRetaliate = true;
+          matchedFlag = true;
+        } else if (flag === 'BLOCK_TARGET_AVATAR' || flag === 'BLOCK_AVATAR_TARGET') {
+          profile.blocksAvatarTarget = true;
+          matchedFlag = true;
+        }
+      }
+    }
+
+    // Inspect simple stat-setting/debuff effects embedded inside a granted debuff ability
+    if (Array.isArray(granted.effects) && granted.effects.length > 0) {
+      for (let gi = 0; gi < granted.effects.length; gi++) {
+        const gGroup = granted.effects[gi];
+        if (!Array.isArray(gGroup?.payloads)) continue;
+        for (let pi = 0; pi < gGroup.payloads.length; pi++) {
+          const gp = gGroup.payloads[pi];
+          if (!gp || typeof gp !== 'object') continue;
+          const gpType = String(gp.type || '').toUpperCase();
+          const gpStat = String(gp.stat || '').toLowerCase();
+          if (gpType === 'SET_STAT' && gpStat === 'strength' && Number(gp.amount ?? gp.value) <= 0) {
+            profile.strengthReduction = Infinity;
+            profile.blocksAttack = true;
+            profile.blocksRetaliate = true;
+            matchedFlag = true;
+          } else if (gpType === 'MODIFY_STAT' && gpStat === 'strength' && Number(gp.amount ?? gp.delta) < 0) {
+            profile.strengthReduction = Math.max(profile.strengthReduction, -Number(gp.amount ?? gp.delta));
+            matchedFlag = true;
+          } else if (DAMAGE_ACTION_TYPES.has(gpType)) {
+            // DoT debuffs like Burning deal real damage and are not pure pacification
+            profile.hasOtherNonPacifyPayloads = true;
+          }
+        }
+      }
+    }
+    return matchedFlag;
+  };
+
+  for (let gi = 0; gi < ability.effects.length; gi++) {
+    const group = ability.effects[gi];
+    if (!group || !Array.isArray(group.payloads)) continue;
+
+    const tm = String(group.targetMethod || '').toUpperCase();
+    if (tm.includes('ENEMY') || tm.includes('OPPONENT')) {
+      profile.hitsEnemyOrAll = true;
+    } else if (tm === 'ALL_UNITS' || tm === 'ALL_OTHER_UNITS' || tm === 'ALL_NON_AVATAR_UNITS') {
+      profile.hitsEnemyOrAll = true;
+      profile.hitsAllUnits = true;
+      profile.hasOtherNonPacifyPayloads = true;
+    }
+
+    const isSelfGroup = tm === 'SELF';
+
+    for (let pi = 0; pi < group.payloads.length; pi++) {
+      const p = group.payloads[pi];
+      if (!p || typeof p !== 'object' || p.isCost) continue;
+      if (isSelfGroup || p.invertRoles) {
+        profile.hasOtherNonPacifyPayloads = true;
+        continue;
+      }
+
+      const pType = String(p.type || '').toUpperCase();
+      const stat = String(p.stat || '').toLowerCase();
+
+      if (HARD_BAD_ACTION_TYPES.has(pType)) {
+        profile.hasHardRemoval = true;
+      } else if (DAMAGE_ACTION_TYPES.has(pType)) {
+        const dmg = Math.max(0, resolvePayloadAmount(p, ability));
+        profile.maxDamage = Math.max(profile.maxDamage, dmg);
+      } else if (pType === 'MODIFY_STAT') {
+        const delta = resolvePayloadAmount(p, ability);
+        if (stat === 'health' && delta < 0) {
+          profile.maxDamage = Math.max(profile.maxDamage, -delta);
+        } else if (stat === 'strength' && delta < 0) {
+          profile.strengthReduction = Math.max(profile.strengthReduction, -delta);
+        } else if (stat === 'readiness' && delta < 0) {
+          profile.readinessReduction = Math.max(profile.readinessReduction, -delta);
+        } else {
+          profile.hasOtherNonPacifyPayloads = true;
+        }
+      } else if (pType === 'SET_STAT') {
+        const valStr = String(p.amount ?? p.value ?? '').toLowerCase();
+        const valNum = Number(p.amount ?? p.value);
+        if (stat === 'line') {
+          profile.setsLine = valStr || null;
+        } else if (stat === 'strength' && Number.isFinite(valNum) && valNum <= 0) {
+          profile.strengthReduction = Infinity;
+          profile.blocksAttack = true;
+          profile.blocksRetaliate = true;
+        } else if (stat === 'readiness' && Number.isFinite(valNum) && valNum <= 0) {
+          profile.readinessReduction = Math.max(profile.readinessReduction, 1 - valNum);
+        } else {
+          profile.hasOtherNonPacifyPayloads = true;
+        }
+      } else if (pType === 'GRANT_ABILITY') {
+        const granted =
+          p.ability ||
+          p.grantedAbility ||
+          lookupCatalogAbility(state, p.grantedAbilityId || p.grantedAbilityInstanceId);
+        const recognizedPacify = absorbGrantedFlags(granted);
+        if (!recognizedPacify) {
+          profile.hasOtherNonPacifyPayloads = true;
+        }
+      } else {
+        profile.hasOtherNonPacifyPayloads = true;
+      }
+    }
+  }
+
+  profile.hasPacifyEffect = Boolean(
+    profile.blocksAttack ||
+    profile.blocksAct ||
+    profile.blocksRetaliate ||
+    profile.blocksAvatarTarget ||
+    profile.strengthReduction > 0 ||
+    profile.readinessReduction > 0
+  );
+  const noRemovalOrOther =
+    !profile.hasHardRemoval &&
+    profile.maxDamage === 0 &&
+    !profile.hasOtherNonPacifyPayloads;
+  profile.isPureOrPositionalPacify = Boolean(profile.hasPacifyEffect && noRemovalOrOther);
+  profile.isPurePacify = Boolean(profile.isPureOrPositionalPacify && !profile.setsLine);
+
+  return profile;
+}
+
+/**
+ * Returns the cached channel profile for `ability` against `state.abilityCatalog`.
+ */
+export function inspectAbilityPacificationProfile(state, ability) {
+  if (!ability || typeof ability !== 'object') {
+    return computeAbilityPacificationProfileUncached(state, null);
+  }
+
+  const catalog = state?.abilityCatalog;
+  if (catalog && typeof catalog === 'object') {
+    let perCatalog = ABILITY_PACIFY_PROFILE_CACHE.get(catalog);
+    if (!perCatalog) {
+      perCatalog = new WeakMap();
+      ABILITY_PACIFY_PROFILE_CACHE.set(catalog, perCatalog);
+    }
+    let cached = perCatalog.get(ability);
+    if (!cached) {
+      cached = computeAbilityPacificationProfileUncached(state, ability);
+      perCatalog.set(ability, cached);
+    }
+    return cached;
+  }
+
+  let fallback = NO_CATALOG_PACIFY_CACHE.get(ability);
+  if (!fallback) {
+    fallback = computeAbilityPacificationProfileUncached(state, ability);
+    NO_CATALOG_PACIFY_CACHE.set(ability, fallback);
+  }
+  return fallback;
+}
+
+/**
+ * Evaluates the exact channels affected when applying `profile` (`Fear`, `Siren's Song`,
+ * `Turn to Stone`, etc.) to an enemy unit `target`.
+ */
+export function evaluatePacificationTargetImpact(state, profile, target, targetOwner = null) {
+  const empty = {
+    hasAnyImpact: false,
+    hasPacifyChannelImpact: false,
+    lineImpact: 'NONE',
+    effectiveStrStopped: 0,
+    powerStopped: 0,
+    attackBurstStopped: false,
+    manualCountStopped: 0,
+    retaliationStrStopped: 0,
+    friendlyAttachmentCount: 0,
+    readinessTapped: false,
+    isBlockingTarget: false,
+    targetDurability: 0
+  };
+  if (!profile || !target || target.type === 'avatar') return empty;
+
+  const owner = targetOwner || target.ownerId || getOwnerId(state, target);
+  const perm = getPermanentUnitStats(target);
+  const targetDurability = Math.max(1, perm.health + perm.armor);
+
+  const hasActiveAttack = unitHasActiveAttackChannel(state, target);
+  const atkTriggerBonus = hasActiveAttack ? getAttackTriggerStrengthBonus(target, false) : 0;
+  const totalActiveStr = hasActiveAttack ? (perm.strength + atkTriggerBonus) : 0;
+
+  let effectiveStrStopped = 0;
+  let powerStopped = 0;
+  let attackBurstStopped = false;
+
+  if (hasActiveAttack) {
+    if (profile.blocksAttack) {
+      effectiveStrStopped = totalActiveStr;
+      powerStopped = perm.power;
+      if (Array.isArray(target.abilities)) {
+        for (let i = 0; i < target.abilities.length; i++) {
+          const ab = target.abilities[i];
+          if (ab && isAttackGatedAbility(ab) && !isPureSelfAttackStrengthAbility(ab)) {
+            attackBurstStopped = true;
+            break;
+          }
+        }
+      }
+    } else if (profile.strengthReduction > 0 && totalActiveStr > 0) {
+      effectiveStrStopped = Math.min(totalActiveStr, profile.strengthReduction);
+    } else if (
+      profile.blocksAvatarTarget &&
+      !hasEngineFlag(state, target, 'BLOCK_TARGET_AVATAR') &&
+      !hasEngineFlag(state, target, 'BLOCK_AVATAR_TARGET')
+    ) {
+      effectiveStrStopped = totalActiveStr * 0.6;
+    }
+  }
+
+  const activeManuals = countUnitActiveManualAbilities(state, target);
+  const manualCountStopped = profile.blocksAct ? activeManuals : 0;
+
+  const hasActiveRetaliation = unitHasActiveRetaliationChannel(state, target);
+  let retaliationStrStopped = 0;
+  if (hasActiveRetaliation) {
+    if (profile.blocksRetaliate) {
+      retaliationStrStopped = perm.strength;
+    } else if (profile.strengthReduction > 0) {
+      retaliationStrStopped = Math.min(perm.strength, profile.strengthReduction);
+    }
+  }
+
+  let readinessTapped = false;
+  if (
+    profile.readinessReduction > 0 &&
+    getUnitReadiness(target) > -1 &&
+    (hasActiveAttack || activeManuals > 0)
+  ) {
+    readinessTapped = true;
+  }
+
+  let friendlyAttachmentCount = 0;
+  if (Array.isArray(target.attachments) && target.attachments.length > 0) {
+    for (let i = 0; i < target.attachments.length; i++) {
+      const att = target.attachments[i];
+      if (att && (!owner || (att.ownerId || owner) === owner)) {
+        friendlyAttachmentCount++;
+      }
+    }
+  }
+
+  const defender = owner ? state?.players?.[owner] : null;
+  const rawLine = defender ? getEntityBoardLine(defender, target) : null;
+  const currentLine = String(rawLine || '').toLowerCase();
+  const isBlockingTarget =
+    currentLine === 'bodyguard' ||
+    currentLine === 'taunt' ||
+    ((currentLine === 'front' || currentLine === 'frontline') &&
+      countNonAvatarUnitsInLines(defender, ['mid', 'midline', 'back', 'backline']) > 0) ||
+    ((currentLine === 'mid' || currentLine === 'midline') &&
+      countNonAvatarUnitsInLines(defender, ['front', 'frontline']) === 0 &&
+      countNonAvatarUnitsInLines(defender, ['back', 'backline']) > 0);
+
+  let lineImpact = 'NONE';
+  if (profile.setsLine) {
+    if (profile.setsLine === 'sideline') {
+      const sidelineCls = owner ? classifyEnemySidelineTarget(state, target, owner) : null;
+      lineImpact = sidelineCls?.kind === 'BAD_SOFT' ? 'UNBLOCKS_ENEMY' : 'NOOP';
+    } else if (profile.setsLine === 'bodyguard' || profile.setsLine === 'taunt') {
+      lineImpact = (currentLine === 'bodyguard' || currentLine === 'taunt')
+        ? 'NOOP'
+        : 'GIFTS_ENEMY_GUARD';
+    } else if (currentLine && currentLine !== profile.setsLine) {
+      lineImpact = 'MOVES_LINE';
+    }
+  }
+
+  const hasPacifyChannelImpact = Boolean(
+    effectiveStrStopped > 0 ||
+    powerStopped > 0 ||
+    attackBurstStopped ||
+    manualCountStopped > 0 ||
+    retaliationStrStopped > 0 ||
+    readinessTapped ||
+    (friendlyAttachmentCount > 0 && (profile.blocksAttack || profile.blocksAct || profile.setsLine === 'sideline'))
+  );
+
+  // Moving an enemy unit into bodyguard/taunt (`Turn to Stone` on an enemy) helps the enemy
+  // block, so it is only worth considering when `hasPacifyChannelImpact` is genuinely true.
+  const hasProductiveLineImpact = lineImpact === 'UNBLOCKS_ENEMY' || lineImpact === 'MOVES_LINE';
+  const hasAnyImpact = hasPacifyChannelImpact || hasProductiveLineImpact;
+
+  return {
+    hasAnyImpact,
+    hasPacifyChannelImpact,
+    lineImpact,
+    effectiveStrStopped,
+    powerStopped,
+    attackBurstStopped,
+    manualCountStopped,
+    retaliationStrStopped,
+    friendlyAttachmentCount,
+    readinessTapped,
+    isBlockingTarget,
+    targetDurability
+  };
 }
 
 export function abilityIncreasesReadiness(state, action, resolveEntity = null) {
@@ -874,36 +1331,6 @@ export function classifyCleanseTarget(state, target, depth = 0) {
   };
 }
 
-export function getEntityBoardLine(player, target) {
-  if (!player?.lines || !target) return null;
-  const targetId = target.instanceId || target.id;
-  for (let li = 0; li < LINES.length; li++) {
-    const lineName = LINES[li];
-    const units = player.lines[lineName];
-    if (!Array.isArray(units)) continue;
-    for (let i = 0; i < units.length; i++) {
-      const u = units[i];
-      if (u === target || (targetId && (u?.instanceId === targetId || u?.id === targetId))) {
-        return lineName;
-      }
-    }
-  }
-  return null;
-}
-
-export function countNonAvatarUnitsInLines(player, lineKeys) {
-  if (!player?.lines) return 0;
-  let count = 0;
-  for (let k = 0; k < lineKeys.length; k++) {
-    const units = player.lines[lineKeys[k]];
-    if (!Array.isArray(units)) continue;
-    for (let i = 0; i < units.length; i++) {
-      if (units[i] && units[i].type !== 'avatar') count++;
-    }
-  }
-  return count;
-}
-
 /**
  * Classifies an enemy `SET_STAT(line = 'sideline')` move (e.g. `Sideshow`):
  * - Productive (`BAD_SOFT`) when pulling a **protector** (`taunt`/`bodyguard`, sole `front` unit
@@ -1008,13 +1435,14 @@ export function classifyPayload(
 
   if (type === 'SET_STAT') {
     if (payload.stat === 'line') {
-      if (
-        String(payload.amount || '').toLowerCase() === 'sideline' &&
-        polarity === 'ENEMY' &&
-        target
-      ) {
+      const targetLine = String(payload.amount || '').toLowerCase();
+      if (targetLine === 'sideline' && polarity === 'ENEMY' && target) {
         const owner = targetOwner || target.ownerId || getOwnerId(state, target);
         return classifyEnemySidelineTarget(state, target, owner);
+      }
+      if ((targetLine === 'bodyguard' || targetLine === 'taunt') && polarity === 'ENEMY') {
+        // Giving an enemy unit permanent bodyguard (`Turn to Stone`) is a defensive bonus to the enemy.
+        return { kind: 'GOOD', mag: 1.5 };
       }
       return null;
     }
@@ -1028,10 +1456,29 @@ export function classifyPayload(
   }
 
   if (type === 'GRANT_ABILITY') {
-    const grantedAb = lookupCatalogAbility(state, payload.grantedAbilityId, target);
+    const grantedAb =
+      payload.ability ||
+      payload.grantedAbility ||
+      lookupCatalogAbility(state, payload.grantedAbilityId || payload.grantedAbilityInstanceId, target);
     if (grantedAb) {
       const val = estimateAbilityIntrinsicValue(grantedAb, state, depth + 1);
       if (val < 0) {
+        if (polarity === 'ENEMY' && target && target.type !== 'avatar' && hasBadPassiveFlag(grantedAb)) {
+          const abProfile = inspectAbilityPacificationProfile(state, ability);
+          if (abProfile.hasPacifyEffect) {
+            const impact = evaluatePacificationTargetImpact(state, abProfile, target, targetOwner);
+            if (!impact.hasPacifyChannelImpact) {
+              return { kind: 'NOOP', mag: 1 };
+            }
+            const channelMag =
+              (impact.effectiveStrStopped >= 2 ? impact.effectiveStrStopped * 1.4 : impact.effectiveStrStopped * 0.6) +
+              (impact.powerStopped * 1.2) +
+              (impact.attackBurstStopped ? 1.8 : 0) +
+              (impact.manualCountStopped * 1.8) +
+              (impact.friendlyAttachmentCount * 1.1);
+            return { kind: 'BAD_SOFT', mag: Math.max(0.5, channelMag) };
+          }
+        }
         return { kind: 'BAD_SOFT', mag: Math.abs(val) };
       }
       return { kind: 'GOOD', mag: Math.max(1, val * 0.6) };
@@ -1064,12 +1511,16 @@ export function classifyPayload(
 }
 
 /**
- * Returns `true` for strictly dominated pure `CLEANSE` or pure enemy `Sideline`
- * options that should be hard-pruned before search expansion:
- * - Pure `CLEANSE` on a friendly target with `(debuffRemoved - benefitRemoved) <= 0` (e.g. cleansing own `Taunt (Dueled)`/buffs/summon).
+ * Returns `true` for strictly dominated tactical options that should be hard-pruned
+ * before search expansion:
+ * - Pure `CLEANSE` on a friendly target with `(debuffRemoved - benefitRemoved) <= 0`.
  * - Pure `CLEANSE` on an enemy target with `!isDismissal && (benefitRemoved - debuffRemoved) < 1.0`.
  * - Pure enemy `SET_STAT(line = 'sideline')` when neither pulling a protector nor pulling a protectee.
- * Never prunes cards with bodies (units/artifacts) or spells that carry additional payloads.
+ * - Pure or positional enemy pacification (`Fear`, `Siren's Song`, `Turn to Stone` on enemy)
+ *   when every pacification + line-displacement channel on `target` is already dead/counterproductive
+ *   (e.g. `Fear` on `0/1 Bone Guard`, while preserving `0/2 Warhead`, burst units, equipped hosts,
+ *   `Siren's Song` on a `0/4` bodyguard, and friendly `Turn to Stone` plays).
+ * Never prunes cards that deploy permanent bodies (units/artifacts/equipment/avatars).
  */
 export function isDominatedTacticalOption(state, option, actorId = null, defenderId = null, resolveEntity = null) {
   const act = option?.action;
@@ -1102,6 +1553,26 @@ export function isDominatedTacticalOption(state, option, actorId = null, defende
   const isAllyTarget = Boolean(actorId && targetOwner === actorId);
   const isEnemyTarget = Boolean(defenderId && targetOwner === defenderId);
   if (!isAllyTarget && !isEnemyTarget) return false;
+
+  // Check zero-impact enemy pacification / positional-pacification spells (`Fear`, `Siren's Song`, enemy `Turn to Stone`).
+  if (isEnemyTarget && target.type !== 'avatar') {
+    let allPureOrPositionalPacify = true;
+    let anyPacifyImpact = false;
+    for (let ai = 0; ai < abilities.length; ai++) {
+      const prof = inspectAbilityPacificationProfile(state, abilities[ai]);
+      if (!prof.isPureOrPositionalPacify) {
+        allPureOrPositionalPacify = false;
+        break;
+      }
+      const impact = evaluatePacificationTargetImpact(state, prof, target, targetOwner);
+      if (impact.hasAnyImpact) {
+        anyPacifyImpact = true;
+      }
+    }
+    if (allPureOrPositionalPacify && !anyPacifyImpact) {
+      return true;
+    }
+  }
 
   let trackedCount = 0;
   let allDominated = true;

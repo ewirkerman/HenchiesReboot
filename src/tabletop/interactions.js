@@ -63,11 +63,25 @@ export async function dispatchAbility(entityId, abilityId, targetId, targetLine,
     const result = executeEntityAction(ClientState.gameState, ClientState.localPlayerRole, entityId, actionType, abilityId, targetId, targetLine, abilityInstanceId);
     const isUnsafe = !staticallyUndoable || ClientState.gameState._irreversibleActionOccurred;
 
-    const payload = { type: 'ENTITY_ACTION', actionIndex: ClientState.gameState.actionIndex, playerId: ClientState.localPlayerRole, entityId, actionType, abilityId, abilityInstanceId, targetId, targetLine, isUnsafe };
+    const payload = {
+        type: 'ENTITY_ACTION',
+        actionIndex: ClientState.gameState.actionIndex,
+        playerId: ClientState.localPlayerRole,
+        entityId,
+        actionType,
+        abilityId,
+        abilityInstanceId,
+        targetId,
+        targetLine,
+        isUnsafe
+    };
 
     if (result && result.success) {
         showToast('Ability Activated!', 'success');
-        await pushActionToLog(ClientState.roomCode, payload, null, ClientState.gameState.history_log);
+        const terminalSnapshot = ClientState.gameState.status === 'finished'
+            ? JSON.stringify(ClientState.gameState)
+            : null;
+        await pushActionToLog(ClientState.roomCode, payload, terminalSnapshot, ClientState.gameState.history_log);
         window._isDragging = false;
         updateUI();
     } else {
@@ -84,7 +98,10 @@ export async function dispatchSacrificeDecision(option, cardId = null) {
     const payload = { type: 'SACRIFICE_DECISION', option, cardId, actionIndex: ClientState.gameState.actionIndex, isUnsafe: false };
 
     ClientState.selectedCardId = null;
-    await pushActionToLog(ClientState.roomCode, payload, null, ClientState.gameState.history_log);
+    const terminalSnapshot = ClientState.gameState.status === 'finished'
+        ? JSON.stringify(ClientState.gameState)
+        : null;
+    await pushActionToLog(ClientState.roomCode, payload, terminalSnapshot, ClientState.gameState.history_log);
     updateUI();
 }
 
@@ -119,11 +136,23 @@ export async function executeNormalPlay(cardId, chosenAbilityId = null, abilityT
 
     const isUnsafe = !staticallyUndoable || ClientState.gameState._irreversibleActionOccurred;
 
-    const payload = { type: 'PLAY_CARD', actionIndex: ClientState.gameState.actionIndex, playerId: ClientState.localPlayerRole, cardId, targetLine: 'back', chosenAbilityId, abilityTargetId, isUnsafe };
+    const payload = {
+        type: 'PLAY_CARD',
+        actionIndex: ClientState.gameState.actionIndex,
+        playerId: ClientState.localPlayerRole,
+        cardId,
+        targetLine: 'back',
+        chosenAbilityId,
+        abilityTargetId,
+        isUnsafe
+    };
 
     if (result.success) {
         ClientState.selectedCardId = null;
-        await pushActionToLog(ClientState.roomCode, payload, null, ClientState.gameState.history_log);
+        const terminalSnapshot = ClientState.gameState.status === 'finished'
+            ? JSON.stringify(ClientState.gameState)
+            : null;
+        await pushActionToLog(ClientState.roomCode, payload, terminalSnapshot, ClientState.gameState.history_log);
         window._isDragging = false;
         updateUI();
     } else {
@@ -188,14 +217,36 @@ export async function handleRestartMatch() {
     showToast('Match restarted!', 'success');
 }
 
+let pendingInGameForfeitRoom = null;
+let pendingInGameForfeitUntil = 0;
+
 export async function handleForfeitInGame() {
-    if (!confirm("Are you sure you want to forfeit this match?")) return;
+    if (!ClientState.gameState || ClientState.gameState.status === 'finished') return;
+
+    const now = Date.now();
+    if (pendingInGameForfeitRoom !== ClientState.roomCode || now > pendingInGameForfeitUntil) {
+        pendingInGameForfeitRoom = ClientState.roomCode;
+        pendingInGameForfeitUntil = now + 4000;
+        showToast('Click Forfeit again within 4 seconds to confirm.', 'info');
+        return;
+    }
+
+    pendingInGameForfeitRoom = null;
+    pendingInGameForfeitUntil = 0;
+
     ClientState.gameState.actionIndex = (ClientState.gameState.actionIndex || 0) + 1;
     ClientState.gameState.lastRealActionIndex = ClientState.gameState.actionIndex;
 
-    const payload = { type: 'FORFEIT', playerId: ClientState.localPlayerRole, playerName: ClientState.gameState.players[ClientState.localPlayerRole].name, actionIndex: ClientState.gameState.actionIndex };
+    const forfeitingRole = ClientState.localPlayerRole;
+    const playerName = ClientState.gameState.players[forfeitingRole].name;
+    const payload = {
+        type: 'FORFEIT',
+        playerId: forfeitingRole,
+        playerName,
+        actionIndex: ClientState.gameState.actionIndex
+    };
     await pushActionToLog(ClientState.roomCode, payload, null, ClientState.gameState.history_log);
-    showToast("You have forfeited the match.", "info");
+    showToast('You have forfeited the match.', 'info');
 }
 
 window.handleRestartMatch = handleRestartMatch;
@@ -1184,15 +1235,21 @@ export function ponderUpcomingAITurn(state) {
 export async function triggerAILoop() {
     if (isAIRunning) return;
 
+    const activeRoomCode = ClientState.roomCode;
     let state = ClientState.gameState;
-    if (!state || state.status === 'finished') return;
+    if (!activeRoomCode || !state || state.status === 'finished') return;
 
     const activePlayer = state.players[state.activePlayerId];
     if (!activePlayer || (!activePlayer.isAI && !activePlayer.isPassOnlyAI) || ClientState.localPlayerRole !== 'player1') return;
 
     isAIRunning = true;
+    let shouldRefreshUI = false;
     try {
         await new Promise(r => setTimeout(r, 1500));
+
+        // Abort cleanly if the user navigated away to another room or lobby while the AI timer was waiting
+        if (ClientState.roomCode !== activeRoomCode) return;
+
         state = ClientState.gameState;
         if (!state || state.status === 'finished' || state.activePlayerId !== activePlayer.id) return;
 
@@ -1202,13 +1259,25 @@ export async function triggerAILoop() {
             ClientState.aiTurnNumber = state.turnNumber;
         }
 
-        state.actionIndex = (state.actionIndex || 0) + 1;
-        state.lastRealActionIndex = state.actionIndex;
+        const nextActionIndex = (state.actionIndex || 0) + 1;
+        state.actionIndex = nextActionIndex;
+        state.lastRealActionIndex = nextActionIndex;
+
         const move = await ClientState.aiInstance.executeNextMoveAsync(state);
+
+        // Abort if the room changed while the AI Web Worker was searching
+        if (ClientState.roomCode !== activeRoomCode) return;
+
+        // Re-stamp actionIndex in case the AI worker/search overwrote root metadata on state
+        state.actionIndex = nextActionIndex;
+        state.lastRealActionIndex = nextActionIndex;
 
         if (move.type === 'SACRIFICE' || move.type === 'SACRIFICE_SKIP') {
             const option = move.action?.action || (move.type === 'SACRIFICE_SKIP' ? 'SKIP' : 'OPTION_A');
             const cardId = move.action?.cardId || null;
+            if (state.turnPhase === 'SACRIFICE_DECISION') {
+                executeSacrificeDecision(state, option, cardId);
+            }
             console.info('[HARVEST_TRACE] Creating AI sacrifice action log', {
                 moveType: move.type,
                 moveCardId: move.action?.cardId ?? null,
@@ -1224,54 +1293,85 @@ export async function triggerAILoop() {
                 isUnsafe: false
             };
 
-            await pushActionToLog(ClientState.roomCode, actionPayload, null, state.history_log);
+            await pushActionToLog(activeRoomCode, actionPayload, JSON.stringify(state), state.history_log);
 
         } else if (move.type === 'PASS' || move.type === 'NO_MOVES') {
             endTurn(state);
-            await pushActionToLog(ClientState.roomCode, { type: 'END_TURN', actionIndex: state.actionIndex, isUnsafe: true }, JSON.stringify(state), state.history_log);
+            await pushActionToLog(
+                activeRoomCode,
+                { type: 'END_TURN', actionIndex: state.actionIndex, isUnsafe: true },
+                JSON.stringify(state),
+                state.history_log
+            );
         } else if (move.executed) {
             const actionData = move.action || move;
             let payload = null;
 
-            if (move.type === 'PLAY_CARD' || actionData.type === 'PLAY_CARD') {
+            if (
+                move.type === 'PLAY_CARD' ||
+                move.type === 'PLAY' ||
+                actionData.type === 'PLAY_CARD' ||
+                actionData.type === 'PLAY'
+            ) {
+                const rawChosenAbility = actionData.chosenAbilityId ?? actionData.abilityId ?? null;
                 payload = {
                     type: 'PLAY_CARD',
                     actionIndex: state.actionIndex,
-                    playerId: state.activePlayerId,
+                    playerId: activePlayer.id,
                     cardId: actionData.cardId || actionData.entityId,
                     targetLine: actionData.targetLine || 'back',
-                    chosenAbilityId: actionData.abilityId,
-                    abilityTargetId: actionData.targetId || actionData.abilityTargetId,
+                    chosenAbilityId: rawChosenAbility === 'native_play' ? null : rawChosenAbility,
+                    abilityTargetId: actionData.targetId || actionData.abilityTargetId || null,
                     isUnsafe: true
                 };
             } else if (move.type === 'ABILITY' || move.type === 'ATTACK' || actionData.type === 'ENTITY_ACTION') {
+                const resolvedActionType = (move.type === 'ABILITY' || move.type === 'ATTACK')
+                    ? move.type
+                    : actionData.actionType;
                 payload = {
                     type: 'ENTITY_ACTION',
                     actionIndex: state.actionIndex,
-                    playerId: state.activePlayerId,
-                    entityId: actionData.entityId || actionData.cardId,
-                    actionType: (move.type === 'ABILITY' || move.type === 'ATTACK') ? move.type : actionData.actionType,
-                    abilityId: actionData.abilityId,
-                    targetId: actionData.targetId,
-                    targetLine: actionData.targetLine,
+                    playerId: activePlayer.id,
+                    entityId: actionData.entityId || actionData.sourceId || actionData.attackerId || actionData.cardId,
+                    actionType: resolvedActionType,
+                    abilityId: actionData.abilityId || (resolvedActionType === 'ATTACK' ? 'native_attack' : null),
+                    abilityInstanceId: actionData.abilityInstanceId || null,
+                    targetId: actionData.targetId || null,
+                    targetLine: actionData.targetLine || null,
+                    isUnsafe: true
+                };
+            } else {
+                payload = {
+                    type: move.type || actionData.type || 'ENTITY_ACTION',
+                    actionIndex: state.actionIndex,
+                    playerId: activePlayer.id,
                     isUnsafe: true
                 };
             }
 
-            if (payload) {
-                await pushActionToLog(ClientState.roomCode, payload, JSON.stringify(state), state.history_log);
-            }
+            // Always persist the authoritative post-move AI state checkpoint so Firestore
+            // snapshots never rewind and fail to replay internal MinimaxAI move objects.
+            await pushActionToLog(activeRoomCode, payload, JSON.stringify(state), state.history_log);
         } else {
             console.warn("[AI] Move failed to execute or was invalid. Forcing PASS to prevent infinite loop.", move);
             endTurn(state);
-            await pushActionToLog(ClientState.roomCode, { type: 'END_TURN', actionIndex: state.actionIndex, isUnsafe: true }, JSON.stringify(state), state.history_log);
+            await pushActionToLog(
+                activeRoomCode,
+                { type: 'END_TURN', actionIndex: state.actionIndex, isUnsafe: true },
+                JSON.stringify(state),
+                state.history_log
+            );
         }
 
-        updateUI();
+        shouldRefreshUI = ClientState.roomCode === activeRoomCode;
     } catch (e) {
         console.error("AI Loop Error:", e);
     } finally {
         isAIRunning = false;
+    }
+
+    if (shouldRefreshUI) {
+        updateUI();
     }
 }
 window.triggerAILoop = triggerAILoop;
@@ -1279,5 +1379,3 @@ window.triggerAILoop = triggerAILoop;
 export { dispatchSacrificeDecision as handleSacrificeDecision };
 export { dispatchAbility as handleAbility };
 export { executeNormalPlay as handlePlayCard };
-
-// Cleaned up the bottom exports by entirely replacing the old canPlayCardWithTargets

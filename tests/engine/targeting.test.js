@@ -6,7 +6,7 @@ jest.unstable_mockModule('../../src/engine/utils.js', () => ({
     log: jest.fn(),
     warn: jest.fn(),
     hasEngineFlag: jest.fn((state, ent, flag) => {
-        if (ent.flags?.includes(flag)) return true;
+        if (ent?.flags?.includes(flag)) return true;
         return actualUtils.hasEngineFlag(state, ent, flag);
     }),
     getOwnerId: jest.fn((state, ent) => ent.ownerId),
@@ -71,7 +71,7 @@ describe('targeting.js core logic', () => {
             mockState.players.player2.lines.front.push(target);
 
             hasEngineFlagMock.mockImplementation((state, ent, flag) => {
-                if (ent.id === 't1' && flag === 'BLOCK_TARGETING') return true;
+                if (ent?.id === 't1' && flag === 'BLOCK_TARGETING') return true;
                 return false;
             });
 
@@ -85,8 +85,8 @@ describe('targeting.js core logic', () => {
             mockState.players.player2.lines.front.push(target);
 
             hasEngineFlagMock.mockImplementation((state, ent, flag) => {
-                if (ent.id === 't1' && flag === 'BLOCK_TARGETING') return true;
-                if (ent.id === 'a1' && flag === 'IGNORE_BLOCK_TARGETING') return true;
+                if (ent?.id === 't1' && flag === 'BLOCK_TARGETING') return true;
+                if (ent?.id === 'a1' && flag === 'IGNORE_BLOCK_TARGETING') return true;
                 return false;
             });
 
@@ -160,8 +160,8 @@ describe('targeting.js core logic', () => {
             mockState.players.player2.lines.taunt.push(tauntUnit);
 
             hasEngineFlagMock.mockImplementation((state, entity, flag) => {
-                if (entity.id === 'a1' && flag === 'IGNORE_BATTLELINES') return true;
-                if (entity.id === 'hidden1' && flag === 'BLOCK_TARGETING') return true;
+                if (entity?.id === 'a1' && flag === 'IGNORE_BATTLELINES') return true;
+                if (entity?.id === 'hidden1' && flag === 'BLOCK_TARGETING') return true;
                 return false;
             });
 
@@ -179,12 +179,149 @@ describe('targeting.js core logic', () => {
             mockState.players.player2.lines.avatar = [oppAvatar];
 
             hasEngineFlagMock.mockImplementation((state, ent, flag) => {
-                if (flag === 'BLOCK_TARGET_AVATAR') return true;
+                if (ent?.id === 'a1' && flag === 'BLOCK_TARGET_AVATAR') return true;
                 return false;
             });
 
             const targets = getValidAttackTargets(mockState, 'player1', timidAttacker);
             expect(targets).toHaveLength(0);
+        });
+
+        it('should prevent a timid unit from bypassing a lone visible Taunting Avatar to hit other lines', () => {
+            const timidAttacker = {
+                id: 'timid_1',
+                instanceId: 'timid_1',
+                ownerId: 'player1',
+                type: 'unit',
+                strength: 2,
+                readiness: 1,
+                flags: ['BLOCK_TARGET_AVATAR']
+            };
+            mockState.players.player1.lines.front.push(timidAttacker);
+
+            const tauntingAvatar = { id: 'opp_avatar', instanceId: 'opp_avatar', type: 'avatar' };
+            const frontUnit = { id: 'front_u', instanceId: 'front_u', type: 'unit' };
+            const bodyguardUnit = { id: 'bg_u', instanceId: 'bg_u', type: 'unit' };
+            const sidelineUnit = { id: 'side_u', instanceId: 'side_u', type: 'unit' };
+
+            mockState.players.player2.lines.taunt.push(tauntingAvatar);
+            mockState.players.player2.lines.front.push(frontUnit);
+            mockState.players.player2.lines.bodyguard.push(bodyguardUnit);
+            mockState.players.player2.lines.sideline.push(sidelineUnit);
+
+            const targets = getValidAttackTargets(mockState, 'player1', timidAttacker);
+            expect(targets).toHaveLength(0);
+
+            // Also verify native_attack is unavailable when completely locked out by a Taunting Avatar
+            const actions = getEntityAvailableActions(mockState, 'player1', 'timid_1');
+            expect(actions.some(a => a.type === 'ATTACK')).toBe(false);
+        });
+
+        it('should allow a timid unit to target a non-avatar Taunting unit sharing the taunt line with a Taunting Avatar', () => {
+            const timidAttacker = {
+                id: 'timid_1',
+                instanceId: 'timid_1',
+                ownerId: 'player1',
+                type: 'unit',
+                strength: 2,
+                readiness: 1,
+                flags: ['BLOCK_TARGET_AVATAR']
+            };
+            const tauntingAvatar = { id: 'opp_avatar', instanceId: 'opp_avatar', type: 'avatar' };
+            const tauntingUnit = { id: 'taunt_u', instanceId: 'taunt_u', type: 'unit' };
+            const frontUnit = { id: 'front_u', instanceId: 'front_u', type: 'unit' };
+            const sidelineUnit = { id: 'side_u', instanceId: 'side_u', type: 'unit' };
+
+            mockState.players.player2.lines.taunt.push(tauntingAvatar, tauntingUnit);
+            mockState.players.player2.lines.front.push(frontUnit);
+            mockState.players.player2.lines.sideline.push(sidelineUnit);
+
+            const targets = getValidAttackTargets(mockState, 'player1', timidAttacker);
+            expect(targets).toEqual([{ id: 'taunt_u', line: 'taunt', playerId: 'player2' }]);
+        });
+
+        it('should not enforce Taunt from a Hidden Taunting Avatar against a timid unit (with or without Perception)', () => {
+            const timidAttacker = {
+                id: 'timid_1',
+                instanceId: 'timid_1',
+                ownerId: 'player1',
+                type: 'unit',
+                strength: 2,
+                readiness: 1,
+                flags: ['BLOCK_TARGET_AVATAR']
+            };
+            const hiddenTauntingAvatar = {
+                id: 'opp_avatar',
+                instanceId: 'opp_avatar',
+                type: 'avatar',
+                flags: ['BLOCK_TARGETING']
+            };
+            const frontUnit = { id: 'front_u', instanceId: 'front_u', type: 'unit' };
+            const sidelineUnit = { id: 'side_u', instanceId: 'side_u', type: 'unit' };
+
+            mockState.players.player2.lines.taunt.push(hiddenTauntingAvatar);
+            mockState.players.player2.lines.front.push(frontUnit);
+            mockState.players.player2.lines.sideline.push(sidelineUnit);
+
+            // Without Perception: hidden taunter does not block battlelines
+            let targets = getValidAttackTargets(mockState, 'player1', timidAttacker);
+            expect(targets.map(t => t.id)).toEqual(['front_u', 'side_u']);
+
+            // With Perception: normal perspective still bypasses hidden taunter, while Avatar remains untargetable due to Timid
+            timidAttacker.flags.push('IGNORE_BLOCK_TARGETING');
+            targets = getValidAttackTargets(mockState, 'player1', timidAttacker);
+            expect(targets.map(t => t.id)).toEqual(['front_u', 'side_u']);
+        });
+
+        it('should allow a timid unit with IGNORE_BATTLELINES to bypass a Taunting Avatar while still excluding the Avatar', () => {
+            const timidSniper = {
+                id: 'timid_sniper',
+                instanceId: 'timid_sniper',
+                ownerId: 'player1',
+                type: 'unit',
+                strength: 2,
+                readiness: 1,
+                flags: ['BLOCK_TARGET_AVATAR', 'IGNORE_BATTLELINES']
+            };
+            const tauntingAvatar = { id: 'opp_avatar', instanceId: 'opp_avatar', type: 'avatar' };
+            const frontUnit = { id: 'front_u', instanceId: 'front_u', type: 'unit' };
+            const backUnit = { id: 'back_u', instanceId: 'back_u', type: 'unit' };
+
+            mockState.players.player2.lines.taunt.push(tauntingAvatar);
+            mockState.players.player2.lines.front.push(frontUnit);
+            mockState.players.player2.lines.back.push(backUnit);
+
+            const targets = getValidAttackTargets(mockState, 'player1', timidSniper);
+            expect(targets.map(t => t.id)).toEqual(expect.arrayContaining(['front_u', 'back_u']));
+            expect(targets.some(t => t.id === 'opp_avatar')).toBe(false);
+        });
+
+        it('should allow an Avatar occupying a frontline or bodyguard slot to block deeper lines against a timid attacker', () => {
+            const timidAttacker = {
+                id: 'timid_1',
+                instanceId: 'timid_1',
+                ownerId: 'player1',
+                type: 'unit',
+                strength: 2,
+                readiness: 1,
+                flags: ['BLOCK_TARGET_AVATAR']
+            };
+            const frontAvatar = { id: 'front_av', instanceId: 'front_av', type: 'avatar' };
+            const midUnit = { id: 'mid_u', instanceId: 'mid_u', type: 'unit' };
+            const bodyguardAvatar = { id: 'bg_av', instanceId: 'bg_av', type: 'avatar' };
+            const backAvatarSlotUnit = { id: 'av_slot_u', instanceId: 'av_slot_u', type: 'unit' };
+            const sidelineUnit = { id: 'side_u', instanceId: 'side_u', type: 'unit' };
+
+            mockState.players.player2.lines.front.push(frontAvatar);
+            mockState.players.player2.lines.mid.push(midUnit);
+            mockState.players.player2.lines.bodyguard.push(bodyguardAvatar);
+            mockState.players.player2.lines.avatar.push(backAvatarSlotUnit);
+            mockState.players.player2.lines.sideline.push(sidelineUnit);
+
+            const targets = getValidAttackTargets(mockState, 'player1', timidAttacker);
+
+            // Front Avatar shields Mid; Bodyguard Avatar shields the Avatar line; neither Avatar is targetable; Sideline remains exposed
+            expect(targets).toEqual([{ id: 'side_u', line: 'sideline', playerId: 'player2' }]);
         });
 
         it('should strictly enforce battlelines for spells if ignoreBattlelines is false', () => {
@@ -334,7 +471,7 @@ describe('targeting.js core logic', () => {
             let actions = getEntityAvailableActions(mockState, 'player1', 'arrrmsman');
             expect(actions.some(a => a.abilityId === 'ab_draw')).toBe(true);
 
-            // Fail condition: 0 Pirate, 4 Carnie. 
+            // Fail condition: 0 Pirate, 4 Carnie.
             // Because card plays strictly require >= 1 true tribe resource, this should fail affordability.
             mockState.players.player1.resources['Pirate'].current = 0;
             mockState.players.player1.resources['Carnie'].current = 4;
@@ -499,7 +636,7 @@ describe('targeting.js core logic', () => {
             mockState.players.player1.lines.mid.push(unit);
 
             hasEngineFlagMock.mockImplementation((state, ent, flag) => {
-                if (ent.id === 'u_block' && flag === 'BLOCK_ACT') return true;
+                if (ent?.id === 'u_block' && flag === 'BLOCK_ACT') return true;
                 return false;
             });
 
@@ -518,7 +655,7 @@ describe('targeting.js core logic', () => {
             mockState.players.player1.hand.push(card);
 
             hasEngineFlagMock.mockImplementation((state, ent, flag) => {
-                if (ent.id === 'c_block' && flag === 'BLOCK_ACT') return true;
+                if (ent?.id === 'c_block' && flag === 'BLOCK_ACT') return true;
                 return false;
             });
 
@@ -698,10 +835,10 @@ describe('targeting.js core logic', () => {
             mockState.players.player1.lines.mid.push({ id: 'friend', instanceId: 'friend', type: 'unit', ownerId: 'player1' });
             mockState.players.player2.lines.mid.push({ id: 'enemy', instanceId: 'enemy', type: 'unit', ownerId: 'player2' });
 
-            let targetsF = getValidAbilityTargets(mockState, 'player1', 's_align', 'ab_f');
+            const targetsF = getValidAbilityTargets(mockState, 'player1', 's_align', 'ab_f');
             expect(targetsF.some(t => t.id === 'enemy')).toBe(false);
 
-            let targetsE = getValidAbilityTargets(mockState, 'player1', 's_align', 'ab_e');
+            const targetsE = getValidAbilityTargets(mockState, 'player1', 's_align', 'ab_e');
             expect(targetsE.some(t => t.id === 'friend')).toBe(false);
         });
 
@@ -1271,8 +1408,8 @@ describe('targeting.js core logic', () => {
 
             // We need to properly mock hasEngineFlag for this specific test
             hasEngineFlagMock.mockImplementation((state, ent, flag) => {
-                if (ent.id === 'hidden_front' && flag === 'BLOCK_TARGETING') return true;
-                if (ent.id === 'attacker_1' && flag === 'IGNORE_BLOCK_TARGETING') return true;
+                if (ent?.id === 'hidden_front' && flag === 'BLOCK_TARGETING') return true;
+                if (ent?.id === 'attacker_1' && flag === 'IGNORE_BLOCK_TARGETING') return true;
                 return false;
             });
 

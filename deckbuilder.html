@@ -17,129 +17,355 @@
       backdrop-filter: blur(12px);
       border: 1px solid rgba(255, 255, 255, 0.1);
     }
+    /* Proportional standard <game-card> scaling for 3-wide mobile & tablet grids */
+    .db-card-stage {
+      position: relative;
+      display: flex;
+      justify-content: center;
+    }
+    .db-card-container-scaled .db-card-stage {
+      width: var(--db-stage-w, 108px);
+      height: var(--db-stage-h, 152px);
+      margin-left: auto;
+      margin-right: auto;
+    }
+    .db-card-container-scaled .db-card-scaler {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: var(--db-card-w, 168px);
+      height: var(--db-card-h, 236px);
+      transform: scale(var(--db-card-scale, 1));
+      transform-origin: top left;
+    }
+    .db-avatar-placeholder {
+      width: var(--db-card-w, 168px);
+      height: var(--db-card-h, 236px);
+    }
   </style>
   <link rel="stylesheet" href="components/styles.css">
 </head>
-<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col font-sans select-none overflow-x-hidden">
+<body class="bg-slate-950 text-slate-100 min-h-screen xl:h-screen xl:overflow-hidden flex flex-col font-sans select-none overflow-x-hidden">
 
   <!-- Toast Container Top Center -->
   <div id="toast-container" class="fixed top-20 left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 pointer-events-none max-w-md w-full px-4 items-center"></div>
 
   <!-- Header -->
-  <main-nav active-page="deckbuilder" subtitle="Deckbuilder & Construction Studio"></main-nav>
+  <main-nav class="shrink-0" active-page="deckbuilder" subtitle="Deckbuilder & Construction Studio"></main-nav>
 
-  <!-- Deckbuilder Content -->
-  <main class="flex-1 max-w-[1600px] w-full mx-auto p-4 flex flex-col xl:flex-row gap-4">
-    
-    <!-- LEFT: DECK CATALOG -->
-    <div class="w-full xl:w-72 flex flex-col gap-4 shrink-0">
-      <div class="glass-panel p-4 rounded-2xl border border-slate-800 shadow-xl">
-        <label class="text-[10px] font-black text-slate-400 uppercase tracking-wider block mb-1">Cloud Decks for</label>
-        <div class="flex items-center gap-2">
-          <span id="deck-owner-name" class="text-xs font-bold text-cyan-300 flex-1"></span>
-          <button id="refresh-cloud-btn" class="bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs px-3 rounded shadow transition">🔄</button>
+  <!-- Saved Decks Slide-Over Backdrop -->
+  <div id="saved-decks-backdrop" class="fixed inset-0 z-[104] bg-black/70 backdrop-blur-xs hidden"></div>
+
+  <!-- SAVED DECKS SLIDE-OVER DRAWER -->
+  <aside id="saved-decks-panel" class="fixed inset-y-0 left-0 z-[105] w-80 max-w-[88vw] p-4 bg-slate-950/95 backdrop-blur-md border-r border-slate-800 shadow-2xl flex flex-col gap-3 overflow-y-auto transition-transform duration-200 -translate-x-full">
+    <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+      <span class="text-xs font-black text-amber-400 uppercase tracking-wider">📂 Saved Cloud Decks</span>
+      <button type="button" id="btn-close-decks-drawer" class="text-slate-400 hover:text-white text-lg font-black leading-none px-2 py-0.5 rounded bg-slate-900 border border-slate-700">&times;</button>
+    </div>
+    <div class="glass-panel p-3.5 rounded-2xl border border-slate-800 shadow-xl">
+      <label class="text-[10px] font-black text-slate-400 uppercase tracking-wider block mb-1">Cloud Decks for</label>
+      <div class="flex items-center gap-2">
+        <span id="deck-owner-name" class="text-xs font-bold text-cyan-300 flex-1 truncate"></span>
+        <button id="refresh-cloud-btn" type="button" class="bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs px-2.5 py-1 rounded shadow transition" title="Refresh Cloud Decks">🔄</button>
+      </div>
+    </div>
+    <studio-catalog id="deck-catalog" title="Saved Decks"></studio-catalog>
+  </aside>
+
+  <!-- Deckbuilder Content (Full Viewport Width, Bottom-Padded for Mobile Sticky Nav) -->
+  <main class="flex-1 xl:min-h-0 w-full max-w-none p-2 sm:px-3 sm:py-2 pb-20 xl:pb-2 flex flex-col gap-2">
+
+    <!-- MOBILE / TABLET COMPACT STICKY TOP DECK BAR (< 1280px) -->
+    <div class="xl:hidden sticky top-0 z-30 glass-panel rounded-xl px-2.5 py-2 border border-slate-800 shadow-xl flex flex-col gap-2">
+      <div class="flex items-center gap-1.5">
+        <button type="button" id="btn-mobile-open-decks" class="bg-slate-900 hover:bg-slate-800 text-cyan-300 font-bold text-xs px-2 py-1.5 rounded-lg border border-slate-700 shrink-0 flex items-center gap-1" title="Saved Decks">
+          <span>📂</span>
+          <span id="mobile-saved-decks-count" class="text-[10px] font-mono text-amber-300">0</span>
+        </button>
+        <input type="text" id="mobile-deck-name-input" value="My Custom Deck" aria-label="Deck Name" class="bg-slate-900 border border-slate-700 text-xs font-bold px-2.5 py-1.5 rounded-lg text-white flex-1 min-w-0 focus:outline-none focus:border-amber-500" />
+        <button type="button" id="mobile-deck-count-badge" class="text-[10px] font-black px-2 py-1.5 rounded-lg bg-slate-900 text-amber-300 border border-slate-700 shrink-0 font-mono whitespace-nowrap" title="Tap to view deck rule status">0/40</button>
+        <button type="button" id="btn-mobile-save" class="bg-amber-500 hover:bg-amber-400 text-black font-black text-[11px] px-2.5 py-1.5 rounded-lg shadow shrink-0 uppercase">
+          💾
+        </button>
+        <button type="button" id="btn-mobile-overflow" aria-expanded="false" class="bg-slate-800 hover:bg-slate-700 text-slate-200 font-black text-xs px-2.5 py-1.5 rounded-lg border border-slate-700 shrink-0" title="Deck Actions & Curve">
+          ⋯
+        </button>
+      </div>
+
+      <!-- Mobile Collapsible Overflow Menu (Actions, Import/Export, New/Clone/Test/Vs AI/Delete) -->
+      <div id="mobile-overflow-drawer" class="hidden flex-col gap-2 pt-2 border-t border-slate-800/90">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button type="button" id="btn-mobile-new" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-[11px] font-bold">+ New</button>
+          <button type="button" id="btn-mobile-clone" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 text-[11px] font-bold">🧬 Clone</button>
+          <button type="button" id="btn-mobile-test" class="px-2.5 py-1 rounded-lg bg-purple-700/80 hover:bg-purple-600 text-white border border-purple-400/30 text-[11px] font-bold">🧪 Sandbox</button>
+          <button type="button" id="btn-mobile-vs-ai" class="px-2.5 py-1 rounded-lg bg-indigo-600/90 hover:bg-indigo-500 text-white border border-indigo-400/30 text-[11px] font-bold">🤖 Vs AI</button>
+          <button type="button" id="btn-mobile-import" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-[11px] font-bold">📥 Import</button>
+          <button type="button" id="btn-mobile-export" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 text-[11px] font-bold">📤 Export</button>
+          <button type="button" id="btn-mobile-delete" class="hidden px-2.5 py-1 rounded-lg bg-rose-950/90 hover:bg-rose-800 text-rose-200 border border-rose-700/60 text-[11px] font-bold ml-auto">🗑️ Delete</button>
         </div>
       </div>
-      <studio-catalog id="deck-catalog" title="Saved Decks"></studio-catalog>
     </div>
 
-    <!-- MIDDLE: CATALOG EXPLORER -->
-    <div class="flex-1 glass-panel rounded-2xl p-4 flex flex-col gap-4 shadow-2xl border border-slate-800 min-w-0">
-      <div class="flex justify-between items-end border-b border-slate-800 pb-3">
-        <div class="flex flex-col gap-1 w-full max-w-sm">
-          <h2 class="text-lg font-black text-amber-400 uppercase tracking-wider" id="form-title">⚡ Design Deck</h2>
-          <input type="text" id="deck-name-input" value="My Custom Deck" class="bg-slate-900 border border-slate-700 text-sm font-bold px-3 py-2 rounded text-white w-full focus:outline-none focus:border-amber-500" />
-        </div>
-        <studio-topbar id="studio-topbar"></studio-topbar>
-      </div>
+    <!-- DUAL-PANE DESKTOP WORKSPACE (Dynamically column-packed on desktop: Deck >= Catalog + 1 col) -->
+    <div id="workspace-dual-pane" class="w-full flex-1 xl:min-h-0 flex flex-col xl:flex-row gap-3 items-stretch">
 
-      <div class="flex flex-wrap justify-between items-center gap-2 border-b border-slate-800 pb-3">
-        <h2 class="text-lg font-black text-amber-400 uppercase tracking-wider">🎴 Card Catalog</h2>
-        
-        <!-- Filters -->
-        <div class="flex flex-wrap gap-2 w-full xl:w-auto items-center">
-          <input type="text" id="filter-search" placeholder="🔍 Search cards..." class="bg-slate-900 border border-slate-700 text-xs px-2 py-1.5 rounded text-amber-300 focus:outline-none font-bold w-full xl:w-auto" />
-          
-          <label class="flex items-center gap-2 bg-slate-900 border border-slate-700 px-2 py-1.5 rounded cursor-pointer group" title="Include Expansion Cards">
-            <span class="text-xs font-bold text-fuchsia-400 group-hover:text-fuchsia-300 transition-colors uppercase tracking-wider">Expansions</span>
-            <div class="relative inline-flex items-center">
-                <input type="checkbox" id="filter-series-expansion" class="sr-only peer" />
-                <div class="w-7 h-4 rounded-full bg-slate-800 peer-checked:bg-fuchsia-600 border border-slate-600 transition-all duration-200 shadow-inner"></div>
-                <div class="absolute left-0.5 top-0.5 h-3 w-3 rounded-full bg-slate-400 peer-checked:bg-white shadow-sm transition-transform duration-200 peer-checked:translate-x-3"></div>
+      <!-- ================================================================= -->
+      <!-- LEFT PANE: YOUR DECK WORKBENCH (Slot #1 Avatar + Type Sections)   -->
+      <!-- ================================================================= -->
+      <section id="deck-pane" class="w-full xl:flex-[1.26] glass-panel rounded-2xl p-2 sm:p-2.5 flex flex-col gap-2 shadow-2xl border border-amber-500/20 min-w-0 xl:min-h-0 xl:overflow-hidden">
+
+        <!-- Desktop Compact Single-Row Deck Header (Deck Name + Studio Topbar on one line) -->
+        <div class="hidden xl:flex items-center gap-1.5 border-b border-slate-800 pb-2 xl:h-11 shrink-0 min-w-0">
+          <button type="button" id="btn-open-decks-drawer" class="bg-slate-900 hover:bg-slate-800 text-cyan-300 font-bold text-xs px-2 py-1 rounded-lg border border-slate-700 shadow transition flex items-center gap-1 shrink-0" title="Browse Saved Decks">
+            <span>📂</span>
+            <span id="saved-decks-count-pill" class="px-1 py-0.2 rounded bg-slate-800 text-[10px] font-mono text-amber-300">0</span>
+          </button>
+          <select id="quick-deck-select" class="bg-slate-900 border border-slate-700 text-xs font-bold px-2 py-1 rounded-lg text-amber-300 focus:outline-none focus:border-amber-500 max-w-[120px] 2xl:max-w-[165px] min-w-0" title="Quick-switch deck">
+            <option value="">Switch Deck...</option>
+          </select>
+          <button type="button" id="btn-quick-new-deck" class="bg-slate-800 hover:bg-slate-700 text-amber-300 font-black text-xs px-2 py-1 rounded-lg border border-slate-700 transition shrink-0" title="New Blank Deck">+<span class="hidden 2xl:inline"> New</span></button>
+          <input type="text" id="deck-name-input" value="My Custom Deck" aria-label="Deck Name" class="bg-slate-900 border border-slate-700 text-xs font-bold px-2.5 py-1 rounded-lg text-white flex-1 min-w-[110px] focus:outline-none focus:border-amber-500" />
+          <studio-topbar id="studio-topbar" class="shrink-0"></studio-topbar>
+          <button id="import-deck-btn" type="button" class="bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold px-2 py-1 rounded-lg text-[10px] shadow border border-slate-700 transition shrink-0" title="Import Deck Code">📥<span class="hidden 2xl:inline"> Import</span></button>
+          <button id="export-deck-btn" type="button" class="bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold px-2 py-1 rounded-lg text-[10px] shadow border border-slate-700 transition shrink-0" title="Export Deck Code">📤<span class="hidden 2xl:inline"> Export</span></button>
+          <button type="button" id="deck-count-badge" class="text-[11px] font-black bg-slate-900 px-2.5 py-1 rounded-lg text-amber-300 border border-slate-700 shadow-inner font-mono whitespace-nowrap cursor-help transition-colors shrink-0" title="Deck Rules: 1 Avatar &amp; 40 standard cards (max 3 copies, up to one 4-of)">0 / 40</button>
+          <span class="sr-only" id="form-title">⚡ Design Deck</span>
+        </div>
+
+        <!-- Mobile Collapsible Curve & Telemetry Toggle (< xl) -->
+        <button type="button" id="btn-mobile-curve-toggle" aria-expanded="false" class="xl:hidden w-full px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 flex items-center justify-between text-[11px] font-bold text-slate-300">
+          <span id="mobile-curve-summary-label" class="truncate">📊 Curve (Avg 0.0) &amp; Last AI Sim</span>
+          <span id="mobile-curve-chevron" class="text-amber-400 text-xs transition-transform">▾</span>
+        </button>
+
+        <!-- Compact Summary Ribbon: Inline Mana Curve Sparkline + Type Breakdown + Last AI Benchmark -->
+        <div id="deck-summary-ribbon" class="hidden xl:grid grid-cols-1 md:grid-cols-12 gap-2 items-stretch bg-slate-950/65 px-2 py-1.5 rounded-xl border border-slate-800/90 shrink-0 xl:h-[3.375rem]">
+          <!-- Mana Curve Horizontal Label + Vertical Sparkline -->
+          <div class="md:col-span-5 flex items-center gap-2.5 bg-slate-900/70 rounded-lg px-2.5 py-1 border border-slate-800 min-w-0">
+            <div class="flex flex-col justify-center leading-tight shrink-0">
+              <span class="text-[9px] font-black text-amber-500 uppercase tracking-wider">Curve</span>
+              <span id="mana-curve-avg" class="text-[10px] text-slate-300 font-mono font-bold">Avg 0.0</span>
             </div>
-          </label>
-          
-          <select id="filter-tribe" class="bg-slate-900 border border-slate-700 text-xs px-2 py-1.5 rounded text-amber-300 focus:outline-none font-bold">
-            <option value="ALL">All Tribes</option>
-          </select>
-          
-          <select id="filter-type" class="bg-slate-900 border border-slate-700 text-xs px-2 py-1.5 rounded text-slate-300 focus:outline-none">
-            <option value="ALL">All Types</option>
-            <option value="unit">Units</option>
-            <option value="spell">Spells</option>
-            <option value="equipment">Equipment</option>
-            <option value="artifact">Artifacts</option>
-            <option value="boon">Boons</option>
-          </select>
-          
-          <select id="filter-sort" class="bg-slate-900 border border-slate-700 text-xs px-2 py-1.5 rounded text-sky-300 focus:outline-none font-bold">
-            <option value="tribe">Sort: Tribe (Default)</option>
-            <option value="cost_asc">Cost (Low to High)</option>
-            <option value="cost_desc">Cost (High to Low)</option>
-            <option value="alpha_asc">Alphabetical (A-Z)</option>
-            <option value="alpha_desc">Alphabetical (Z-A)</option>
-          </select>
-        </div>
-      </div>
-
-      <!-- Bulk Flex Wrap Catalog Container -->
-      <div id="catalog-container" class="flex flex-wrap gap-3 p-2 bg-slate-950/80 rounded-xl border border-slate-800 flex-1 overflow-y-auto items-start content-start min-h-[400px]">
-      </div>
-    </div>
-
-    <!-- RIGHT: ACTIVE DECK PANEL -->
-    <div class="w-full xl:w-80 glass-panel rounded-2xl p-4 flex flex-col gap-3 shadow-2xl border border-slate-800 shrink-0 h-full max-h-[85vh]">
-      
-      <div class="flex justify-between items-center border-b border-slate-800 pb-2">
-        <h2 class="text-base font-black text-amber-400 uppercase tracking-wider">🛡️ Your Deck</h2>
-        <div class="flex gap-2 items-center">
-            <button id="import-deck-btn" class="bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold px-2 py-1 rounded text-[10px] shadow border border-slate-700 transition">📥 Import</button>
-            <button id="export-deck-btn" class="bg-slate-800 hover:bg-slate-700 text-emerald-300 font-bold px-2 py-1 rounded text-[10px] shadow border border-slate-700 transition">📤 Export</button>
-            <div class="text-[10px] font-black bg-slate-900 px-2 py-1 rounded text-amber-300 border border-slate-700 shadow-inner" id="deck-count-badge">0 / 40</div>
-        </div>
-      </div>
-
-      <!-- Dedicated Avatar Slot -->
-      <div class="flex flex-col gap-1 border-b border-slate-800 pb-3">
-          <label class="text-[10px] font-black text-amber-500 uppercase tracking-wider flex justify-between">
-              <span>Commander Avatar</span>
-              <span id="avatar-status-text" class="text-red-400">Missing</span>
-          </label>
-          <div id="avatar-slot-ui" onclick="window.openAvatarSelector()" class="h-12 border-2 border-dashed border-amber-700/50 rounded-lg bg-amber-950/20 hover:bg-amber-900/30 flex items-center justify-center cursor-pointer transition-colors text-amber-500/50 font-bold text-xs shadow-inner relative overflow-hidden">
-              Click to Select Avatar
+            <div id="mana-curve-bars" class="flex-1 h-8 flex items-end min-w-0">
+              <div class="text-[9px] text-slate-500 italic text-center w-full self-center">Add cards to visualize curve</div>
+            </div>
           </div>
-      </div>
 
-      <!-- Mana Curve Visualizer -->
-      <div class="flex flex-col gap-1.5 border-b border-slate-800 pb-3">
-          <label class="text-[10px] font-black text-amber-500 uppercase tracking-wider">Mana Curve</label>
-          <div id="mana-curve-bars" class="flex flex-col gap-1">
-              <div class="text-[9px] text-slate-500 italic text-center">Add cards to visualize curve</div>
+          <!-- Type Breakdown Counts -->
+          <div class="md:col-span-3 flex items-center justify-between gap-1.5 bg-slate-900/70 rounded-lg px-2 py-1 border border-slate-800 min-w-0 overflow-hidden">
+            <span class="text-[9px] font-black text-slate-400 uppercase tracking-wider shrink-0 hidden 2xl:inline">Types</span>
+            <div id="deck-type-breakdown" class="flex flex-wrap gap-1 items-center text-[10px] font-mono text-slate-300">
+              <span class="text-[9px] text-slate-500 italic">0 cards</span>
+            </div>
           </div>
-      </div>
 
-      <!-- Rule Guidelines & Validation Banner -->
-      <div id="validation-banner" class="text-[11px] p-2.5 rounded-lg bg-yellow-950/60 border border-yellow-500/40 text-yellow-300 font-semibold leading-snug">
-        ⚠️ Deck Rules: 1 Avatar & exactly 40 standard cards. Max 3 copies per card, EXCEPT up to 1 card may have 4 copies.
-      </div>
+          <!-- Compact Last AI Benchmark Readout & Sub-Page Toggle -->
+          <div id="deck-ai-sim-mini-summary" class="md:col-span-4 px-2 py-1 rounded-lg bg-indigo-950/30 border border-indigo-500/30 flex flex-col justify-center overflow-hidden [&_*]:leading-tight">
+          </div>
+        </div>
 
-      <!-- Deck List (No Avatars) -->
-      <div id="deck-list-container" class="flex-1 flex flex-col gap-1.5 overflow-y-auto min-h-[200px] p-1 bg-slate-950/60 rounded-xl border border-slate-800">
-        <div class="text-xs text-slate-500 italic p-3 text-center">Click cards from the catalog to add them to your deck.</div>
-      </div>
+        <!-- Visual Deck Canvas: 3-Wide on Mobile, Flowing Standard <game-card> Type Sections on Desktop -->
+        <div id="deck-list-container" class="flex-1 min-h-0 overflow-y-auto p-2 bg-slate-950/65 rounded-xl border border-slate-800 grid grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:flex xl:flex-wrap gap-x-2 gap-y-2.5 sm:gap-3 xl:gap-x-2.5 xl:gap-y-2.5 items-start content-start">
+        </div>
+
+      </section>
+
+      <!-- ================================================================= -->
+      <!-- RIGHT PANE: CARD CATALOG <-> AI BENCHMARK LAB                     -->
+      <!-- ================================================================= -->
+      <section id="catalog-pane" class="hidden xl:flex w-full xl:flex-1 glass-panel rounded-2xl p-2 sm:p-2.5 flex flex-col gap-2 shadow-2xl border border-slate-800 min-w-0 xl:min-h-0 xl:overflow-hidden">
+
+        <!-- Desktop Sub-Page Mode Switcher Bar (aligned to Left single-row header) -->
+        <div class="hidden xl:flex items-center justify-between gap-2 border-b border-slate-800 pb-2 xl:h-11 shrink-0">
+          <div class="inline-flex items-center gap-1 bg-slate-950/90 p-0.5 rounded-xl border border-slate-800">
+            <button type="button" id="tab-center-catalog" class="px-3 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider transition bg-amber-500 text-black shadow">
+              🎴 Card Catalog
+            </button>
+            <button type="button" id="tab-center-ai-lab" class="px-3 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider transition text-slate-400 hover:text-white flex items-center gap-1.5">
+              <span>⚔️ AI Benchmark Lab</span>
+              <span id="tab-ai-lab-live-pill" class="hidden px-1.5 py-0.5 rounded-full bg-indigo-500 text-white font-mono text-[9px] font-black animate-pulse">LIVE</span>
+            </button>
+          </div>
+
+          <span id="center-subpage-hint" class="text-[11px] text-slate-400 truncate">
+            Click cards to add • Use − / dots below to adjust
+          </span>
+        </div>
+
+        <!-- SUB-VIEW 1: CARD CATALOG EXPLORER -->
+        <div id="center-catalog-view" class="flex-1 flex flex-col gap-2 min-h-0">
+          <!-- Single-Row Desktop Search + Filters Ribbon (aligned to Left summary ribbon) -->
+          <div class="flex flex-col sm:flex-row sm:flex-wrap xl:flex-nowrap items-stretch sm:items-center gap-1.5 bg-slate-950/65 px-2 py-1.5 rounded-xl border border-slate-800/90 shrink-0 xl:h-[3.375rem]">
+            <div class="flex items-center gap-1.5 flex-1 min-w-[110px]">
+              <input type="text" id="filter-search" placeholder="🔍 Search cards..." class="bg-slate-900 border border-slate-700 text-xs px-2.5 py-1.5 rounded-lg text-amber-300 focus:outline-none focus:border-amber-500 font-bold flex-1 min-w-0" />
+              <button type="button" id="btn-mobile-filters-toggle" aria-expanded="false" class="sm:hidden bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-bold text-slate-200 px-2.5 py-1.5 rounded-lg flex items-center gap-1 shrink-0">
+                <span>⚙️ Filters</span>
+                <span id="mobile-active-filters-badge" class="hidden px-1.5 py-0.2 rounded-full bg-amber-500 text-black text-[9px] font-black">1</span>
+              </button>
+            </div>
+
+            <div id="catalog-filters-drawer" class="hidden sm:flex flex-wrap xl:flex-nowrap gap-1.5 items-center shrink-0">
+              <label class="flex items-center gap-1.5 bg-slate-900 border border-slate-700 px-2 py-1.5 rounded-lg cursor-pointer group shrink-0" title="Include Expansion Cards">
+                <span class="text-[10px] font-bold text-fuchsia-400 group-hover:text-fuchsia-300 transition-colors uppercase tracking-wider">Exp<span class="hidden 2xl:inline">ansions</span></span>
+                <div class="relative inline-flex items-center">
+                  <input type="checkbox" id="filter-series-expansion" class="sr-only peer" />
+                  <div class="w-6 h-3.5 rounded-full bg-slate-800 peer-checked:bg-fuchsia-600 border border-slate-600 transition-all duration-200 shadow-inner"></div>
+                  <div class="absolute left-0.5 top-0.5 h-2.5 w-2.5 rounded-full bg-slate-400 peer-checked:bg-white shadow-sm transition-transform duration-200 peer-checked:translate-x-2.5"></div>
+                </div>
+              </label>
+
+              <select id="filter-tribe" class="bg-slate-900 border border-slate-700 text-xs px-2 py-1.5 rounded-lg text-amber-300 focus:outline-none font-bold max-w-[105px] 2xl:max-w-none">
+                <option value="ALL">All Tribes</option>
+              </select>
+
+              <select id="filter-type" class="bg-slate-900 border border-slate-700 text-xs px-2 py-1.5 rounded-lg text-slate-300 focus:outline-none max-w-[96px] 2xl:max-w-none">
+                <option value="ALL">All Types</option>
+                <option value="unit">Units</option>
+                <option value="spell">Spells</option>
+                <option value="equipment">Equipment</option>
+                <option value="artifact">Artifacts</option>
+                <option value="boon">Boons</option>
+              </select>
+
+              <select id="filter-sort" class="bg-slate-900 border border-slate-700 text-xs px-2 py-1.5 rounded-lg text-sky-300 focus:outline-none font-bold max-w-[118px] 2xl:max-w-none">
+                <option value="tribe">Sort: Tribe (Default)</option>
+                <option value="cost_asc">Cost (Low to High)</option>
+                <option value="cost_desc">Cost (High to Low)</option>
+                <option value="alpha_asc">Alphabetical (A-Z)</option>
+                <option value="alpha_desc">Alphabetical (Z-A)</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Catalog Card Grid: 3-Wide on Mobile, Standard <game-card> Flex Wrap on Desktop -->
+          <div id="catalog-container" class="flex-1 min-h-0 overflow-y-auto p-2 bg-slate-950/80 rounded-xl border border-slate-800 grid grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:flex xl:flex-wrap gap-x-2 gap-y-2.5 sm:gap-3 xl:gap-x-2.5 xl:gap-y-2.5 items-start content-start">
+          </div>
+        </div>
+
+        <!-- SUB-VIEW 2: AI DECK BENCHMARK LAB -->
+        <section id="ai-benchmark-section" class="hidden flex-1 flex-col gap-4 min-h-0 overflow-y-auto pr-0.5">
+          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+            <div class="flex items-center gap-2.5">
+              <span class="w-8 h-8 rounded-xl bg-indigo-500/20 border border-indigo-400/40 text-indigo-300 flex items-center justify-center text-base font-black shadow-inner">⚔️</span>
+              <div>
+                <h2 class="text-base sm:text-lg font-black text-amber-400 uppercase tracking-wider leading-tight">AI Deck Benchmark Lab</h2>
+                <p class="text-[11px] text-slate-400">Headless <strong class="text-indigo-300">HARD</strong> MinimaxAI series alternating 1st &amp; 2nd player seats (50/50 split). Logs each match to your deck &amp; global Self-Play stats.</p>
+              </div>
+            </div>
+            <span class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[10px] font-black text-indigo-300 uppercase tracking-wider">
+              🔒 Fixed Difficulty: HARD
+            </span>
+          </div>
+
+          <!-- Active Worker Warning Banner (Shown while running) -->
+          <div id="ai-sim-active-warning" class="hidden px-3.5 py-2.5 rounded-xl bg-amber-950/80 border border-amber-500/60 text-amber-200 text-xs font-bold flex items-center gap-2.5 shadow-lg">
+            <span class="text-base">⚠️</span>
+            <span>Simulation is running on local browser worker threads — keep this window open and do not wander away. Completed matches are logged live as they finish, so clicking Abort preserves everything played so far.</span>
+          </div>
+
+          <!-- Configuration Grid -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 2xl:grid-cols-12 gap-3 items-end bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
+            <!-- Active Deck (Green / Alpha) Selectable & Synced with Main Deckbuilder -->
+            <div class="2xl:col-span-6 flex flex-col gap-1">
+              <div class="flex items-center justify-between gap-2">
+                <label for="ai-sim-alpha-deck" class="text-[10px] font-black text-emerald-400 uppercase tracking-wider">Deck Alpha (Synced Active Deck)</label>
+                <span id="ai-sim-alpha-status" class="text-[10px] font-black px-2 py-0.5 rounded bg-slate-800 text-slate-400">Checking</span>
+              </div>
+              <select id="ai-sim-alpha-deck" class="bg-slate-900 border border-emerald-700/60 text-xs font-bold px-2.5 py-2 rounded-lg text-emerald-300 focus:outline-none focus:border-emerald-400">
+                <option value="">Select active deck...</option>
+              </select>
+            </div>
+
+            <div class="2xl:col-span-6 flex flex-col gap-1">
+              <label for="ai-sim-alpha-profile" class="text-[10px] font-black text-emerald-400 uppercase tracking-wider">Alpha AI Profile</label>
+              <select id="ai-sim-alpha-profile" class="bg-slate-900 border border-slate-700 text-xs font-bold px-2.5 py-2 rounded-lg text-emerald-300 focus:outline-none focus:border-amber-500">
+                <option value="BALANCED">Balanced</option>
+                <option value="AGGRO">Aggro</option>
+                <option value="CONTROL">Control</option>
+              </select>
+            </div>
+
+            <!-- Opponent Saved Deck (Beta) + Profile -->
+            <div class="2xl:col-span-6 flex flex-col gap-1">
+              <label for="ai-sim-opponent-deck" class="text-[10px] font-black text-rose-400 uppercase tracking-wider">Opponent Deck (Your Saved Decks)</label>
+              <select id="ai-sim-opponent-deck" class="bg-slate-900 border border-rose-900/60 text-xs font-bold px-2.5 py-2 rounded-lg text-white focus:outline-none focus:border-rose-400">
+                <option value="">Loading saved decks...</option>
+              </select>
+            </div>
+
+            <div class="2xl:col-span-6 flex flex-col gap-1">
+              <label for="ai-sim-beta-profile" class="text-[10px] font-black text-rose-400 uppercase tracking-wider">Opponent AI Profile</label>
+              <select id="ai-sim-beta-profile" class="bg-slate-900 border border-slate-700 text-xs font-bold px-2.5 py-2 rounded-lg text-rose-300 focus:outline-none focus:border-amber-500">
+                <option value="RANDOM">🎲 Random (All Profiles)</option>
+                <option value="BALANCED" selected>Balanced</option>
+                <option value="AGGRO">Aggro</option>
+                <option value="CONTROL">Control</option>
+              </select>
+            </div>
+
+            <!-- Match Count (Even), Worker Count (1..5), and Run/Abort Controls -->
+            <div class="sm:col-span-2 2xl:col-span-12 flex flex-wrap items-end justify-between gap-3 pt-2 border-t border-slate-800/80">
+              <div class="flex flex-wrap items-end gap-3">
+                <div class="flex flex-col gap-1 w-24">
+                  <label for="ai-sim-match-count" class="text-[10px] font-black text-slate-400 uppercase tracking-wider" title="Even integer so half go 1st and half go 2nd">Matches</label>
+                  <input type="number" id="ai-sim-match-count" min="2" max="200" step="2" value="10" class="bg-slate-900 border border-slate-700 text-xs font-black px-2.5 py-2 rounded-lg text-amber-300 text-center focus:outline-none focus:border-amber-500" />
+                </div>
+
+                <div class="flex flex-col gap-1 w-24">
+                  <label for="ai-sim-worker-count" class="text-[10px] font-black text-slate-400 uppercase tracking-wider" title="Parallel Web Workers (capped at 5)">Workers (≤5)</label>
+                  <input type="number" id="ai-sim-worker-count" min="1" max="5" step="1" value="3" class="bg-slate-900 border border-slate-700 text-xs font-black px-2.5 py-2 rounded-lg text-cyan-300 text-center focus:outline-none focus:border-amber-500" />
+                </div>
+              </div>
+
+              <div class="flex items-center gap-2 ml-auto">
+                <button type="button" id="btn-start-ai-sim" class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-extrabold text-xs px-4 py-2.5 rounded-xl shadow-lg border border-indigo-400/40 transition uppercase tracking-wider">
+                  ⚔️ Run AI Benchmark
+                </button>
+                <button type="button" id="btn-abort-ai-sim" class="hidden bg-rose-700 hover:bg-rose-600 text-white font-extrabold text-xs px-4 py-2.5 rounded-xl shadow-lg border border-rose-400/40 transition uppercase tracking-wider">
+                  ⏹️ Abort &amp; Keep
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Smooth Estimated Progress Bar -->
+          <div id="ai-sim-progress-wrapper" class="hidden flex-col gap-1.5 p-3.5 rounded-xl bg-slate-900/90 border border-indigo-500/40">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span id="ai-sim-progress-detail" class="font-bold text-indigo-200">Initializing worker threads...</span>
+              <div class="flex items-center gap-3 font-mono text-[11px]">
+                <span id="ai-sim-progress-eta" class="text-slate-400">Calibrating speed...</span>
+                <span id="ai-sim-progress-pct" class="font-black text-amber-300">0%</span>
+              </div>
+            </div>
+            <div class="w-full h-2.5 bg-slate-950 rounded-full overflow-hidden border border-slate-800">
+              <div id="ai-sim-progress-bar" class="h-full bg-gradient-to-r from-indigo-500 via-sky-400 to-amber-400 transition-all duration-300 rounded-full" style="width: 2%"></div>
+            </div>
+          </div>
+
+          <!-- Live & Persisted Results Container -->
+          <div id="ai-sim-results-container" class="flex-1"></div>
+        </section>
+
+      </section>
+
     </div>
 
   </main>
+
+  <!-- MOBILE / TABLET THUMB-ZONE STICKY BOTTOM SWITCHER (< 1280px) -->
+  <nav id="mobile-bottom-switcher" aria-label="Deckbuilder Mode Switcher" class="xl:hidden fixed bottom-0 inset-x-0 z-40 bg-slate-950/95 backdrop-blur-md border-t border-slate-800 px-2 py-1.5 grid grid-cols-3 gap-1.5 shadow-[0_-8px_24px_rgba(0,0,0,0.65)]">
+    <button type="button" id="mob-tab-deck" class="py-2 px-2 rounded-xl text-xs font-black uppercase tracking-wider transition bg-amber-500 text-black shadow flex items-center justify-center gap-1.5">
+      <span>🛡️ Deck</span>
+      <span id="mob-tab-deck-badge" class="px-1.5 py-0.5 rounded-full bg-black/25 text-[10px] font-mono">0/40</span>
+    </button>
+    <button type="button" id="mob-tab-catalog" class="py-2 px-2 rounded-xl text-xs font-black uppercase tracking-wider transition text-slate-300 bg-slate-900 border border-slate-800 flex items-center justify-center gap-1.5">
+      <span>🎴 Catalog</span>
+    </button>
+    <button type="button" id="mob-tab-ai" class="py-2 px-2 rounded-xl text-xs font-black uppercase tracking-wider transition text-slate-300 bg-slate-900 border border-slate-800 flex items-center justify-center gap-1.5">
+      <span>⚔️ AI Lab</span>
+      <span id="mob-tab-ai-live-pill" class="hidden px-1.5 py-0.5 rounded-full bg-indigo-500 text-white font-mono text-[9px] font-black animate-pulse">LIVE</span>
+    </button>
+  </nav>
 
   <!-- Avatar Selection Modal -->
   <div id="avatar-modal" class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm hidden items-center justify-center p-4">
@@ -170,7 +396,7 @@
       </div>
   </div>
 
-    <script type="module">
+  <script type="module">
     import { CARD_CATALOG } from './src/engine/index.js';
     import { renderCardHTML, openInspectionModal, showToast, loadUI } from './src/ui.js';
     import { fetchCustomCards, fetchCustomAbilities, saveDeckToCatalog, fetchUserDecks, fetchCustomTribes, deleteDeckFromCatalog } from './src/firebase.js';
@@ -178,6 +404,7 @@
     import { launchSandboxMatch } from './src/testing.js';
     import { hydrateAbility } from './src/engine/utils.js';
     import { listenForForegroundNotifications } from './src/profile.js';
+    import { initDeckbuilderAISim } from './src/deckbuilder/ai_sim_controller.js';
     import './components/main_nav.js';
     import './components/catalog.js';
     import './components/topbar.js';
@@ -185,14 +412,340 @@
     let fullCatalog = [...CARD_CATALOG];
     let currentDeck = [];
     let currentAvatar = null;
+    let rawAbilitiesList = [];
     let allAbilitiesRegistry = [];
     let allDecks = [];
     let currentEditingId = null;
+    let activeDeckBenchmark = null;
     let customTribesList = [];
     let customCardIds = new Set();
     let abilityRefreshVersion = 0;
     let initialCatalogReady = false;
     let pendingAbilitySync = false;
+    let aiSimController = null;
+    let activeCenterSubpage = 'catalog'; // 'catalog' | 'ai-lab' (Right pane on desktop)
+    let activeMobileTab = 'deck'; // 'deck' | 'catalog' | 'ai-lab' (Active pane on < 1280px)
+    let mobileCurveExpanded = false;
+    let naturalCardSize = { w: 0, h: 0 };
+
+    const TYPE_SECTION_CONFIG = [
+      { key: 'unit', label: 'Units', icon: '⚔️', badgeCls: 'border-amber-500/40 text-amber-300 bg-amber-950/50', barCls: 'bg-amber-500', dividerCls: 'xl:border-amber-500/35' },
+      { key: 'spell', label: 'Spells', icon: '✨', badgeCls: 'border-sky-500/40 text-sky-300 bg-sky-950/50', barCls: 'bg-sky-400', dividerCls: 'xl:border-sky-500/35' },
+      { key: 'equipment', label: 'Gear', icon: '🛡️', badgeCls: 'border-emerald-500/40 text-emerald-300 bg-emerald-950/50', barCls: 'bg-emerald-400', dividerCls: 'xl:border-emerald-500/35' },
+      { key: 'artifact', label: 'Artifacts', icon: '🏺', badgeCls: 'border-fuchsia-500/40 text-fuchsia-300 bg-fuchsia-950/50', barCls: 'bg-fuchsia-400', dividerCls: 'xl:border-fuchsia-500/35' },
+      { key: 'boon', label: 'Boons', icon: '🌟', badgeCls: 'border-yellow-500/40 text-yellow-200 bg-yellow-950/50', barCls: 'bg-yellow-400', dividerCls: 'xl:border-yellow-500/35' },
+      { key: 'other', label: 'Other', icon: '🎴', badgeCls: 'border-slate-600 text-slate-300 bg-slate-900', barCls: 'bg-slate-500', dividerCls: 'xl:border-slate-600' }
+    ];
+
+    function escapeHtmlStr(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function escapeJsSingle(str) {
+      return String(str ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    }
+
+    function copyTextSafe(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text).catch(() => fallbackCopyText(text));
+      }
+      return Promise.resolve(fallbackCopyText(text));
+    }
+
+    function fallbackCopyText(text) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      ta.remove();
+    }
+
+    function getCardIntCost(c) {
+      return typeof c?.cost === 'object'
+        ? parseInt(c.cost.tribeAmount || c.cost.carnie || c.cost.tent || 0, 10) || 0
+        : parseInt(c?.cost, 10) || 0;
+    }
+
+    function getTribeSortKey(t) {
+      if (!t) return '';
+      const s = String(t).toLowerCase();
+      return s.startsWith('tribe_') ? s.replace('tribe_', '') : s;
+    }
+
+    function toggleSavedDecksDrawer(forceOpen) {
+      const panel = document.getElementById('saved-decks-panel');
+      const backdrop = document.getElementById('saved-decks-backdrop');
+      if (!panel || !backdrop) return;
+      const isClosed = panel.classList.contains('-translate-x-full');
+      const shouldOpen = typeof forceOpen === 'boolean' ? forceOpen : isClosed;
+      panel.classList.toggle('-translate-x-full', !shouldOpen);
+      panel.classList.toggle('translate-x-0', shouldOpen);
+      backdrop.classList.toggle('hidden', !shouldOpen);
+    }
+
+    /**
+     * Dynamically allocates desktop Deck & Catalog pane widths to maximize full card columns
+     * and eliminate wasted horizontal space. Keeps Deck at least 1 column wider than Catalog
+     * (`deckCols = floor(T/2) + 1`, `catalogCols = ceil(T/2) - 1`), locks Catalog to the exact
+     * width of its columns, and gives all leftover slack to the Deck pane so it always gets
+     * any extra column first.
+     */
+    function syncDesktopPaneSplit() {
+      const workspace = document.getElementById('workspace-dual-pane');
+      const deckPane = document.getElementById('deck-pane');
+      const catalogPane = document.getElementById('catalog-pane');
+      const deckList = document.getElementById('deck-list-container');
+      const catList = document.getElementById('catalog-container');
+      if (!workspace || !deckPane || !catalogPane) return;
+
+      if (window.innerWidth < 1280) {
+        deckPane.style.flex = '';
+        catalogPane.style.flex = '';
+        return;
+      }
+
+      // Measure live untransformed desktop tile width (exact flex item width)
+      const sampleTile = deckList?.querySelector('.db-card-tile') || catList?.querySelector('.db-card-tile');
+      const sampleRect = sampleTile ? sampleTile.getBoundingClientRect() : null;
+      if (sampleRect && sampleRect.width > 40) {
+        naturalCardSize = {
+          w: Math.ceil(sampleRect.width),
+          h: naturalCardSize.h || 236
+        };
+      }
+
+      const cardW = naturalCardSize.w || 156;
+      const deckListStyle = deckList ? getComputedStyle(deckList) : null;
+      const catListStyle = catList ? getComputedStyle(catList) : null;
+      const workspaceStyle = getComputedStyle(workspace);
+
+      const cardGap = parseFloat(deckListStyle?.columnGap) || 10;
+      const paneGap = parseFloat(workspaceStyle.columnGap) || 12;
+      const totalWidth = workspace.clientWidth;
+      if (!totalWidth || totalWidth < 600) return;
+
+      // Measure exact horizontal chrome overhead (pane padding/border + inner padding/border + scrollbar)
+      const measurePaneOverhead = (paneEl, listEl, listStyle) => {
+        if (!paneEl || !listEl || !listStyle || paneEl.offsetWidth <= 0 || listEl.clientWidth <= 0) {
+          return 54;
+        }
+        const padX = (parseFloat(listStyle.paddingLeft) || 0) + (parseFloat(listStyle.paddingRight) || 0);
+        const currentScrollbar = Math.max(0, listEl.offsetWidth - listEl.clientWidth - 2);
+        const scrollbarReserve = Math.max(0, 6 - currentScrollbar);
+        return Math.ceil((paneEl.offsetWidth - listEl.clientWidth) + padX + scrollbarReserve);
+      };
+
+      const deckOverhead = measurePaneOverhead(deckPane, deckList, deckListStyle);
+      const catOverhead = activeCenterSubpage === 'ai-lab'
+        ? deckOverhead
+        : measurePaneOverhead(catalogPane, catList, catListStyle);
+
+      const availForCards = totalWidth - paneGap - deckOverhead - catOverhead;
+      const maxTotalCols = Math.max(3, Math.floor((availForCards + (2 * cardGap)) / (cardW + cardGap)));
+
+      // Split so Deck has at least 1 more column than Catalog, otherwise as equal as possible
+      let deckCols = Math.floor(maxTotalCols / 2) + 1;
+      let catCols = Math.max(1, maxTotalCols - deckCols);
+
+      const neededForCols = (cols, overhead) => overhead + (cols * cardW) + (Math.max(0, cols - 1) * cardGap);
+      let finalCatWidth = neededForCols(catCols, catOverhead) + 2;
+
+      // Keep AI Lab comfortable when active
+      if (activeCenterSubpage === 'ai-lab' && finalCatWidth < 520 && deckCols > 2) {
+        const minAiCat = Math.min(540, Math.floor(totalWidth * 0.44));
+        const maxDeckForAi = totalWidth - paneGap - minAiCat;
+        const adjustedDeckCols = Math.max(2, Math.floor((maxDeckForAi - deckOverhead + cardGap) / (cardW + cardGap)));
+        if (adjustedDeckCols < deckCols) {
+          finalCatWidth = minAiCat;
+        }
+      }
+
+      // Lock Catalog tightly to its exact column width and give ALL leftover slack to Deck
+      deckPane.style.flex = '1 1 0%';
+      catalogPane.style.flex = `0 0 ${finalCatWidth}px`;
+    }
+
+    /**
+     * Proportionally scales standard <game-card> elements inside 3-wide mobile & tablet grids
+     * while leaving under-card controls at crisp, unscaled touch sizes and 1:1 native size on desktop.
+     */
+    function syncResponsiveCardScaling() {
+      const containers = [
+        document.getElementById('deck-list-container'),
+        document.getElementById('catalog-container')
+      ].filter(Boolean);
+
+      const isDesktop = window.innerWidth >= 1280;
+      if (isDesktop) {
+        containers.forEach(c => {
+          c.classList.remove('db-card-container-scaled');
+          c.style.removeProperty('--db-stage-w');
+          c.style.removeProperty('--db-stage-h');
+          c.style.removeProperty('--db-card-scale');
+        });
+        syncDesktopPaneSplit();
+        return;
+      }
+      syncDesktopPaneSplit();
+
+      // Measure natural untransformed <game-card> dimensions once a card is visible
+      if (!naturalCardSize.w || !naturalCardSize.h) {
+        for (const c of containers) {
+          const sampleCard = c.querySelector('game-card');
+          if (sampleCard && sampleCard.offsetWidth > 40 && sampleCard.offsetHeight > 60) {
+            naturalCardSize = {
+              w: sampleCard.offsetWidth,
+              h: sampleCard.offsetHeight
+            };
+            break;
+          }
+        }
+      }
+
+      const cardW = naturalCardSize.w || 168;
+      const cardH = naturalCardSize.h || 236;
+
+      containers.forEach(c => {
+        if (c.offsetParent === null) return; // Currently hidden tab
+        const sampleTile = c.querySelector('.db-card-tile');
+        if (!sampleTile) return;
+        const colW = sampleTile.clientWidth;
+        if (!colW || colW <= 0) return;
+
+        const scale = Math.min(1, Math.max(0.45, (colW - 2) / cardW));
+        const stageW = Math.round(cardW * scale);
+        const stageH = Math.round(cardH * scale);
+
+        c.style.setProperty('--db-card-w', `${cardW}px`);
+        c.style.setProperty('--db-card-h', `${cardH}px`);
+        c.style.setProperty('--db-stage-w', `${stageW}px`);
+        c.style.setProperty('--db-stage-h', `${stageH}px`);
+        c.style.setProperty('--db-card-scale', scale.toFixed(4));
+        c.classList.add('db-card-container-scaled');
+      });
+    }
+
+    function scheduleCardScaleSync() {
+      requestAnimationFrame(() => syncResponsiveCardScaling());
+    }
+
+    function syncViewportPanes() {
+      const isDesktop = window.innerWidth >= 1280;
+      const deckPane = document.getElementById('deck-pane');
+      const catalogPane = document.getElementById('catalog-pane');
+      const catalogView = document.getElementById('center-catalog-view');
+      const labView = document.getElementById('ai-benchmark-section');
+      const isLab = activeCenterSubpage === 'ai-lab';
+
+      if (isDesktop) {
+        deckPane?.classList.remove('hidden');
+        deckPane?.classList.add('flex');
+        catalogPane?.classList.remove('hidden');
+        catalogPane?.classList.add('flex');
+      } else {
+        const showDeck = activeMobileTab === 'deck';
+        deckPane?.classList.toggle('hidden', !showDeck);
+        deckPane?.classList.toggle('flex', showDeck);
+        catalogPane?.classList.toggle('hidden', showDeck);
+        catalogPane?.classList.toggle('flex', !showDeck);
+      }
+
+      if (catalogView) catalogView.classList.toggle('hidden', isLab);
+      if (labView) {
+        labView.classList.toggle('hidden', !isLab);
+        labView.classList.toggle('flex', isLab);
+      }
+
+      // Desktop sub-page tab styling
+      const tabCatalog = document.getElementById('tab-center-catalog');
+      const tabLab = document.getElementById('tab-center-ai-lab');
+      const hintEl = document.getElementById('center-subpage-hint');
+      if (tabCatalog) {
+        tabCatalog.className = !isLab
+          ? 'px-3 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider transition bg-amber-500 text-black shadow'
+          : 'px-3 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider transition text-slate-400 hover:text-white';
+      }
+      if (tabLab) {
+        tabLab.className = isLab
+          ? 'px-3 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider transition bg-indigo-600 text-white shadow border border-indigo-400/40 flex items-center gap-1.5'
+          : 'px-3 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider transition text-slate-400 hover:text-white flex items-center gap-1.5';
+      }
+      if (hintEl) {
+        hintEl.textContent = isLab
+          ? 'Changing Deck Alpha below updates your active deck'
+          : 'Click cards to add • Use − / dots below to adjust';
+      }
+
+      // Mobile bottom tab styling
+      const mobDeck = document.getElementById('mob-tab-deck');
+      const mobCat = document.getElementById('mob-tab-catalog');
+      const mobAi = document.getElementById('mob-tab-ai');
+      if (mobDeck) {
+        mobDeck.className = activeMobileTab === 'deck'
+          ? 'py-2 px-2 rounded-xl text-xs font-black uppercase tracking-wider transition bg-amber-500 text-black shadow flex items-center justify-center gap-1.5'
+          : 'py-2 px-2 rounded-xl text-xs font-black uppercase tracking-wider transition text-slate-300 bg-slate-900 border border-slate-800 flex items-center justify-center gap-1.5';
+      }
+      if (mobCat) {
+        mobCat.className = activeMobileTab === 'catalog'
+          ? 'py-2 px-2 rounded-xl text-xs font-black uppercase tracking-wider transition bg-amber-500 text-black shadow flex items-center justify-center gap-1.5'
+          : 'py-2 px-2 rounded-xl text-xs font-black uppercase tracking-wider transition text-slate-300 bg-slate-900 border border-slate-800 flex items-center justify-center gap-1.5';
+      }
+      if (mobAi) {
+        mobAi.className = activeMobileTab === 'ai-lab'
+          ? 'py-2 px-2 rounded-xl text-xs font-black uppercase tracking-wider transition bg-indigo-600 text-white shadow border border-indigo-400/40 flex items-center justify-center gap-1.5'
+          : 'py-2 px-2 rounded-xl text-xs font-black uppercase tracking-wider transition text-slate-300 bg-slate-900 border border-slate-800 flex items-center justify-center gap-1.5';
+      }
+
+      scheduleCardScaleSync();
+    }
+
+    function setCenterSubpage(mode, updateHash = true) {
+      activeCenterSubpage = mode === 'ai-lab' ? 'ai-lab' : 'catalog';
+      if (window.innerWidth < 1280) {
+        activeMobileTab = activeCenterSubpage;
+      }
+
+      if (updateHash) {
+        const url = new URL(window.location);
+        url.hash = activeCenterSubpage === 'ai-lab' ? 'ai-lab' : '';
+        window.history.replaceState({}, '', url);
+      }
+
+      syncViewportPanes();
+      aiSimController?.refreshUI();
+    }
+
+    function setMobileTab(tab) {
+      activeMobileTab = tab;
+      if (tab === 'catalog') {
+        activeCenterSubpage = 'catalog';
+      } else if (tab === 'ai-lab') {
+        activeCenterSubpage = 'ai-lab';
+      }
+
+      const url = new URL(window.location);
+      url.hash = activeMobileTab === 'ai-lab' ? 'ai-lab' : '';
+      window.history.replaceState({}, '', url);
+
+      syncViewportPanes();
+      aiSimController?.refreshUI();
+    }
+
+    function syncDeckNameInputs(sourceValue) {
+      const desktopInput = document.getElementById('deck-name-input');
+      const mobileInput = document.getElementById('mobile-deck-name-input');
+      if (desktopInput && desktopInput.value !== sourceValue) desktopInput.value = sourceValue;
+      if (mobileInput && mobileInput.value !== sourceValue) mobileInput.value = sourceValue;
+      aiSimController?.refreshUI();
+    }
 
     function getDeckOwner() {
       return window.HenchiesPlayerProfile?.username?.trim() || '';
@@ -203,30 +756,91 @@
     };
 
     window.openAvatarSelector = () => {
-        const avatars = fullCatalog.filter(c => c.type === 'avatar');
-        const container = document.getElementById('avatar-modal-catalog');
-        
-        container.innerHTML = avatars.map(card => {
-            const json = encodeURIComponent(JSON.stringify(card)).replace(/'/g, "%27");
-            return renderCardHTML(card, {
-              onClick: `window.selectAvatar('${card.id}')`,
-              onInspect: `window.inspectCard('${json}')`,
-              isSelected: currentAvatar && currentAvatar.id === card.id
-            });
-        }).join('');
-        
-        document.getElementById('avatar-modal').classList.remove('hidden');
-        document.getElementById('avatar-modal').classList.add('flex');
+      if (aiSimController?.isRunning()) {
+        showToast('Abort or finish the active AI benchmark before modifying the deck.', 'warning');
+        return;
+      }
+      const avatars = fullCatalog.filter(c => c.type === 'avatar');
+      const container = document.getElementById('avatar-modal-catalog');
+
+      container.innerHTML = avatars.map(card => {
+        const json = encodeURIComponent(JSON.stringify(card)).replace(/'/g, "%27");
+        const safeId = escapeJsSingle(card.id);
+        return renderCardHTML(card, {
+          onClick: `window.selectAvatar('${safeId}')`,
+          onInspect: `window.inspectCard('${json}')`,
+          isSelected: currentAvatar && currentAvatar.id === card.id
+        });
+      }).join('');
+
+      document.getElementById('avatar-modal').classList.remove('hidden');
+      document.getElementById('avatar-modal').classList.add('flex');
     };
 
-   window.selectAvatar = (cardId) => {
-        currentAvatar = fullCatalog.find(c => c.id === cardId);
-        document.getElementById('avatar-modal').classList.add('hidden');
-        document.getElementById('avatar-modal').classList.remove('flex');
+    window.selectAvatar = (cardId) => {
+      currentAvatar = fullCatalog.find(c => c.id === cardId) || null;
+      document.getElementById('avatar-modal').classList.add('hidden');
+      document.getElementById('avatar-modal').classList.remove('flex');
+      updateDeckUI();
+    };
+
+    window.addToDeck = (cardId) => {
+      if (aiSimController?.isRunning()) {
+        showToast('Abort or finish the active AI benchmark before modifying the deck.', 'warning');
+        return;
+      }
+      const card = fullCatalog.find(c => c.id === cardId);
+      if (!card) return;
+
+      const existingCount = currentDeck.filter(c => c.id === cardId).length;
+      if (existingCount >= 4) {
+        showToast('Maximum 4 copies allowed for a single card!', 'error');
+        return;
+      }
+
+      if (existingCount === 3) {
+        const counts = {};
+        currentDeck.forEach(c => { counts[c.id] = (counts[c.id] || 0) + 1; });
+        const fourCopyCards = Object.keys(counts).filter(id => counts[id] === 4);
+        if (fourCopyCards.length >= 1) {
+          showToast('Rule Violation: Only ONE card may have 4 copies!', 'error');
+          return;
+        }
+      }
+
+      if (currentDeck.length >= 40) {
+        showToast('Deck already has 40 standard cards!', 'error');
+        return;
+      }
+
+      currentDeck.push(card);
+      updateDeckUI();
+    };
+
+    window.incrementCard = (cardId) => {
+      window.addToDeck(cardId);
+    };
+
+    window.decrementCard = (cardId) => {
+      if (aiSimController?.isRunning()) {
+        showToast('Abort or finish the active AI benchmark before modifying the deck.', 'warning');
+        return;
+      }
+      const idx = currentDeck.findIndex(c => c.id === cardId);
+      if (idx !== -1) {
+        currentDeck.splice(idx, 1);
         updateDeckUI();
+      }
     };
 
-    init();
+    window.removeFromDeck = (cardId) => {
+      if (aiSimController?.isRunning()) {
+        showToast('Abort or finish the active AI benchmark before modifying the deck.', 'warning');
+        return;
+      }
+      currentDeck = currentDeck.filter(c => c.id !== cardId);
+      updateDeckUI();
+    };
 
     window.addEventListener('catalog_delta_sync', (event) => {
       if (event.detail?.type !== 'abilities') return;
@@ -244,6 +858,7 @@
         const rawAbilities = await fetchCustomAbilities();
         if (version !== abilityRefreshVersion) return;
 
+        rawAbilitiesList = rawAbilities;
         allAbilitiesRegistry = rawAbilities.map(ability => ({
           ...ability,
           displayDescription: generateAbilityDescription(ability, rawAbilities, fullCatalog, customTribesList)
@@ -272,7 +887,6 @@
           });
         });
 
-        renderCatalog();
         updateDeckUI();
       } catch (error) {
         console.error('Failed to refresh deckbuilder ability data:', error);
@@ -280,54 +894,116 @@
       }
     }
 
+    function openImportModal() {
+      document.getElementById('import-deck-code-textarea').value = '';
+      document.getElementById('deck-import-modal').classList.remove('hidden');
+      document.getElementById('deck-import-modal').classList.add('flex');
+    }
+
+    function exportDeckCode() {
+      if (!currentAvatar && currentDeck.length === 0) {
+        showToast('Cannot export an empty deck!', 'error');
+        return;
+      }
+      const payload = { a: currentAvatar ? currentAvatar.name : null, c: {} };
+      currentDeck.forEach(card => {
+        payload.c[card.name] = (payload.c[card.name] || 0) + 1;
+      });
+      const code = btoa(JSON.stringify(payload));
+      copyTextSafe(code).then(() => showToast('Deck Code Copied to Clipboard!', 'success'));
+    }
+
+    async function launchVsAIMatch() {
+      const check = validateDeckRules();
+      if (!check.valid) {
+        showToast(`Cannot play invalid deck: ${check.reason}`, 'error');
+        return;
+      }
+
+      const deckName = document.getElementById('deck-name-input').value.trim();
+      const owner = getDeckOwner();
+
+      if (!owner) {
+        showToast('No signed-in username is available. Please sign in again.', 'error');
+        return;
+      }
+      if (!deckName) {
+        showToast('Please provide a Deck Name.', 'error');
+        return;
+      }
+
+      const topbar = document.getElementById('studio-topbar');
+      if (topbar && topbar.setLoading) topbar.setLoading('test-ai', true);
+
+      const payload = [currentAvatar.id, ...currentDeck.map(c => c.id)];
+      const success = await saveDeckToCatalog(owner, deckName, payload, {
+        aiBenchmark: activeDeckBenchmark || undefined
+      });
+
+      if (success) {
+        localStorage.setItem('henchies_last_deck', deckName);
+        window.location.href = 'game.html?auto_ai=true';
+      } else {
+        showToast('Failed to save deck to cloud for AI match.', 'error');
+        if (topbar && topbar.setLoading) topbar.setLoading('test-ai', false);
+      }
+    }
+
     async function init() {
       await loadUI();
-      
-      // Listen for foreground push notifications so we can trigger OS popups if a turn changes while building a deck
+
       listenForForegroundNotifications((title, body) => {
-          console.log(`[NOTIF-DEBUG] Turn update caught on Deckbuilder: ${title}`);
-          showToast(`Turn Update: ${body}`, "info");
+        console.log(`[NOTIF-DEBUG] Turn update caught on Deckbuilder: ${title}`);
+        showToast(`Turn Update: ${body}`, 'info');
       });
-      
+
       try {
         customTribesList = await fetchCustomTribes();
-        
-        // Initial setup of dynamic dropdown based on url or default
+
         const urlParams = new URLSearchParams(window.location.search);
         const showExpansions = urlParams.has('expansions') ? (urlParams.get('expansions') === 'true') : false;
-        
+
         const tribeSelect = document.getElementById('filter-tribe');
         const visibleTribes = customTribesList.filter(t => !t.hideFromDeckBuilder && (showExpansions || t.series !== 'Expansion'));
         tribeSelect.innerHTML = '<option value="ALL">All Tribes</option>' + visibleTribes.map(t => `<option value="${t.id}">${t.name}</option>`).join('');
 
         const customCards = await fetchCustomCards();
         customCardIds = new Set(customCards.map(card => card.id));
-        const tempCards = [...CARD_CATALOG, ...customCards];
+        const tempCards = [
+          ...CARD_CATALOG.filter(c => !customCardIds.has(c.id)),
+          ...customCards
+        ];
 
         const rawAbs = await fetchCustomAbilities();
+        rawAbilitiesList = rawAbs;
         allAbilitiesRegistry = rawAbs.map(ab => ({
-            ...ab,
-            displayDescription: generateAbilityDescription(ab, rawAbs, tempCards)
+          ...ab,
+          displayDescription: generateAbilityDescription(ab, rawAbs, tempCards)
         }));
-        
+
         window.StudioState = window.StudioState || {};
         window.StudioState.allAbilitiesRegistry = allAbilitiesRegistry;
         window.StudioState.customTribesList = customTribesList;
 
         if (customCards && customCards.length > 0) {
-           const hydratedCustomCards = customCards.map(c => {
-               if (c.abilities) {
-                   c.abilities = c.abilities.map(ab => {
-                       const hyd = hydrateAbility(ab, rawAbs);
-                       if (hyd) {
-                           try { hyd.displayDescription = generateAbilityDescription(hyd, rawAbs, tempCards, customTribesList); } catch(e){}
-                       }
-                       return hyd;
-                   }).filter(Boolean);
-               }
-               return c;
-           });
-           fullCatalog = [...CARD_CATALOG, ...hydratedCustomCards];
+          const hydratedCustomCards = customCards.map(c => {
+            const clone = { ...c, version: Number(c.version) || 1 };
+            if (clone.abilities) {
+              clone.abilities = clone.abilities.map(ab => {
+                const hyd = hydrateAbility(ab, rawAbs);
+                if (hyd) {
+                  hyd.version = Number(hyd.version || ab.abilityVersion) || 1;
+                  try { hyd.displayDescription = generateAbilityDescription(hyd, rawAbs, tempCards, customTribesList); } catch (e) {}
+                }
+                return hyd;
+              }).filter(Boolean);
+            }
+            return clone;
+          });
+          fullCatalog = [
+            ...CARD_CATALOG.filter(c => !customCardIds.has(c.id)).map(c => ({ ...c, version: Number(c.version) || 1 })),
+            ...hydratedCustomCards
+          ];
         }
 
         initialCatalogReady = true;
@@ -336,135 +1012,193 @@
           refreshAbilityData();
         }
       } catch (e) {
-        console.error("Failed to load custom cards:", e);
+        console.error('Failed to load custom cards:', e);
       }
-      
+
       const owner = getDeckOwner();
       document.getElementById('deck-owner-name').textContent = owner || 'No signed-in username';
       await refreshLoadDropdown();
 
+      // Catalog Filter Listeners
       document.getElementById('filter-tribe').addEventListener('change', renderCatalog);
       document.getElementById('filter-type').addEventListener('change', renderCatalog);
       document.getElementById('filter-sort').addEventListener('change', renderCatalog);
       document.getElementById('filter-search').addEventListener('input', renderCatalog);
       document.getElementById('filter-series-expansion').addEventListener('change', renderCatalog);
       document.getElementById('refresh-cloud-btn').addEventListener('click', refreshLoadDropdown);
-      
-      // Export & Import Deck Code
-      document.getElementById('export-deck-btn').addEventListener('click', () => {
-          if (!currentAvatar && currentDeck.length === 0) {
-              showToast('Cannot export an empty deck!', 'error');
-              return;
-          }
-          const payload = { a: currentAvatar ? currentAvatar.name : null, c: {} };
-          currentDeck.forEach(card => {
-              payload.c[card.name] = (payload.c[card.name] || 0) + 1;
-          });
-          const code = btoa(JSON.stringify(payload));
-          navigator.clipboard.writeText(code).then(() => showToast('Deck Code Copied to Clipboard!', 'success'));
+
+      // Mobile collapsible filter drawer
+      document.getElementById('btn-mobile-filters-toggle')?.addEventListener('click', (e) => {
+        const drawer = document.getElementById('catalog-filters-drawer');
+        if (!drawer) return;
+        const willOpen = drawer.classList.contains('hidden');
+        drawer.classList.toggle('hidden', !willOpen);
+        drawer.classList.toggle('flex', willOpen);
+        e.currentTarget.setAttribute('aria-expanded', String(willOpen));
       });
 
-      document.getElementById('import-deck-btn').addEventListener('click', () => {
-          document.getElementById('import-deck-code-textarea').value = '';
-          document.getElementById('deck-import-modal').classList.remove('hidden');
-          document.getElementById('deck-import-modal').classList.add('flex');
+      // Two-way synced Deck Name inputs (Desktop & Mobile Sticky Bar)
+      document.getElementById('deck-name-input').addEventListener('input', (e) => syncDeckNameInputs(e.target.value));
+      document.getElementById('mobile-deck-name-input')?.addEventListener('input', (e) => syncDeckNameInputs(e.target.value));
+
+      // Header count badge click shows exact deck rule status without taking layout space
+      const showDeckRuleStatusToast = () => {
+        const status = validateDeckRules(false);
+        const rulesHint = 'Rules: 1 Commander Avatar + 40 cards (max 3 copies, except up to one 4-of).';
+        showToast(status.valid ? status.reason : `${status.reason} — ${rulesHint}`, status.valid ? 'success' : 'info');
+      };
+      document.getElementById('deck-count-badge')?.addEventListener('click', showDeckRuleStatusToast);
+      document.getElementById('mobile-deck-count-badge')?.addEventListener('click', showDeckRuleStatusToast);
+
+      // Saved Decks Drawer & Quick Switcher
+      document.getElementById('btn-open-decks-drawer')?.addEventListener('click', () => toggleSavedDecksDrawer(true));
+      document.getElementById('btn-mobile-open-decks')?.addEventListener('click', () => toggleSavedDecksDrawer(true));
+      document.getElementById('btn-close-decks-drawer')?.addEventListener('click', () => toggleSavedDecksDrawer(false));
+      document.getElementById('saved-decks-backdrop')?.addEventListener('click', () => toggleSavedDecksDrawer(false));
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') toggleSavedDecksDrawer(false);
       });
+      document.getElementById('btn-quick-new-deck')?.addEventListener('click', resetForm);
+      document.getElementById('quick-deck-select')?.addEventListener('change', (e) => {
+        if (e.target.value) window.loadDeck(e.target.value);
+      });
+
+      // Mobile Overflow & Curve Accordions
+      document.getElementById('btn-mobile-save')?.addEventListener('click', saveDeck);
+      document.getElementById('btn-mobile-overflow')?.addEventListener('click', (e) => {
+        const drawer = document.getElementById('mobile-overflow-drawer');
+        if (!drawer) return;
+        const willOpen = drawer.classList.contains('hidden');
+        drawer.classList.toggle('hidden', !willOpen);
+        drawer.classList.toggle('flex', willOpen);
+        e.currentTarget.setAttribute('aria-expanded', String(willOpen));
+      });
+      document.getElementById('btn-mobile-new')?.addEventListener('click', () => {
+        resetForm();
+        document.getElementById('mobile-overflow-drawer')?.classList.add('hidden');
+      });
+      document.getElementById('btn-mobile-clone')?.addEventListener('click', () => {
+        cloneDeck();
+        document.getElementById('mobile-overflow-drawer')?.classList.add('hidden');
+      });
+      document.getElementById('btn-mobile-test')?.addEventListener('click', () => {
+        window.launchTestMatch?.();
+        document.getElementById('mobile-overflow-drawer')?.classList.add('hidden');
+      });
+      document.getElementById('btn-mobile-vs-ai')?.addEventListener('click', launchVsAIMatch);
+      document.getElementById('btn-mobile-import')?.addEventListener('click', () => {
+        openImportModal();
+        document.getElementById('mobile-overflow-drawer')?.classList.add('hidden');
+      });
+      document.getElementById('btn-mobile-export')?.addEventListener('click', () => {
+        exportDeckCode();
+        document.getElementById('mobile-overflow-drawer')?.classList.add('hidden');
+      });
+      document.getElementById('btn-mobile-delete')?.addEventListener('click', () => {
+        deleteDeck();
+        document.getElementById('mobile-overflow-drawer')?.classList.add('hidden');
+      });
+
+      document.getElementById('btn-mobile-curve-toggle')?.addEventListener('click', (e) => {
+        mobileCurveExpanded = !mobileCurveExpanded;
+        const ribbon = document.getElementById('deck-summary-ribbon');
+        const chevron = document.getElementById('mobile-curve-chevron');
+        if (ribbon) {
+          ribbon.classList.toggle('hidden', !mobileCurveExpanded);
+          ribbon.classList.toggle('grid', mobileCurveExpanded);
+        }
+        if (chevron) chevron.style.transform = mobileCurveExpanded ? 'rotate(180deg)' : '';
+        e.currentTarget.setAttribute('aria-expanded', String(mobileCurveExpanded));
+      });
+
+      // Desktop Sub-page Tabs & Mobile Bottom Switcher
+      document.getElementById('tab-center-catalog')?.addEventListener('click', () => setCenterSubpage('catalog'));
+      document.getElementById('tab-center-ai-lab')?.addEventListener('click', () => setCenterSubpage('ai-lab'));
+      document.getElementById('mob-tab-deck')?.addEventListener('click', () => setMobileTab('deck'));
+      document.getElementById('mob-tab-catalog')?.addEventListener('click', () => setMobileTab('catalog'));
+      document.getElementById('mob-tab-ai')?.addEventListener('click', () => setMobileTab('ai-lab'));
+
+      window.addEventListener('hashchange', () => {
+        if (window.location.hash === '#ai-lab') {
+          setCenterSubpage('ai-lab', false);
+        } else if (activeCenterSubpage === 'ai-lab') {
+          setCenterSubpage('catalog', false);
+        }
+      });
+
+      window.addEventListener('resize', () => {
+        syncViewportPanes();
+      });
+
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(() => scheduleCardScaleSync());
+        const workspaceEl = document.getElementById('workspace-dual-pane');
+        if (workspaceEl) ro.observe(workspaceEl);
+      }
+
+      // Desktop Export & Import Deck Code
+      document.getElementById('export-deck-btn').addEventListener('click', exportDeckCode);
+      document.getElementById('import-deck-btn').addEventListener('click', openImportModal);
 
       document.getElementById('confirm-deck-import-btn').addEventListener('click', () => {
-          const code = document.getElementById('import-deck-code-textarea').value.trim();
-          if (!code) return;
-          try {
-              const data = JSON.parse(atob(code));
-              let newDeck = [];
-              let newAvatar = null;
-              let missing = [];
+        const code = document.getElementById('import-deck-code-textarea').value.trim();
+        if (!code) return;
+        try {
+          const data = JSON.parse(atob(code));
+          const newDeck = [];
+          let newAvatar = null;
+          const missing = [];
 
-              if (data.a) {
-                  const av = fullCatalog.find(c => c.name === data.a && c.type === 'avatar');
-                  if (av) newAvatar = JSON.parse(JSON.stringify(av));
-                  else missing.push(data.a);
-              }
-
-              if (data.c) {
-                  for (const [name, count] of Object.entries(data.c)) {
-                      const card = fullCatalog.find(c => c.name === name && c.type !== 'avatar');
-                      if (card) {
-                          for(let i=0; i<count; i++) newDeck.push(JSON.parse(JSON.stringify(card)));
-                      } else {
-                          missing.push(name);
-                      }
-                  }
-              }
-
-              currentAvatar = newAvatar;
-              currentDeck = newDeck;
-              
-              currentEditingId = null;
-              document.getElementById('deck-name-input').value = "Imported Deck";
-              document.getElementById('form-title').innerText = "⚡ Design Deck (Imported)";
-              document.getElementById('studio-topbar').showButtons(false);
-              
-              updateDeckUI();
-              
-              document.getElementById('deck-import-modal').classList.add('hidden');
-              document.getElementById('deck-import-modal').classList.remove('flex');
-              
-              if (missing.length > 0) {
-                  showToast(`Imported with missing cards: ${missing.join(', ')}`, 'warning');
-              } else {
-                  showToast('Deck imported successfully!', 'success');
-              }
-          } catch(e) {
-              console.error(e);
-              showToast('Invalid Deck Code format.', 'error');
+          if (data.a) {
+            const av = fullCatalog.find(c => c.name === data.a && c.type === 'avatar');
+            if (av) newAvatar = JSON.parse(JSON.stringify(av));
+            else missing.push(data.a);
           }
+
+          if (data.c) {
+            for (const [name, count] of Object.entries(data.c)) {
+              const card = fullCatalog.find(c => c.name === name && c.type !== 'avatar');
+              if (card) {
+                for (let i = 0; i < count; i++) newDeck.push(JSON.parse(JSON.stringify(card)));
+              } else {
+                missing.push(name);
+              }
+            }
+          }
+
+          currentAvatar = newAvatar;
+          currentDeck = newDeck;
+          currentEditingId = null;
+          activeDeckBenchmark = null;
+
+          syncDeckNameInputs('Imported Deck');
+          document.getElementById('form-title').innerText = '⚡ Design Deck (Imported)';
+          document.getElementById('studio-topbar').showButtons(false);
+          document.getElementById('btn-mobile-delete')?.classList.add('hidden');
+
+          updateDeckUI();
+
+          document.getElementById('deck-import-modal').classList.add('hidden');
+          document.getElementById('deck-import-modal').classList.remove('flex');
+
+          if (missing.length > 0) {
+            showToast(`Imported with missing cards: ${missing.join(', ')}`, 'warning');
+          } else {
+            showToast('Deck imported successfully!', 'success');
+          }
+        } catch (e) {
+          console.error(e);
+          showToast('Invalid Deck Code format.', 'error');
+        }
       });
-      
+
       const topbar = document.getElementById('studio-topbar');
       topbar.addEventListener('save', saveDeck);
       topbar.addEventListener('clone', cloneDeck);
       topbar.addEventListener('delete', deleteDeck);
-      topbar.addEventListener('test', () => { if(window.launchTestMatch) window.launchTestMatch(); });
-      
-      topbar.addEventListener('ai-match', async () => {
-          const check = validateDeckRules();
-          if (!check.valid) {
-              showToast(`Cannot play invalid deck: ${check.reason}`, 'error');
-              return;
-          }
-
-          const deckName = document.getElementById('deck-name-input').value.trim();
-          const owner = getDeckOwner();
-
-          if (!owner) {
-              showToast('No signed-in username is available. Please sign in again.', 'error');
-              return;
-          }
-          if (!deckName) {
-              showToast('Please provide a Deck Name.', 'error');
-              return;
-          }
-
-          if (topbar && topbar.setLoading) topbar.setLoading('test-ai', true);
-
-          // Auto-save the deck first so the lobby can pull it natively
-          const payload = [currentAvatar.id, ...currentDeck.map(c => c.id)];
-          const success = await saveDeckToCatalog(owner, deckName, payload);
-
-          if (success) {
-              // Set the active deck for the lobby to pick up
-              localStorage.setItem('henchies_last_deck', deckName);
-              
-              // Redirect to the tabletop with an auto-start flag
-              window.location.href = 'game.html?auto_ai=true';
-          } else {
-              showToast('Failed to save deck to cloud for AI match.', 'error');
-              if (topbar && topbar.setLoading) topbar.setLoading('test-ai', false);
-          }
-      });
-
-      // Hide irrelevant topbar buttons
-      topbar.querySelector('#btn-import').classList.add('hidden');
+      topbar.addEventListener('test', () => { if (window.launchTestMatch) window.launchTestMatch(); });
+      topbar.addEventListener('ai-match', launchVsAIMatch);
+      topbar.querySelector('#btn-import')?.classList.add('hidden');
 
       const deckCatalogEl = document.getElementById('deck-catalog');
       deckCatalogEl.addEventListener('new-item', resetForm);
@@ -476,34 +1210,123 @@
       if (urlParams.has('expansions')) document.getElementById('filter-series-expansion').checked = urlParams.get('expansions') === 'true';
       if (urlParams.has('tribe')) document.getElementById('filter-tribe').value = urlParams.get('tribe');
 
-      renderCatalog();
+      aiSimController = initDeckbuilderAISim({
+        getDeckOwner,
+        getAllDecks: () => allDecks,
+        isLabViewActive: () => window.innerWidth >= 1280 ? activeCenterSubpage === 'ai-lab' : activeMobileTab === 'ai-lab',
+        openAILabView: () => setCenterSubpage('ai-lab'),
+        openCatalogView: () => {
+          if (window.innerWidth < 1280) setMobileTab('deck');
+          else setCenterSubpage('catalog');
+        },
+        onSelectAlphaDeck: (deckName) => {
+          if (deckName && typeof window.loadDeck === 'function') {
+            window.loadDeck(deckName, true);
+          }
+        },
+        onRunStateChange: (isRunning, summary) => {
+          const progressText = (isRunning && summary)
+            ? `${summary.completedMatches || 0}/${summary.targetMatches || 0}`
+            : 'LIVE';
+          ['tab-ai-lab-live-pill', 'mob-tab-ai-live-pill'].forEach(id => {
+            const pill = document.getElementById(id);
+            if (!pill) return;
+            pill.classList.toggle('hidden', !isRunning);
+            if (isRunning) pill.textContent = progressText;
+          });
+        },
+        getCatalogs: () => ({
+          cardCatalog: fullCatalog,
+          abilityCatalog: rawAbilitiesList,
+          tribeCatalog: customTribesList
+        }),
+        resolveDeckAvatarName: (deckData) => {
+          const firstId = deckData?.[0]?.id || deckData?.[0];
+          const card = fullCatalog.find(c => c.id === firstId);
+          return card?.name || 'Avatar';
+        },
+        getActiveDeckSnapshot: () => ({
+          deckName: document.getElementById('deck-name-input')?.value.trim() || '',
+          currentEditingId,
+          avatar: currentAvatar,
+          cards: currentDeck,
+          validation: validateDeckRules(false),
+          existingBenchmark: activeDeckBenchmark
+        }),
+        saveActiveDeckForBenchmark: async () => {
+          const check = validateDeckRules(false);
+          if (!check.valid) return false;
+          const deckName = document.getElementById('deck-name-input').value.trim();
+          const deckOwner = getDeckOwner();
+          if (!deckOwner || !deckName) return false;
+
+          const payload = [currentAvatar.id, ...currentDeck.map(c => c.id)];
+          const ok = await saveDeckToCatalog(deckOwner, deckName, payload, {
+            aiBenchmark: activeDeckBenchmark || undefined
+          });
+          if (ok) {
+            currentEditingId = deckName;
+            document.getElementById('form-title').innerText = `⚡ Edit: ${deckName}`;
+            document.getElementById('studio-topbar').showButtons(true);
+            document.getElementById('btn-mobile-delete')?.classList.remove('hidden');
+            await refreshLoadDropdown();
+          }
+          return ok;
+        },
+        onBenchmarkUpdated: (deckName, summary) => {
+          if (currentEditingId === deckName || document.getElementById('deck-name-input')?.value.trim() === deckName) {
+            activeDeckBenchmark = summary;
+          }
+          const entry = allDecks.find(d => d.name === deckName);
+          if (entry) {
+            entry.aiBenchmark = summary;
+            renderDeckCatalog();
+          }
+        }
+      });
+
       resetForm();
-      updateDeckUI();
+      if (window.location.hash === '#ai-lab') {
+        setCenterSubpage('ai-lab', false);
+      } else {
+        syncViewportPanes();
+      }
     }
 
     function renderCatalog() {
       const showExpansions = document.getElementById('filter-series-expansion').checked;
-      
-      // Update dynamic tribe filter dropdown
+
       const tribeSelect = document.getElementById('filter-tribe');
       const currentTribeVal = tribeSelect.value;
       const visibleTribes = customTribesList.filter(t => !t.hideFromDeckBuilder && (showExpansions || t.series !== 'Expansion'));
       const newHtml = '<option value="ALL">All Tribes</option>' + visibleTribes.map(t => `<option value="${t.id}">${t.name}</option>`).join('');
-      
+
       if (tribeSelect.innerHTML !== newHtml) {
-          tribeSelect.innerHTML = newHtml;
-          if (visibleTribes.some(t => t.id === currentTribeVal)) {
-              tribeSelect.value = currentTribeVal;
-          } else {
-              tribeSelect.value = 'ALL';
-          }
+        tribeSelect.innerHTML = newHtml;
+        if (visibleTribes.some(t => t.id === currentTribeVal)) {
+          tribeSelect.value = currentTribeVal;
+        } else {
+          tribeSelect.value = 'ALL';
+        }
       }
 
       const rawSearchVal = document.getElementById('filter-search').value;
-      const tribeVal = tribeSelect.value; 
+      const tribeVal = tribeSelect.value;
       const typeVal = document.getElementById('filter-type').value;
       const searchVal = rawSearchVal.toLowerCase();
       const sortVal = document.getElementById('filter-sort').value;
+
+      // Update mobile active-filter badge
+      const activeFilterCount =
+        (showExpansions ? 1 : 0) +
+        (tribeVal !== 'ALL' ? 1 : 0) +
+        (typeVal !== 'ALL' ? 1 : 0) +
+        (sortVal !== 'tribe' ? 1 : 0);
+      const filterBadge = document.getElementById('mobile-active-filters-badge');
+      if (filterBadge) {
+        filterBadge.classList.toggle('hidden', activeFilterCount === 0);
+        filterBadge.textContent = String(activeFilterCount);
+      }
 
       const url = new URL(window.location);
       if (rawSearchVal) url.searchParams.set('search', rawSearchVal); else url.searchParams.delete('search');
@@ -515,34 +1338,32 @@
 
       let targetTribeName = '';
       if (tribeVal !== 'ALL') {
-          const t = customTribesList.find(t => t.id === tribeVal);
-          if (t) targetTribeName = t.name.toLowerCase();
+        const t = customTribesList.find(tr => tr.id === tribeVal);
+        if (t) targetTribeName = t.name.toLowerCase();
       }
 
-      // IMPORTANT: Hide Avatars and hidden cards from main catalog
       const filtered = fullCatalog.filter(c => {
         if (c.hideFromDeckBuilder) return false;
-        if (c.type === 'avatar') return false; 
+        if (c.type === 'avatar') return false;
         if (!showExpansions && c.series === 'Expansion') return false;
-        
-        // Hide if the tribe itself is hidden or out of active series context
+
         const tribeObj = customTribesList.find(tr => tr.id === c.tribe || tr.name === c.tribe);
         if (tribeObj) {
-            if (tribeObj.hideFromDeckBuilder) return false;
-            if (!showExpansions && tribeObj.series === 'Expansion') return false;
+          if (tribeObj.hideFromDeckBuilder) return false;
+          if (!showExpansions && tribeObj.series === 'Expansion') return false;
         }
 
         let matchTribe = (tribeVal === 'ALL');
         if (!matchTribe) {
-            const cTribe = (c.tribe || '').toLowerCase();
-            matchTribe = (cTribe === tribeVal.toLowerCase() || cTribe === targetTribeName);
+          const cTribe = (c.tribe || '').toLowerCase();
+          matchTribe = (cTribe === tribeVal.toLowerCase() || cTribe === targetTribeName);
         }
-        
+
         const matchType = typeVal === 'ALL' || c.type === typeVal;
-        
+
         const abilitiesText = (c.abilities || []).map(a => `${a.name || ''} ${a.displayDescription || ''}`).join(' ').toLowerCase();
         const descText = (c.description || '').toLowerCase();
-        const matchSearch = (c.name || '').toLowerCase().includes(searchVal) || 
+        const matchSearch = (c.name || '').toLowerCase().includes(searchVal) ||
                             (c.genus || '').toLowerCase().includes(searchVal) ||
                             (c.family || '').toLowerCase().includes(searchVal) ||
                             descText.includes(searchVal) ||
@@ -551,79 +1372,95 @@
         return matchTribe && matchType && matchSearch;
       });
 
-      const getCost = (c) => typeof c.cost === 'object' ? parseInt(c.cost.tribeAmount || c.cost.carnie || c.cost.tent || 0) || 0 : parseInt(c.cost) || 0;
-
-      const getTribeSort = (t) => {
-          if (!t) return '';
-          let s = t.toLowerCase();
-          return s.startsWith('tribe_') ? s.replace('tribe_', '') : s;
-      };
-
       filtered.sort((a, b) => {
-          const costA = getCost(a);
-          const costB = getCost(b);
-          const nameA = a.name || '';
-          const nameB = b.name || '';
-          const tribeA = getTribeSort(a.tribe);
-          const tribeB = getTribeSort(b.tribe);
+        const costA = getCardIntCost(a);
+        const costB = getCardIntCost(b);
+        const nameA = a.name || '';
+        const nameB = b.name || '';
+        const tribeA = getTribeSortKey(a.tribe);
+        const tribeB = getTribeSortKey(b.tribe);
 
-          // Introducing fallbacks to ensure multi-level sorts aren't contradicted
-          switch (sortVal) {
-              case 'cost_asc': return (costA - costB) || nameA.localeCompare(nameB);
-              case 'cost_desc': return (costB - costA) || nameA.localeCompare(nameB);
-              case 'alpha_asc': return nameA.localeCompare(nameB) || (costA - costB);
-              case 'alpha_desc': return nameB.localeCompare(nameA) || (costA - costB);
-              case 'tribe':
-              default:
-                  if (tribeA !== tribeB) return tribeA.localeCompare(tribeB);
-                  return (costA - costB) || nameA.localeCompare(nameB);
-          }
+        switch (sortVal) {
+          case 'cost_asc': return (costA - costB) || nameA.localeCompare(nameB);
+          case 'cost_desc': return (costB - costA) || nameA.localeCompare(nameB);
+          case 'alpha_asc': return nameA.localeCompare(nameB) || (costA - costB);
+          case 'alpha_desc': return nameB.localeCompare(nameA) || (costA - costB);
+          case 'tribe':
+          default:
+            if (tribeA !== tribeB) return tribeA.localeCompare(tribeB);
+            return (costA - costB) || nameA.localeCompare(nameB);
+        }
       });
 
+      // Compute in-deck copy counts & whether the single 4-copy slot is already taken
+      const deckCounts = {};
+      currentDeck.forEach(c => { deckCounts[c.id] = (deckCounts[c.id] || 0) + 1; });
+      const hasFourOfInDeck = Object.values(deckCounts).some(cnt => cnt >= 4);
+
       const container = document.getElementById('catalog-container');
+      if (filtered.length === 0) {
+        container.innerHTML = `<div class="col-span-full w-full text-xs text-slate-500 italic p-8 text-center">No cards match your current search or filters.</div>`;
+        return;
+      }
+
       container.innerHTML = filtered.map(card => {
         const json = encodeURIComponent(JSON.stringify(card)).replace(/'/g, "%27");
-        return renderCardHTML(card, {
-          onClick: `window.addToDeck('${card.id}')`,
-          onInspect: `window.inspectCard('${json}')`
+        const safeId = escapeJsSingle(card.id);
+        const count = deckCounts[card.id] || 0;
+        const showFourthDot = !hasFourOfInDeck || count === 4;
+        const maxForThisCard = showFourthDot ? 4 : 3;
+        const hitCap = count >= maxForThisCard;
+
+        const cardHtml = renderCardHTML(card, {
+          onClick: `window.addToDeck('${safeId}')`,
+          onInspect: `window.inspectCard('${json}')`,
+          isSelected: count > 0
         });
+
+        // Build 3 standard dots + dynamic 4th dot (shown everywhere until a 4-of is used, then drops to 3 elsewhere)
+        const stdDots = [1, 2, 3].map(n => {
+          const filled = count >= n;
+          const cls = filled
+            ? (count === 4
+              ? 'bg-amber-400 shadow-[0_0_5px_rgba(251,191,36,0.85)]'
+              : 'bg-emerald-400 shadow-[0_0_5px_rgba(52,211,153,0.8)]')
+            : 'bg-slate-800 border border-slate-600';
+          return `<span class="w-2 h-2 rounded-full ${cls} transition-colors"></span>`;
+        }).join('');
+
+        const fourthDot = showFourthDot
+          ? `<span class="w-2 h-2 rotate-45 transition-colors ${count === 4 ? 'bg-amber-400 ring-1 ring-amber-200 shadow-[0_0_6px_rgba(251,191,36,0.95)]' : 'bg-amber-950/70 border border-amber-500/70'}" title="${count === 4 ? '4-of slot active' : '4-of slot available'}"></span>`
+          : '';
+
+        const minusBtn = count > 0
+          ? `<button type="button" onclick="event.stopPropagation(); window.decrementCard('${safeId}')" class="w-5 h-4 sm:h-5 rounded bg-slate-800 hover:bg-rose-800 text-white text-[11px] font-black border border-slate-700 flex items-center justify-center transition shrink-0" title="Remove 1 copy">−</button>`
+          : `<span class="w-5 h-4 sm:h-5 shrink-0"></span>`;
+
+        return `
+          <div class="db-card-tile min-w-0 flex flex-col items-center gap-1 ${hitCap ? 'opacity-80' : ''}">
+            <div class="db-card-stage">
+              <div class="db-card-scaler">
+                ${cardHtml}
+              </div>
+            </div>
+            <div class="w-full max-w-[172px] h-6 flex items-center justify-between gap-1 px-1 rounded-lg bg-slate-900/95 border ${count === 4 ? 'border-amber-500/50' : (count > 0 ? 'border-emerald-500/40' : 'border-slate-800')}">
+              ${minusBtn}
+              <div class="flex items-center gap-1 sm:gap-1.5 justify-center">
+                ${stdDots}
+                ${fourthDot}
+              </div>
+              <button type="button" onclick="event.stopPropagation(); window.addToDeck('${safeId}')" ${hitCap || currentDeck.length >= 40 ? 'disabled' : ''} class="w-5 h-4 sm:h-5 rounded bg-slate-800 hover:bg-emerald-700 disabled:opacity-35 text-white text-[11px] font-black border border-slate-700 flex items-center justify-center transition shrink-0" title="Add 1 copy">+</button>
+            </div>
+          </div>
+        `;
       }).join('');
 
-      window.addToDeck = (cardId) => {
-        const card = fullCatalog.find(c => c.id === cardId);
-        if (!card) return;
-
-        const existingCount = currentDeck.filter(c => c.id === cardId).length;
-
-        if (existingCount >= 4) {
-          showToast('Maximum 4 copies allowed for a single card!', 'error');
-          return;
-        }
-
-        if (existingCount === 3) {
-          const counts = {};
-          currentDeck.forEach(c => counts[c.id] = (counts[c.id] || 0) + 1);
-          const fourCopyCards = Object.keys(counts).filter(id => counts[id] === 4);
-
-          if (fourCopyCards.length >= 1) {
-            showToast('Rule Violation: Only ONE card may have 4 copies!', 'error');
-            return;
-          }
-        }
-
-        if (currentDeck.length >= 40) {
-          showToast('Deck already has 40 standard cards!', 'error');
-          return;
-        }
-
-        currentDeck.push(card);
-        updateDeckUI();
-      };
+      scheduleCardScaleSync();
     }
 
     function validateDeckRules(allowPartial = false) {
       const counts = {};
-      currentDeck.forEach(c => counts[c.id] = (counts[c.id] || 0) + 1);
+      currentDeck.forEach(c => { counts[c.id] = (counts[c.id] || 0) + 1; });
 
       const fourCopyCards = Object.keys(counts).filter(id => counts[id] === 4);
       const overFourCards = Object.keys(counts).filter(id => counts[id] > 4);
@@ -635,380 +1472,536 @@
       if (fourCopyCards.length > 1) {
         return { valid: false, reason: `Deck can have at most ONE card with 4 copies (Currently ${fourCopyCards.length}).` };
       }
-      
+
       if (!allowPartial) {
-          if (!currentAvatar) return { valid: false, reason: `Missing Avatar. Please select a Commander.` };
-          if (currentDeck.length !== 40) return { valid: false, reason: `Deck must have exactly 40 cards (Currently ${currentDeck.length}).` };
+        if (!currentAvatar) return { valid: false, reason: 'Missing Avatar. Please select a Commander in Slot #1.' };
+        if (currentDeck.length !== 40) return { valid: false, reason: `Deck must have exactly 40 cards (Currently ${currentDeck.length}).` };
       } else if (!currentAvatar || currentDeck.length !== 40) {
-          return { valid: true, partial: true, reason: `Partial Deck (${currentDeck.length}/40 cards${currentAvatar ? '' : ', Missing Avatar'}).` };
+        return { valid: true, partial: true, reason: `Partial Deck (${currentDeck.length}/40 cards${currentAvatar ? '' : ', Missing Avatar'}).` };
       }
 
       return { valid: true, reason: '✅ Deck Valid (40 Cards + 1 Avatar, valid copies).' };
     }
 
     function updateDeckUI() {
-      const getCost = (c) => typeof c.cost === 'object' ? parseInt(c.cost.tribeAmount || c.cost.carnie || c.cost.tent || 0) || 0 : parseInt(c.cost) || 0;
-
-      const getTribeSort = (t) => {
-          if (!t) return '';
-          let s = t.toLowerCase();
-          return s.startsWith('tribe_') ? s.replace('tribe_', '') : s;
-      };
-
-      // Pin tribe, then strict integer cost, then alphabetical
-      currentDeck.sort((a, b) => {
-          const tribeA = getTribeSort(a.tribe);
-          const tribeB = getTribeSort(b.tribe);
-          if (tribeA !== tribeB) return tribeA.localeCompare(tribeB);
-          
-          const costA = getCost(a);
-          const costB = getCost(b);
-          if (costA !== costB) return costA - costB;
-          
-          const nameA = a.name || '';
-          const nameB = b.name || '';
-          return nameA.localeCompare(nameB);
-      });
-
-      const badge = document.getElementById('deck-count-badge');
-      const container = document.getElementById('deck-list-container');
-      const banner = document.getElementById('validation-banner');
-      const avatarSlot = document.getElementById('avatar-slot-ui');
-      const avatarStatus = document.getElementById('avatar-status-text');
-
-      badge.innerText = `${currentDeck.length} / 40`;
-
-      const getTribeStyle = (tribeName) => {
-          const fallback = { bg: 'bg-slate-900', border: 'border-black', hexBg: '' };
-          if (!tribeName) return fallback;
-          const match = customTribesList.find(t => t.id === tribeName || t.name === tribeName);
-          if (!match) return fallback;
-          return { 
-              bg: match.colorBgClass || match.bgClass || 'bg-slate-900', 
-              border: match.colorBorderClass || match.borderClass || 'border-black',
-              hexBg: match.colorBgHex || match.hexBg || '' 
-          };
-      };
-
-      if (currentAvatar) {
-          const style = getTribeStyle(currentAvatar.tribe);
-          avatarStatus.innerText = "Assigned";
-          avatarStatus.className = "text-emerald-400";
-          avatarSlot.className = `h-14 rounded-lg flex items-center justify-between p-2 cursor-pointer shadow-lg border-2 border-amber-500/50 ${style.bg}`;
-          avatarSlot.style.backgroundColor = style.hexBg || '';
-          avatarSlot.innerHTML = `
-              <div class="flex items-center gap-3">
-                  <span class="text-2xl drop-shadow-md">👑</span>
-                  <div class="flex flex-col">
-                      <span class="font-bold text-white text-sm drop-shadow-md tracking-wider">${currentAvatar.name}</span>
-                      <span class="text-[9px] text-slate-300 capitalize font-bold">${currentAvatar.tribe} Avatar</span>
-                  </div>
-              </div>
-              <span class="text-xs text-amber-300 font-bold bg-black/40 px-2 py-1 rounded">Change</span>
-          `;
-      } else {
-          avatarStatus.innerText = "Missing";
-          avatarStatus.className = "text-red-400 font-bold animate-pulse";
-          avatarSlot.className = `h-12 border-2 border-dashed border-amber-700/50 rounded-lg bg-amber-950/20 hover:bg-amber-900/30 flex items-center justify-center cursor-pointer transition-colors text-amber-500/50 font-bold text-xs shadow-inner relative overflow-hidden`;
-          avatarSlot.innerHTML = `Click to Select Avatar`;
-      }
-
-      // Render Mana Curve
-      const curveCounts = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, "6+": 0 };
-      currentDeck.forEach(c => {
-          const cCost = getCost(c);
-          if (cCost >= 6) curveCounts["6+"]++;
-          else curveCounts[cCost]++;
-      });
-      const maxCount = Math.max(...Object.values(curveCounts));
-      const curveHtml = Object.entries(curveCounts).map(([cost, count]) => {
-          const pct = maxCount === 0 ? 0 : (count / maxCount) * 100;
-          return `
-              <div class="flex items-center gap-2 text-[9px] font-bold">
-                  <span class="w-3 text-right text-slate-400">${cost}</span>
-                  <div class="flex-1 bg-slate-900 rounded-full h-1.5 overflow-hidden flex">
-                      <div class="bg-amber-500/80 h-full rounded-full transition-all duration-300" style="width: ${pct}%"></div>
-                  </div>
-                  <span class="w-4 text-slate-500 text-left">${count > 0 ? count : ''}</span>
-              </div>
-          `;
-      }).join('');
-      document.getElementById('mana-curve-bars').innerHTML = curveHtml || `<div class="text-[9px] text-slate-500 italic text-center">Add cards to visualize curve</div>`;
-
       const check = validateDeckRules();
+      const copyCheck = validateDeckRules(true);
+      const len = currentDeck.length;
+      const hasCopyError = !copyCheck.valid;
+      const isOverCap = len > 40;
+      const isHardError = hasCopyError || isOverCap;
+
+      let desktopBadgeText = `${len} / 40`;
+      let mobileBadgeText = `${len}/40`;
       if (check.valid) {
-        banner.className = 'text-[11px] p-2.5 rounded-lg bg-emerald-950/80 border border-emerald-500/50 text-emerald-300 font-bold shadow-lg';
-        banner.innerText = check.reason;
-      } else {
-        banner.className = 'text-[11px] p-2.5 rounded-lg bg-yellow-950/80 border border-yellow-500/50 text-yellow-300 font-bold shadow-lg';
-        banner.innerText = `⚠️ ${check.reason}`;
+        desktopBadgeText = `${len} / 40 ✓`;
+        mobileBadgeText = `${len}/40 ✓`;
+      } else if (hasCopyError) {
+        desktopBadgeText = `⚠️ ${len} / 40 • Copies`;
+        mobileBadgeText = `⚠️ ${len}/40`;
+      } else if (isOverCap) {
+        desktopBadgeText = `⚠️ ${len} / 40 (+${len - 40})`;
+        mobileBadgeText = `⚠️ ${len}/40`;
+      } else if (!currentAvatar && len === 40) {
+        desktopBadgeText = `⚠️ 40 / 40 • No 👑`;
+        mobileBadgeText = `⚠️ 40/40`;
+      } else if (!currentAvatar) {
+        desktopBadgeText = `${len} / 40 • No 👑`;
+        mobileBadgeText = `${len}/40 • 👑?`;
       }
 
-      if (currentDeck.length === 0) {
-        container.innerHTML = `<div class="text-xs text-slate-500 italic p-3 text-center">Click cards from the catalog to add them to your deck.</div>`;
-        return;
+      const fullRuleTooltip = check.valid
+        ? check.reason
+        : `${check.reason} (Rules: 1 Avatar + 40 cards, max 3 copies except up to one 4-of)`;
+
+      // Update Desktop, Mobile Top Bar, and Mobile Bottom Switcher Count Badges
+      const badge = document.getElementById('deck-count-badge');
+      if (badge) {
+        badge.innerText = desktopBadgeText;
+        badge.title = fullRuleTooltip;
+        badge.className = check.valid
+          ? 'text-[11px] font-black bg-emerald-950 px-2.5 py-1 rounded-lg text-emerald-300 border border-emerald-500/50 shadow-inner font-mono whitespace-nowrap cursor-pointer transition-colors shrink-0'
+          : isHardError
+            ? 'text-[11px] font-black bg-rose-950/90 px-2.5 py-1 rounded-lg text-rose-300 border border-rose-500/60 shadow-inner font-mono whitespace-nowrap cursor-pointer transition-colors shrink-0'
+            : 'text-[11px] font-black bg-slate-900 hover:bg-slate-800 px-2.5 py-1 rounded-lg text-amber-300 border border-amber-500/40 shadow-inner font-mono whitespace-nowrap cursor-pointer transition-colors shrink-0';
       }
 
+      const mobTopBadge = document.getElementById('mobile-deck-count-badge');
+      if (mobTopBadge) {
+        mobTopBadge.textContent = mobileBadgeText;
+        mobTopBadge.title = fullRuleTooltip;
+        mobTopBadge.className = check.valid
+          ? 'text-[10px] font-black px-2 py-1.5 rounded-lg bg-emerald-950 text-emerald-300 border border-emerald-500/50 shrink-0 font-mono whitespace-nowrap'
+          : isHardError
+            ? 'text-[10px] font-black px-2 py-1.5 rounded-lg bg-rose-950 text-rose-300 border border-rose-500/60 shrink-0 font-mono whitespace-nowrap'
+            : 'text-[10px] font-black px-2 py-1.5 rounded-lg bg-slate-900 text-amber-300 border border-slate-700 shrink-0 font-mono whitespace-nowrap';
+      }
+
+      const mobTabBadge = document.getElementById('mob-tab-deck-badge');
+      if (mobTabBadge) {
+        mobTabBadge.textContent = mobileBadgeText;
+      }
+
+      // Mana Curve Sparkline & Average Cost
+      const curveCounts = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, '6+': 0 };
+      let totalCostSum = 0;
+      currentDeck.forEach(c => {
+        const cCost = getCardIntCost(c);
+        totalCostSum += cCost;
+        if (cCost >= 6) curveCounts['6+']++;
+        else curveCounts[cCost]++;
+      });
+      const avgCostStr = currentDeck.length > 0 ? (totalCostSum / currentDeck.length).toFixed(1) : '0.0';
+      const avgEl = document.getElementById('mana-curve-avg');
+      if (avgEl) avgEl.textContent = `Avg ${avgCostStr}`;
+
+      const maxCount = Math.max(...Object.values(curveCounts), 0);
+      const curveBarsEl = document.getElementById('mana-curve-bars');
+      if (curveBarsEl) {
+        if (maxCount === 0) {
+          curveBarsEl.innerHTML = `<div class="text-[9px] text-slate-500 italic text-center w-full self-center">Add cards to visualize curve</div>`;
+        } else {
+          curveBarsEl.innerHTML = `
+            <div class="grid grid-cols-7 gap-1 items-end w-full h-full">
+              ${Object.entries(curveCounts).map(([cost, cnt]) => {
+                const pct = cnt === 0 ? 10 : Math.max(18, Math.round((cnt / maxCount) * 100));
+                return `
+                  <div class="flex flex-col items-center justify-end h-full gap-0.5" title="Cost ${cost}: ${cnt} card(s)">
+                    <span class="text-[8px] font-mono font-bold text-amber-200 leading-none">${cnt > 0 ? cnt : ''}</span>
+                    <div class="w-full bg-slate-950 rounded-t h-4 flex items-end overflow-hidden">
+                      <div class="${cnt > 0 ? 'bg-amber-400' : 'bg-slate-800'} w-full rounded-t transition-all duration-300" style="height:${pct}%"></div>
+                    </div>
+                    <span class="text-[8px] font-mono text-slate-400 leading-none">${cost}</span>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `;
+        }
+      }
+
+      // Deduplicate deck cards & group into canonical Type Sections
       const cardMap = {};
       currentDeck.forEach(c => {
         if (!cardMap[c.id]) cardMap[c.id] = { card: c, count: 0 };
         cardMap[c.id].count++;
       });
+      const uniqueEntries = Object.values(cardMap);
+      const knownTypes = new Set(['unit', 'spell', 'equipment', 'artifact', 'boon']);
 
-      container.innerHTML = Object.values(cardMap).map(entry => {
-        const style = getTribeStyle(entry.card.tribe);
-        const costVal = typeof entry.card.cost === 'object' ? (entry.card.cost.tribeAmount || entry.card.cost.carnie || entry.card.cost.tent || 0) : (entry.card.cost ?? 0);
-        const json = encodeURIComponent(JSON.stringify(entry.card)).replace(/'/g, "%27");
-        return `
-        <div class="flex justify-between items-center p-2 rounded-lg ${style.bg} border border-black/40 text-xs shadow-sm group hover:border-amber-500/50 transition-colors" style="${style.hexBg ? 'background-color:'+style.hexBg+';' : ''}">
-          <div class="flex items-center gap-2 flex-1 overflow-hidden cursor-pointer hover:text-amber-300 transition-colors" onclick="window.filterToCard('${entry.card.name.replace(/'/g, "\\'")}')" oncontextmenu="event.preventDefault(); window.inspectCard('${json}')" title="Left-click to filter, Right-click to inspect: ${entry.card.name}">
-            <span class="w-5 h-5 rounded bg-amber-500 text-black font-extrabold text-[10px] flex items-center justify-center shadow-sm border border-amber-700 shrink-0">${costVal}</span>
-            <span class="font-bold text-white drop-shadow-md truncate">${entry.card.name}</span>
-          </div>
-          <div class="flex items-center gap-1 shrink-0">
-            <button onclick="window.decrementCard('${entry.card.id}')" class="bg-slate-800 hover:bg-slate-600 text-white rounded w-5 h-5 flex items-center justify-center font-bold border border-slate-600 shadow-sm transition">-</button>
-            <span class="${entry.count === 4 ? 'text-amber-300 font-black ring-1 ring-amber-300 px-1 rounded bg-black/40 shadow-inner inline-block text-center min-w-[20px]' : 'text-slate-100 font-bold bg-black/20 px-1 rounded inline-block text-center min-w-[20px]'}">x${entry.count}</span>
-            <button onclick="window.incrementCard('${entry.card.id}')" class="bg-slate-800 hover:bg-slate-600 text-white rounded w-5 h-5 flex items-center justify-center font-bold border border-slate-600 shadow-sm transition">+</button>
-            <button onclick="window.removeFromDeck('${entry.card.id}')" class="text-red-400 hover:text-white hover:bg-red-900/80 rounded px-1.5 py-0.5 font-bold transition ml-1">✕</button>
-          </div>
-        </div>
-      `}).join('');
+      const populatedSections = TYPE_SECTION_CONFIG.map(sec => {
+        const entries = uniqueEntries
+          .filter(e => {
+            const t = String(e.card.type || 'unit').toLowerCase();
+            return sec.key === 'other' ? !knownTypes.has(t) : t === sec.key;
+          })
+          .sort((a, b) =>
+            (getCardIntCost(a.card) - getCardIntCost(b.card)) ||
+            getTribeSortKey(a.card.tribe).localeCompare(getTribeSortKey(b.card.tribe)) ||
+            (a.card.name || '').localeCompare(b.card.name || '')
+          );
+        const totalCopies = entries.reduce((sum, e) => sum + e.count, 0);
+        return { ...sec, entries, totalCopies };
+      }).filter(sec => sec.entries.length > 0);
 
-      window.removeFromDeck = (cardId) => {
-        currentDeck = currentDeck.filter(c => c.id !== cardId);
-        updateDeckUI();
-      };
-      
-      window.incrementCard = (cardId) => {
-        window.addToDeck(cardId);
-      };
-      
-      window.decrementCard = (cardId) => {
-        const idx = currentDeck.findIndex(c => c.id === cardId);
-        if (idx !== -1) {
-          currentDeck.splice(idx, 1);
-          updateDeckUI();
+      // Update Type Breakdown Summary Chips & Mobile Curve Accordion Label
+      const breakdownEl = document.getElementById('deck-type-breakdown');
+      if (breakdownEl) {
+        if (populatedSections.length === 0) {
+          breakdownEl.innerHTML = `<span class="text-[9px] text-slate-500 italic">0 standard cards</span>`;
+        } else {
+          breakdownEl.innerHTML = populatedSections.map(sec =>
+            `<span class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border ${sec.badgeCls} text-[9px] font-bold" title="${sec.label}: ${sec.totalCopies}">${sec.icon} ${sec.totalCopies}</span>`
+          ).join('');
         }
-      };
+      }
 
-      window.filterToCard = (cardName) => {
-        document.getElementById('filter-search').value = cardName;
-        renderCatalog();
-      };
+      const mobCurveLabel = document.getElementById('mobile-curve-summary-label');
+      if (mobCurveLabel) {
+        const typeSummary = populatedSections.map(s => `${s.icon}${s.totalCopies}`).join(' ') || 'Empty';
+        const bm = activeDeckBenchmark;
+        const decided = bm ? ((bm.alphaWins || 0) + (bm.betaWins || 0)) : 0;
+        const simTag = (bm && decided > 0) ? ` • ⚔️ ${Math.round(((bm.alphaWins || 0) / decided) * 100)}%` : '';
+        mobCurveLabel.textContent = `📊 Avg ${avgCostStr} • ${typeSummary}${simTag}`;
+      }
+
+      const quickSelect = document.getElementById('quick-deck-select');
+      if (quickSelect) {
+        quickSelect.value = (currentEditingId && allDecks.some(d => d.id === currentEditingId)) ? currentEditingId : '';
+      }
+
+      aiSimController?.refreshUI();
+      renderCatalog();
+
+      // Render Deck Canvas: Slot #1 Fixed Commander Avatar + Flowing Type Sections
+      const tilesHtml = [];
+
+      // SLOT #1: Commander Avatar (Always First Slot)
+      if (currentAvatar) {
+        const avJson = encodeURIComponent(JSON.stringify(currentAvatar)).replace(/'/g, "%27");
+        const avCardHtml = renderCardHTML(currentAvatar, {
+          onClick: `window.inspectCard('${avJson}')`,
+          onInspect: `window.inspectCard('${avJson}')`,
+          isSelected: false
+        });
+        tilesHtml.push(`
+          <div class="db-card-tile min-w-0 flex flex-col items-center gap-1">
+            <div class="w-full max-w-[172px] h-5 flex items-center">
+              <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-400/60 bg-amber-950/70 text-amber-300 text-[9px] font-black uppercase tracking-wider truncate">
+                👑 Commander
+              </span>
+            </div>
+            <div class="db-card-stage">
+              <div class="db-card-scaler">
+                ${avCardHtml}
+              </div>
+            </div>
+            <button type="button" onclick="window.openAvatarSelector()" class="w-full max-w-[172px] h-6 px-1.5 rounded-lg bg-amber-950/80 hover:bg-amber-900/90 border border-amber-500/50 text-[10px] font-black text-amber-300 flex items-center justify-center gap-1 transition">
+              <span>👑</span><span>Swap</span>
+            </button>
+          </div>
+        `);
+      } else {
+        tilesHtml.push(`
+          <div class="db-card-tile min-w-0 flex flex-col items-center gap-1">
+            <div class="w-full max-w-[172px] h-5 flex items-center">
+              <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-red-500/60 bg-red-950/70 text-red-300 text-[9px] font-black uppercase tracking-wider animate-pulse">
+                👑 Commander
+              </span>
+            </div>
+            <div class="db-card-stage">
+              <div class="db-card-scaler">
+                <button type="button" onclick="window.openAvatarSelector()" class="db-avatar-placeholder rounded-xl border-2 border-dashed border-amber-500/60 bg-amber-950/20 hover:bg-amber-900/30 flex flex-col items-center justify-center gap-2 p-3 text-amber-300 transition cursor-pointer shadow-inner">
+                  <span class="text-3xl">👑</span>
+                  <span class="text-xs font-black uppercase tracking-wider text-center">Select Commander Avatar</span>
+                  <span class="text-[10px] text-amber-400/80 font-semibold">Fixed Slot #1</span>
+                </button>
+              </div>
+            </div>
+            <button type="button" onclick="window.openAvatarSelector()" class="w-full max-w-[172px] h-6 px-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-[10px] font-black uppercase flex items-center justify-center gap-1 transition shadow">
+              <span>👑</span><span>Select</span>
+            </button>
+          </div>
+        `);
+      }
+
+      // FLOWING TYPE SECTIONS (Units -> Spells -> Gear -> Artifacts -> Boons)
+      populatedSections.forEach(sec => {
+        sec.entries.forEach((entry, idxInSec) => {
+          const json = encodeURIComponent(JSON.stringify(entry.card)).replace(/'/g, "%27");
+          const safeId = escapeJsSingle(entry.card.id);
+          const cardHtml = renderCardHTML(entry.card, {
+            onClick: `window.inspectCard('${json}')`,
+            onInspect: `window.inspectCard('${json}')`
+          });
+
+          const headerTrack = idxInSec === 0
+            ? `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${sec.badgeCls} text-[9px] font-black uppercase tracking-wider truncate max-w-full">
+                 <span>${sec.icon}</span>
+                 <span class="truncate">${sec.label}</span>
+                 <span class="font-mono opacity-90">${sec.totalCopies}</span>
+               </span>`
+            : `<div class="w-full flex items-center px-1"><div class="w-full h-0.5 rounded-full ${sec.barCls} opacity-35"></div></div>`;
+
+          const sectionStartDividerHtml = idxInSec === 0
+            ? `<div aria-hidden="true" class="pointer-events-none hidden xl:block absolute top-0 bottom-0 -left-[6px] w-[2px] rounded-full ${sec.barCls} opacity-35"></div>`
+            : '';
+
+          tilesHtml.push(`
+            <div class="db-card-tile relative min-w-0 flex flex-col items-center gap-1">
+              ${sectionStartDividerHtml}
+              <div class="w-full max-w-[172px] h-5 flex items-center justify-between gap-1">
+                <div class="min-w-0 flex-1 flex items-center">${headerTrack}</div>
+                <button type="button" onclick="event.stopPropagation(); window.removeFromDeck('${safeId}')" class="w-4 h-4 rounded hover:bg-red-950 text-red-400 hover:text-red-200 text-[10px] font-black flex items-center justify-center transition shrink-0" title="Remove all copies">✕</button>
+              </div>
+              <div class="db-card-stage">
+                <div class="db-card-scaler">
+                  ${cardHtml}
+                </div>
+              </div>
+              <div class="w-full max-w-[172px] h-6 flex items-center justify-between gap-1 px-1 rounded-lg bg-slate-900/95 border ${entry.count === 4 ? 'border-amber-500/50' : 'border-slate-800'}">
+                <button type="button" onclick="event.stopPropagation(); window.decrementCard('${safeId}')" class="w-5 h-4 sm:w-6 sm:h-5 rounded bg-slate-800 hover:bg-rose-800 text-white text-[11px] font-black border border-slate-700 flex items-center justify-center transition shrink-0" title="Remove 1 copy">−</button>
+                <span class="text-[10px] sm:text-[11px] font-mono font-black ${entry.count === 4 ? 'text-amber-300' : 'text-emerald-300'}">${entry.count === 4 ? '★4' : `×${entry.count}`}</span>
+                <button type="button" onclick="event.stopPropagation(); window.incrementCard('${safeId}')" class="w-5 h-4 sm:w-6 sm:h-5 rounded bg-slate-800 hover:bg-emerald-700 text-white text-[11px] font-black border border-slate-700 flex items-center justify-center transition shrink-0" title="Add 1 copy">+</button>
+              </div>
+            </div>
+          `);
+        });
+      });
+
+      const container = document.getElementById('deck-list-container');
+      container.innerHTML = tilesHtml.join('');
+      scheduleCardScaleSync();
     }
 
     window.launchTestMatch = async () => {
-        const check = validateDeckRules();
-        if (!check.valid) {
-            showToast(`Cannot test invalid deck: ${check.reason}`, 'error');
-            return;
-        }
+      const check = validateDeckRules();
+      if (!check.valid) {
+        showToast(`Cannot test invalid deck: ${check.reason}`, 'error');
+        return;
+      }
 
-        const topbar = document.getElementById('studio-topbar');
-        if (topbar && topbar.setLoading) topbar.setLoading('test', true);
+      const topbar = document.getElementById('studio-topbar');
+      if (topbar && topbar.setLoading) topbar.setLoading('test', true);
 
-        try {
-            const rawAbs = await fetchCustomAbilities();
-            const rawCards = await fetchCustomCards();
-            const combinedCatalog = [...CARD_CATALOG, ...rawCards];
+      try {
+        const rawAbs = await fetchCustomAbilities();
+        const rawCards = await fetchCustomCards();
+        const customIds = new Set(rawCards.map(c => c.id));
+        const combinedCatalog = [...CARD_CATALOG.filter(c => !customIds.has(c.id)), ...rawCards];
 
-            const hydratedDeck = [currentAvatar, ...currentDeck].filter(Boolean).map(c => {
-                const fresh = combinedCatalog.find(cat => cat.id === c.id);
-                if (!fresh) return null;
-                const clone = JSON.parse(JSON.stringify(fresh));
-                if (clone.abilities) {
-                    clone.abilities = clone.abilities.map(ab => hydrateAbility(ab, rawAbs)).filter(Boolean);
-                }
-                return clone;
-            }).filter(Boolean);
+        const hydratedDeck = [currentAvatar, ...currentDeck].filter(Boolean).map(c => {
+          const fresh = combinedCatalog.find(cat => cat.id === c.id);
+          if (!fresh) return null;
+          const clone = JSON.parse(JSON.stringify(fresh));
+          if (clone.abilities) {
+            clone.abilities = clone.abilities.map(ab => hydrateAbility(ab, rawAbs)).filter(Boolean);
+          }
+          return clone;
+        }).filter(Boolean);
 
-            await launchSandboxMatch(hydratedDeck, 'deck');
-        } catch(e) {
-            console.error("Test match error:", e);
-            showToast('Failed to launch test match.', 'error');
-        }
+        await launchSandboxMatch(hydratedDeck, 'deck');
+      } catch (e) {
+        console.error('Test match error:', e);
+        showToast('Failed to launch test match.', 'error');
+      }
 
-        if (topbar && topbar.setLoading) topbar.setLoading('test', false);
+      if (topbar && topbar.setLoading) topbar.setLoading('test', false);
     };
 
     async function saveDeck() {
-        const check = validateDeckRules(true);
-        if (!check.valid) {
-            showToast(`Cannot save: ${check.reason}`, 'error');
-            return;
-        }
+      const check = validateDeckRules(true);
+      if (!check.valid) {
+        showToast(`Cannot save: ${check.reason}`, 'error');
+        return;
+      }
 
-        const deckName = document.getElementById('deck-name-input').value.trim();
-        const owner = getDeckOwner();
+      const deckName = document.getElementById('deck-name-input').value.trim();
+      const owner = getDeckOwner();
 
-        if (!owner) {
-            showToast('No signed-in username is available. Please sign in again.', 'error');
-            return;
-        }
-        if (!deckName) {
-            showToast('Please provide a Deck Name.', 'error');
-            return;
-        }
+      if (!owner) {
+        showToast('No signed-in username is available. Please sign in again.', 'error');
+        return;
+      }
+      if (!deckName) {
+        showToast('Please provide a Deck Name.', 'error');
+        return;
+      }
 
-        const topbar = document.getElementById('studio-topbar');
-        if (topbar && topbar.setLoading) topbar.setLoading('save', true);
+      const topbar = document.getElementById('studio-topbar');
+      if (topbar && topbar.setLoading) topbar.setLoading('save', true);
 
-        // Map full objects down to IDs for storage
-        const payload = [];
-        if (currentAvatar) payload.push(currentAvatar.id);
-        payload.push(...currentDeck.map(c => c.id));
+      const payload = [];
+      if (currentAvatar) payload.push(currentAvatar.id);
+      payload.push(...currentDeck.map(c => c.id));
 
-        const success = await saveDeckToCatalog(owner, deckName, payload);
+      const success = await saveDeckToCatalog(owner, deckName, payload, {
+        aiBenchmark: activeDeckBenchmark || undefined
+      });
 
-        if (topbar && topbar.setLoading) topbar.setLoading('save', false);
+      if (topbar && topbar.setLoading) topbar.setLoading('save', false);
 
-        if (success) {
-            showToast(`Deck '${deckName}' saved successfully!`, 'success');
-            currentEditingId = deckName;
-            document.getElementById('form-title').innerText = `⚡ Edit: ${deckName}`;
-            document.getElementById('studio-topbar').showButtons(true);
-            await refreshLoadDropdown();
-        } else {
-            showToast(`Failed to save deck to cloud.`, 'error');
-        }
+      if (success) {
+        showToast(`Deck '${deckName}' saved successfully!`, 'success');
+        currentEditingId = deckName;
+        document.getElementById('form-title').innerText = `⚡ Edit: ${deckName}`;
+        document.getElementById('studio-topbar').showButtons(true);
+        document.getElementById('btn-mobile-delete')?.classList.remove('hidden');
+        await refreshLoadDropdown();
+        aiSimController?.refreshUI();
+      } else {
+        showToast('Failed to save deck to cloud.', 'error');
+      }
     }
 
     function cloneDeck() {
-        currentEditingId = null;
-        document.getElementById('form-title').innerText = `⚡ Design New Deck (Cloned)`;
-        document.getElementById('deck-name-input').value += ' (Copy)';
-        document.getElementById('studio-topbar').showButtons(false);
-        showToast('Deck cloned! Save to keep it.', 'info');
+      currentEditingId = null;
+      activeDeckBenchmark = null;
+      document.getElementById('form-title').innerText = '⚡ Design New Deck (Cloned)';
+      const nextName = document.getElementById('deck-name-input').value + ' (Copy)';
+      syncDeckNameInputs(nextName);
+      document.getElementById('studio-topbar').showButtons(false);
+      document.getElementById('btn-mobile-delete')?.classList.add('hidden');
+      aiSimController?.refreshUI();
+      showToast('Deck cloned! Save to keep it.', 'info');
     }
 
     async function deleteDeck() {
-        if (!currentEditingId) return;
-        const owner = getDeckOwner();
-        if (!owner) {
-            showToast('No signed-in username is available. Please sign in again.', 'error');
-            return;
-        }
-        
-        const topbar = document.getElementById('studio-topbar');
-        if (topbar && topbar.setLoading) topbar.setLoading('delete', true);
+      if (!currentEditingId) return;
+      const owner = getDeckOwner();
+      if (!owner) {
+        showToast('No signed-in username is available. Please sign in again.', 'error');
+        return;
+      }
 
-        const success = await deleteDeckFromCatalog(owner, currentEditingId);
-        
-        if (topbar && topbar.setLoading) topbar.setLoading('delete', false);
+      const topbar = document.getElementById('studio-topbar');
+      if (topbar && topbar.setLoading) topbar.setLoading('delete', true);
 
-        if (success) {
-            showToast('Deck deleted.', 'success');
-            resetForm();
-            await refreshLoadDropdown();
-        } else {
-            showToast('Failed to delete deck.', 'error');
-        }
+      const success = await deleteDeckFromCatalog(owner, currentEditingId);
+
+      if (topbar && topbar.setLoading) topbar.setLoading('delete', false);
+
+      if (success) {
+        showToast('Deck deleted.', 'success');
+        resetForm();
+        await refreshLoadDropdown();
+      } else {
+        showToast('Failed to delete deck.', 'error');
+      }
     }
 
     async function refreshLoadDropdown() {
       const owner = getDeckOwner();
       if (!owner) {
-          allDecks = [];
-          renderDeckCatalog();
-          return;
+        allDecks = [];
+        renderDeckCatalog();
+        aiSimController?.refreshUI();
+        return;
       }
-      
+
       const btn = document.getElementById('refresh-cloud-btn');
       btn.classList.add('animate-spin');
-      
-      const userDecks = await fetchUserDecks(owner);
-      
-      btn.classList.remove('animate-spin');
-      
-      allDecks = Object.keys(userDecks).map(name => {
-          const docData = userDecks[name];
-          const rawCards = docData.deckData || [];
-          const tags = rawCards.map(ref => {
-              const cid = ref.id || ref;
-              const f = fullCatalog.find(c => c.id === cid);
-              if (!f) return '';
-              let tribeName = f.tribe || '';
-              const matchedTribe = customTribesList.find(t => t.id === f.tribe || t.name === f.tribe);
-              if (matchedTribe) tribeName += ' ' + matchedTribe.name;
-              return `${f.name} ${tribeName}`;
-          }).join(' ');
 
-          return {
-              id: name,
-              name: name,
-              deckData: rawCards,
-              searchTags: tags,
-              updatedAt: docData.updatedAt || Date.now()
-          };
+      const userDecks = await fetchUserDecks(owner);
+
+      btn.classList.remove('animate-spin');
+
+      allDecks = Object.keys(userDecks).map(name => {
+        const docData = userDecks[name];
+        const rawCards = docData.deckData || [];
+        const tags = rawCards.map(ref => {
+          const cid = ref.id || ref;
+          const f = fullCatalog.find(c => c.id === cid);
+          if (!f) return '';
+          let tribeName = f.tribe || '';
+          const matchedTribe = customTribesList.find(t => t.id === f.tribe || t.name === f.tribe);
+          if (matchedTribe) tribeName += ' ' + matchedTribe.name;
+          return `${f.name} ${tribeName}`;
+        }).join(' ');
+
+        return {
+          id: name,
+          name,
+          deckData: rawCards,
+          aiBenchmark: docData.aiBenchmark || null,
+          searchTags: tags,
+          updatedAt: docData.updatedAt || Date.now()
+        };
       });
-      
+
       renderDeckCatalog();
+      aiSimController?.refreshUI();
     }
 
     function renderDeckCatalog() {
-        const catalogEl = document.getElementById('deck-catalog');
-        if (!catalogEl) return;
-        
-        catalogEl.setItems(allDecks, (d) => {
-            const cardCount = d.deckData ? d.deckData.length : 0;
-            return `
-            <div onclick="window.loadDeck('${d.id}')" class="p-2 bg-slate-900 border border-slate-800 hover:border-amber-500 rounded-xl text-xs flex justify-between items-center cursor-pointer transition">
-                <div class="flex items-center gap-2">
-                    <span class="text-xl">🎴</span>
-                    <div class="flex flex-col">
-                        <span class="font-bold text-amber-300">${d.name}</span>
-                        <span class="text-[9px] text-slate-400">${cardCount} Cards</span>
-                    </div>
-                </div>
+      const countStr = String(allDecks.length);
+      const countPill = document.getElementById('saved-decks-count-pill');
+      if (countPill) countPill.textContent = countStr;
+      const mobCountPill = document.getElementById('mobile-saved-decks-count');
+      if (mobCountPill) mobCountPill.textContent = countStr;
+
+      const quickSelect = document.getElementById('quick-deck-select');
+      if (quickSelect) {
+        const opts = ['<option value="">Switch Deck...</option>'].concat(
+          allDecks.map(d => {
+            const cnt = d.deckData ? d.deckData.length : 0;
+            return `<option value="${escapeHtmlStr(d.id)}">${escapeHtmlStr(d.name)} (${cnt})</option>`;
+          })
+        );
+        quickSelect.innerHTML = opts.join('');
+        quickSelect.value = (currentEditingId && allDecks.some(d => d.id === currentEditingId)) ? currentEditingId : '';
+      }
+
+      const catalogEl = document.getElementById('deck-catalog');
+      if (!catalogEl) return;
+
+      catalogEl.setItems(allDecks, (d) => {
+        const cardCount = d.deckData ? d.deckData.length : 0;
+        const bm = d.aiBenchmark;
+        const decided = bm ? ((bm.alphaWins || 0) + (bm.betaWins || 0)) : 0;
+        const bmBadge = (bm && decided > 0)
+          ? `<span class="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-950/80 border border-indigo-700/50 text-indigo-300" title="Last AI Sim: ${escapeHtmlStr(bm.alphaWins)}W-${escapeHtmlStr(bm.betaWins)}L vs ${escapeHtmlStr(bm.betaDeckName)}">⚔️ ${Math.round(((bm.alphaWins || 0) / decided) * 100)}%</span>`
+          : '';
+
+        return `
+          <div onclick="window.loadDeck('${escapeJsSingle(d.id)}')" class="p-2 bg-slate-900 border border-slate-800 hover:border-amber-500 rounded-xl text-xs flex justify-between items-center cursor-pointer transition gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="text-xl shrink-0">🎴</span>
+              <div class="flex flex-col min-w-0">
+                <span class="font-bold text-amber-300 truncate">${escapeHtmlStr(d.name)}</span>
+                <span class="text-[9px] text-slate-400">${cardCount} Cards</span>
+              </div>
             </div>
-            `;
-        });
+            ${bmBadge}
+          </div>
+        `;
+      });
     }
 
-    window.loadDeck = (deckName) => {
+    window.loadDeck = (deckName, preserveMobileTab = false) => {
+      if (aiSimController?.isRunning()) {
+        showToast('Abort or finish the active AI benchmark before switching decks.', 'warning');
+        return;
+      }
+
       const deckObj = allDecks.find(d => d.id === deckName);
       if (!deckObj) return;
+      toggleSavedDecksDrawer(false);
 
-      const loadedData = deckObj.deckData;
-
-      // Map ID references back to full catalog cards
+      const loadedData = deckObj.deckData || [];
       const hydratedDeck = loadedData.map(ref => {
-          const cardId = ref.id || ref; 
-          const fullCard = fullCatalog.find(c => c.id === cardId);
-          return fullCard ? JSON.parse(JSON.stringify(fullCard)) : null;
+        const cardId = ref.id || ref;
+        const fullCard = fullCatalog.find(c => c.id === cardId);
+        return fullCard ? JSON.parse(JSON.stringify(fullCard)) : null;
       }).filter(Boolean);
 
       if (hydratedDeck.length < loadedData.length) {
-          showToast(`Warning: ${loadedData.length - hydratedDeck.length} cards were removed because they no longer exist in the catalog.`, 'error');
+        showToast(`Warning: ${loadedData.length - hydratedDeck.length} cards were removed because they no longer exist in the catalog.`, 'error');
       }
 
       const potentialAvatar = hydratedDeck[0];
       if (potentialAvatar && potentialAvatar.type === 'avatar') {
-          currentAvatar = potentialAvatar;
-          currentDeck = hydratedDeck.slice(1);
+        currentAvatar = potentialAvatar;
+        currentDeck = hydratedDeck.slice(1);
       } else {
-          currentAvatar = null;
-          currentDeck = hydratedDeck;
+        currentAvatar = null;
+        currentDeck = hydratedDeck;
       }
 
       currentEditingId = deckName;
-      document.getElementById('deck-name-input').value = deckName;
+      activeDeckBenchmark = deckObj.aiBenchmark || null;
+      syncDeckNameInputs(deckName);
       document.getElementById('form-title').innerText = `⚡ Edit: ${deckName}`;
       document.getElementById('studio-topbar').showButtons(true);
+      document.getElementById('btn-mobile-delete')?.classList.remove('hidden');
+
+      if (!preserveMobileTab && window.innerWidth < 1280 && activeMobileTab !== 'ai-lab') {
+        activeMobileTab = 'deck';
+        syncViewportPanes();
+      }
 
       updateDeckUI();
       showToast(`Loaded deck: ${deckName}`, 'success');
-    }
+    };
 
     function resetForm() {
-        currentEditingId = null;
-        document.getElementById('form-title').innerText = '⚡ Design New Deck';
-        document.getElementById('deck-name-input').value = 'My Custom Deck';
-        currentDeck = [];
-        currentAvatar = null;
-        document.getElementById('studio-topbar').showButtons(false);
-        updateDeckUI();
+      if (aiSimController?.isRunning()) {
+        showToast('Abort or finish the active AI benchmark before resetting the workspace.', 'warning');
+        return;
+      }
+      toggleSavedDecksDrawer(false);
+      currentEditingId = null;
+      activeDeckBenchmark = null;
+      document.getElementById('form-title').innerText = '⚡ Design New Deck';
+      syncDeckNameInputs('My Custom Deck');
+      currentDeck = [];
+      currentAvatar = null;
+      document.getElementById('studio-topbar').showButtons(false);
+      document.getElementById('btn-mobile-delete')?.classList.add('hidden');
+      updateDeckUI();
     }
+
+    init();
   </script>
 </body>
 </html>

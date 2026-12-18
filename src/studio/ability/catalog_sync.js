@@ -1,18 +1,189 @@
 import { StudioState } from './state.js';
-import { fetchCustomAbilities, saveAbilityToCatalog, fetchCustomCards, deleteAbilityFromCatalog, saveCardToCatalog, fetchCustomTribes } from '../../firebase.js';
+import {
+    fetchCustomAbilities, saveAbilityToCatalog, fetchCustomCards,
+    deleteAbilityFromCatalog, saveCardToCatalog, fetchAbilityVersions
+} from '../../firebase.js';
 import { CARD_CATALOG } from '../../engine/index.js';
+import { hydrateAbility } from '../../engine/utils.js';
 import { generateAbilityDescription } from '../../language_description.js';
 import { validateAbilityLogic } from '../../ability_validation.js';
 import { renderJSONPreview, showToast, openInspectionModal } from '../../ui.js';
 import { launchSandboxMatch } from '../../testing.js';
-import { updateTriggerComposite, renderAdditionalTriggers, updateTargetingUI } from './triggers.js';
-import { renderLogicTrees } from './logic_tree.js';
-import { renderEffects } from './payloads.js';
 import { ACTION_MANIFEST, EVENT_MANIFEST } from '../../engine/actions/action_index.js';
 import { escapeEditorHtml, getEditorDisplayName } from '../editor_names.js';
 
+/**
+ * Compares two ability definitions, ignoring cosmetic/editor-only metadata.
+ */
+const ABILITY_NON_GAMEPLAY_KEYS = new Set([
+    'updatedAt', 'snapshotSavedAt', 'version', 'displayDescription',
+    'editorNameSuffix', 'developerNotes', 'isValid', 'name', 'description'
+]);
+
+function stripNonGameplayAbilityFields(ab) {
+    if (!ab) return null;
+    const clone = JSON.parse(JSON.stringify(ab));
+    for (const key of ABILITY_NON_GAMEPLAY_KEYS) {
+        delete clone[key];
+    }
+    return clone;
+}
+
+export function hasAbilityGameplayChanged(oldAb, newAb) {
+    if (!oldAb) return false;
+    return JSON.stringify(stripNonGameplayAbilityFields(oldAb)) !==
+        JSON.stringify(stripNonGameplayAbilityFields(newAb));
+}
+
+/**
+ * Injects a subtle version dropdown between #ab-name and #ab-name-suffix
+ * without disrupting either CSS Grid or Flexbox layouts.
+ */
+export function ensureAbilityVersionDropdownMounted() {
+    let selectEl = document.getElementById('ab-version-select');
+    if (selectEl) return selectEl;
+
+    const nameInput = document.getElementById('ab-name');
+    if (!nameInput) return null;
+
+    const suffixInput = document.getElementById('ab-name-suffix');
+
+    selectEl = document.createElement('select');
+    selectEl.id = 'ab-version-select';
+    selectEl.title = 'Ability Version History (older versions open in read-only mode)';
+    selectEl.className = [
+        'bg-slate-900/80', 'border', 'border-slate-700/70', 'hover:border-slate-500',
+        'text-slate-400', 'text-[10px]', 'font-bold', 'rounded', 'px-1.5', 'py-1',
+        'outline-none', 'focus:border-amber-500', 'transition-colors', 'shrink-0',
+        'cursor-pointer', 'hidden'
+    ].join(' ');
+
+    selectEl.addEventListener('change', (e) => {
+        e.stopPropagation();
+        const targetVer = parseInt(e.target.value, 10);
+        if (!isNaN(targetVer) && window.switchAbilityVersion) {
+            window.switchAbilityVersion(targetVer);
+        }
+    });
+
+    if (suffixInput && nameInput.parentElement === suffixInput.parentElement) {
+        nameInput.parentElement.insertBefore(selectEl, suffixInput);
+    } else {
+        const parent = nameInput.parentElement;
+        const rowWrapper = document.createElement('div');
+        rowWrapper.className = 'flex items-center gap-1.5 w-full';
+        parent.insertBefore(rowWrapper, nameInput);
+        nameInput.classList.add('flex-1', 'min-w-0');
+        rowWrapper.appendChild(nameInput);
+        rowWrapper.appendChild(selectEl);
+    }
+
+    // Ensure the activation advanced-filters toggle remains clickable in read-only mode
+    const actAdvToggleBtn = document.querySelector('#act-advanced-toggle-container button');
+    if (actAdvToggleBtn) actAdvToggleBtn.dataset.allowReadonly = 'true';
+
+    return selectEl;
+}
+
+/**
+ * Re-applies disabled attributes to dynamically rendered controls inside #workspace-ability
+ * while viewing a read-only historical snapshot.
+ */
+export function syncAbilityReadOnlyDOM() {
+    const isReadOnly = !!StudioState.isReadOnlyVersion;
+    const workspace = document.getElementById('workspace-ability') || document.getElementById('ability-form');
+    if (!workspace) return;
+
+    const actAdvToggleBtn = document.querySelector('#act-advanced-toggle-container button');
+    if (actAdvToggleBtn) actAdvToggleBtn.dataset.allowReadonly = 'true';
+
+    const controls = workspace.querySelectorAll('input, select, textarea, button');
+    controls.forEach(el => {
+        if (el.id === 'ab-version-select' || el.dataset.allowReadonly === 'true') {
+            el.disabled = false;
+            return;
+        }
+        if (isReadOnly) {
+            el.disabled = true;
+        }
+    });
+}
+
+/**
+ * Locks or unlocks the ability workspace when inspecting a historical version snapshot.
+ */
+export function setAbilityWorkspaceReadOnly(isReadOnly, viewingVersion = 1, latestVersion = 1) {
+    StudioState.isReadOnlyVersion = !!isReadOnly;
+
+    const workspace = document.getElementById('workspace-ability') || document.getElementById('ability-form');
+    const selectEl = ensureAbilityVersionDropdownMounted();
+
+    let banner = document.getElementById('ability-readonly-version-banner');
+    if (workspace && !banner) {
+        banner = document.createElement('div');
+        banner.id = 'ability-readonly-version-banner';
+        banner.className = 'hidden items-center justify-between gap-2 px-3 py-1.5 mb-2 rounded-lg bg-amber-950/50 border border-amber-700/50 text-[11px] text-amber-200';
+        workspace.prepend(banner);
+    }
+
+    if (banner) {
+        if (isReadOnly) {
+            banner.innerHTML = `
+                <span>🔒 Viewing immutable ability snapshot <strong>v${viewingVersion}</strong> (Read-Only)</span>
+                <button type="button" data-allow-readonly="true" onclick="window.switchAbilityVersion(${latestVersion})"
+                        class="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-bold text-[10px] transition">
+                    Return to v${latestVersion} (Latest)
+                </button>
+            `;
+            banner.classList.remove('hidden');
+            banner.classList.add('flex');
+        } else {
+            banner.classList.add('hidden');
+            banner.classList.remove('flex');
+        }
+    }
+
+    if (workspace) {
+        const controls = workspace.querySelectorAll('input, select, textarea, button');
+        controls.forEach(el => {
+            if (el.id === 'ab-version-select' || el.dataset.allowReadonly === 'true') {
+                el.disabled = false;
+                return;
+            }
+            el.disabled = !!isReadOnly;
+        });
+    }
+
+    if (!isReadOnly) {
+        const baseTriggerEl = document.getElementById('ab-base-trigger');
+        const triggerLimitSelect = document.getElementById('ab-trigger-limit');
+        if (triggerLimitSelect && baseTriggerEl && baseTriggerEl.value.toUpperCase() === 'UNTRIGGERABLE') {
+            triggerLimitSelect.disabled = true;
+        }
+    }
+
+    if (selectEl) {
+        if (isReadOnly) {
+            selectEl.classList.remove('text-slate-400', 'border-slate-700/70');
+            selectEl.classList.add('text-amber-300', 'border-amber-500/70', 'bg-amber-950/50');
+        } else {
+            selectEl.classList.add('text-slate-400', 'border-slate-700/70');
+            selectEl.classList.remove('text-amber-300', 'border-amber-500/70', 'bg-amber-950/50');
+        }
+    }
+
+    const saveBtn = document.getElementById('btn-save') || document.getElementById('save-ability-btn');
+    const deleteBtn = document.getElementById('btn-delete');
+    [saveBtn, deleteBtn].forEach(btn => {
+        if (!btn) return;
+        btn.disabled = !!isReadOnly;
+        btn.classList.toggle('opacity-40', !!isReadOnly);
+        btn.classList.toggle('pointer-events-none', !!isReadOnly);
+    });
+}
+
 export function exportCurrentState(formData, uiState) {
-    let activationData = {
+    const activationData = {
         method: formData.actMethod,
         quickTargeting: formData.actQuickTargeting || { zones: ['FIELD'], alignment: ['ENEMY'], entityType: ['UNIT', 'AVATAR'], ignoreBattlelines: false, includeSelf: false },
         logicTree: JSON.parse(JSON.stringify(uiState.activationRoot))
@@ -28,9 +199,13 @@ export function exportCurrentState(formData, uiState) {
 
     const existingId = formData.abilityId || uiState.currentEditingId;
     const existingAb = StudioState.allAbilities?.find(a => a.abilityId === existingId);
+    const resolvedVersion = StudioState.isReadOnlyVersion && StudioState.viewingVersion
+        ? StudioState.viewingVersion
+        : (existingAb ? (Number(existingAb.version) || 1) : 1);
 
     return {
         abilityId: existingId || ('ability_' + Date.now()),
+        version: resolvedVersion,
         updatedAt: existingAb ? existingAb.updatedAt : Date.now(),
         name: formData.name,
         editorNameSuffix: formData.editorNameSuffix || '',
@@ -57,7 +232,7 @@ export function exportCurrentState(formData, uiState) {
         activation: activationData,
         effects: JSON.parse(JSON.stringify(uiState.targetGroups)).map(group => {
             delete group.showAdvanced;
-            if (['SELF', 'EVENT_SOURCE', 'EVENT_TARGET', 'AVATAR', 'ENEMY_AVATAR', 'SAME_AS_ACTIVATION', 'HOSTd'].includes(group.targetMethod)) {
+            if (['SELF', 'EVENT_SOURCE', 'EVENT_TARGET', 'AVATAR', 'ENEMY_AVATAR', 'SAME_AS_ACTIVATION', 'HOST', 'HOSTd'].includes(group.targetMethod)) {
                 delete group.quickTargeting;
                 delete group.logicTree;
                 delete group.targetCount;
@@ -109,12 +284,15 @@ export function getCurrentAbilityState(forceId = null) {
         }
     }
 
+    const reqXEl = document.getElementById('ab-requires-x');
+    const resolvedRequiresX = reqXEl ? reqXEl.checked : !!StudioState.requiresX;
+
     const formData = {
         abilityId: forceId || StudioState.currentEditingId,
         name: document.getElementById('ab-name') ? document.getElementById('ab-name').value.trim() : '',
         editorNameSuffix: document.getElementById('ab-name-suffix')?.value.trim() || '',
         isKeyword: document.getElementById('ab-is-keyword') ? document.getElementById('ab-is-keyword').checked : false,
-        requiresX: document.getElementById('ab-requires-x') ? document.getElementById('ab-requires-x').checked : false,
+        requiresX: resolvedRequiresX,
         description: document.getElementById('ab-description') ? document.getElementById('ab-description').value : '',
         developerNotes: document.getElementById('ab-developer-notes') ? document.getElementById('ab-developer-notes').value.trim() : '',
         trigger: derivedTrigger,
@@ -136,6 +314,7 @@ export function getCurrentAbilityState(forceId = null) {
     };
 
     const uiState = {
+        currentEditingId: StudioState.currentEditingId,
         activationRoot: StudioState.activationRoot,
         targetGroups: StudioState.effectGroups
     };
@@ -172,6 +351,11 @@ export function copyJSONPreview() {
 }
 
 export async function handleSaveAbility() {
+    if (StudioState.isReadOnlyVersion) {
+        showToast('Viewing historical version (read-only). Switch to latest version to edit.', 'warning');
+        return;
+    }
+
     const ability = getCurrentAbilityState(StudioState.currentEditingId);
 
     const validationErrors = validateAbilityLogic(ability);
@@ -194,27 +378,69 @@ export async function handleSaveAbility() {
         return;
     }
 
+    const prevSnapshot = originalAb ? JSON.parse(JSON.stringify(originalAb)) : null;
+    const gameplayChanged = originalAb ? hasAbilityGameplayChanged(originalAb, ability) : false;
+
+    if (originalAb && gameplayChanged) {
+        ability.version = (Number(originalAb.version) || 1) + 1;
+        ability.updatedAt = Date.now();
+    } else {
+        ability.version = originalAb ? (Number(originalAb.version) || 1) : 1;
+    }
+
     const topbar = document.getElementById('global-topbar') || document.getElementById('studio-topbar');
     if (topbar && topbar.setLoading) topbar.setLoading('save', true);
 
-    const cloudSaveSuccess = await saveAbilityToCatalog(ability);
-
-    if (topbar && topbar.setLoading) topbar.setLoading('save', false);
-
-    if (cloudSaveSuccess) {
-        showToast(`Ability '${getEditorDisplayName(ability)}' saved!`, 'success');
-    } else {
-        showToast(`⚠️ Cloud save failed! '${getEditorDisplayName(ability)}' saved locally.`, 'error');
-    }
+    const cloudSaveSuccess = await saveAbilityToCatalog(ability, { previousSnapshot: prevSnapshot });
 
     let newDesc = '';
     try { newDesc = generateAbilityDescription(ability, StudioState.allAbilities, StudioState.allCards, StudioState.customTribesList); } catch (e) { }
     const processedAbility = { ...ability, displayDescription: newDesc };
 
     StudioState.allAbilities = [...StudioState.allAbilities.filter(a => a.abilityId !== ability.abilityId), processedAbility];
-    renderCatalogList();
+    StudioState.allAbilitiesRegistry = [...StudioState.allAbilities];
+
+    // Propagate version updates to cards if running in standalone mode without CreatorController
+    let propagatedCards = 0;
+    if (gameplayChanged && !window.CreatorController) {
+        for (let i = 0; i < StudioState.allCards.length; i++) {
+            const card = StudioState.allCards[i];
+            if (!Array.isArray(card.abilities)) continue;
+            const usesAb = card.abilities.some(a => (a.abilityId || a.id || a) === ability.abilityId);
+            if (!usesAb) continue;
+
+            const prevCardSnap = JSON.parse(JSON.stringify(card));
+            const updatedCard = {
+                ...card,
+                version: (Number(card.version) || 1) + 1,
+                updatedAt: Date.now()
+            };
+            await saveCardToCatalog(updatedCard, {
+                previousSnapshot: prevCardSnap,
+                abilityRegistry: StudioState.allAbilities
+            });
+            StudioState.allCards[i] = updatedCard;
+            propagatedCards++;
+        }
+    }
+
+    if (topbar && topbar.setLoading) topbar.setLoading('save', false);
+
+    if (cloudSaveSuccess) {
+        const propText = propagatedCards > 0 ? ` • Updated ${propagatedCards} card(s)` : '';
+        showToast(`Ability '${getEditorDisplayName(ability)}' (v${ability.version}) saved${propText}!`, 'success');
+    } else {
+        showToast(`⚠️ Cloud save failed! '${getEditorDisplayName(ability)}' saved locally.`, 'error');
+    }
 
     StudioState.currentEditingId = ability.abilityId;
+    StudioState.latestVersion = ability.version;
+    StudioState.viewingVersion = ability.version;
+    delete StudioState.abilityVersionsCache[ability.abilityId];
+    refreshAbilityVersionDropdownOptions(ability.abilityId, ability.version, ability.version);
+
+    renderCatalogList();
+    renderAssociatedCards();
 
     if (!window.CreatorController) {
         window.location.hash = ability.abilityId;
@@ -223,16 +449,21 @@ export async function handleSaveAbility() {
     } else {
         window.history.replaceState(null, '', `#${ability.abilityId}`);
         const wsTitle = document.getElementById('workspace-title');
-        if (wsTitle) wsTitle.innerText = "⚡ Editing Ability";
+        if (wsTitle) wsTitle.innerText = `⚡ Editing Ability (v${ability.version})`;
     }
 
     if (topbar) topbar.showButtons(true);
 }
 
 export async function handleDeleteAbility() {
+    if (StudioState.isReadOnlyVersion) {
+        showToast('Switch to the latest ability version before deleting.', 'warning');
+        return;
+    }
     if (StudioState.currentEditingId) {
         await deleteAbilityFromCatalog(StudioState.currentEditingId);
         StudioState.allAbilities = StudioState.allAbilities.filter(a => a.abilityId !== StudioState.currentEditingId);
+        StudioState.allAbilitiesRegistry = [...StudioState.allAbilities];
         resetForm();
         renderCatalogList();
     }
@@ -243,6 +474,12 @@ export function handleCloneAbility() {
 
     const currentConfig = getCurrentAbilityState();
     StudioState.currentEditingId = null;
+    StudioState.latestVersion = 1;
+    StudioState.viewingVersion = 1;
+    setAbilityWorkspaceReadOnly(false, 1, 1);
+
+    const selectEl = ensureAbilityVersionDropdownMounted();
+    if (selectEl) selectEl.classList.add('hidden');
 
     if (window.CreatorController) {
         window.history.pushState(null, '', `#new_ability`);
@@ -261,13 +498,24 @@ export function handleCloneAbility() {
     const topbar = document.getElementById('global-topbar') || document.getElementById('studio-topbar');
     if (topbar) topbar.showButtons(false);
 
+    if (typeof window.renderEffects === 'function') window.renderEffects();
     updateJSONPreview();
-    showToast('Ability cloned! Save to keep it.', 'info');
+    showToast('Ability cloned as new v1! Save to keep it.', 'info');
 }
 
 export function resetForm() {
     StudioState.currentEditingId = null;
     StudioState.activeAssignerId = null;
+    StudioState.requiresX = false;
+    StudioState.latestVersion = 1;
+    StudioState.viewingVersion = 1;
+    StudioState.isReadOnlyVersion = false;
+
+    const selectEl = ensureAbilityVersionDropdownMounted();
+    if (selectEl) {
+        selectEl.innerHTML = `<option value="1">v1</option>`;
+        selectEl.classList.add('hidden');
+    }
 
     if (!window.CreatorController) {
         window.location.hash = '';
@@ -326,9 +574,7 @@ export function resetForm() {
     if (elCostPower) elCostPower.value = '0';
 
     const elReady = document.getElementById('ab-cost-readiness');
-    if (elReady) {
-        elReady.value = 'NONE';
-    }
+    if (elReady) elReady.value = 'NONE';
 
     const elEscalates = document.getElementById('ab-cost-escalates');
     if (elEscalates) elEscalates.checked = false;
@@ -352,6 +598,8 @@ export function resetForm() {
 
     const topbar = document.getElementById('global-topbar') || document.getElementById('studio-topbar');
     if (topbar) topbar.showButtons(false);
+
+    setAbilityWorkspaceReadOnly(false, 1, 1);
 
     if (typeof window.renderLogicTrees === 'function') window.renderLogicTrees();
     if (typeof window.renderEffects === 'function') window.renderEffects();
@@ -386,7 +634,7 @@ export function renderCatalogList() {
         return `
       <div onclick="window.loadAbility('${ab.abilityId}')" class="p-3 bg-slate-900 border border-slate-800 hover:border-amber-500 rounded-xl text-xs flex flex-col gap-1 cursor-pointer transition">
         <div class="flex justify-between items-center font-bold text-amber-300">
-          <span>${escapeEditorHtml(getEditorDisplayName(ab))}</span>
+          <span>${escapeEditorHtml(getEditorDisplayName(ab))} <span class="text-[9px] text-slate-400 font-mono">v${ab.version || 1}</span></span>
           <span class="text-[9px] bg-amber-950 text-amber-400 px-1.5 py-0.5 rounded border border-amber-800 font-bold max-w-[120px] truncate" title="${ab.trigger}">${ab.trigger}</span>
         </div>
         <div class="text-[10px] text-emerald-400">${ab.effects?.length || 0} Targets, ${effectsCount} Actions</div>
@@ -419,20 +667,9 @@ function migrateLegacyXFlags(abilityData) {
     return needsX;
 }
 
-export function loadAbility(id) {
-    const ab = StudioState.allAbilities.find(a => a.abilityId === id);
-    if (!ab) return;
-
-    StudioState.currentEditingId = ab.abilityId;
-
-    if (!window.CreatorController) {
-        window.location.hash = id;
-        const headingEl = document.getElementById('form-heading');
-        if (headingEl) headingEl.innerText = `⚡ Edit: ${getEditorDisplayName(ab)}`;
-    }
-
+export function populateAbilityFormFields(ab) {
     const elName = document.getElementById('ab-name');
-    if (elName) elName.value = ab.name;
+    if (elName) elName.value = ab.name || '';
 
     const elNameSuffix = document.getElementById('ab-name-suffix');
     if (elNameSuffix) elNameSuffix.value = ab.editorNameSuffix || '';
@@ -440,8 +677,9 @@ export function loadAbility(id) {
     const elKeyword = document.getElementById('ab-is-keyword');
     if (elKeyword) elKeyword.checked = !!ab.isKeyword;
 
+    StudioState.requiresX = migrateLegacyXFlags(ab);
     const elReqX = document.getElementById('ab-requires-x');
-    if (elReqX) elReqX.checked = migrateLegacyXFlags(ab);
+    if (elReqX) elReqX.checked = StudioState.requiresX;
 
     const elDesc = document.getElementById('ab-description');
     if (elDesc) elDesc.value = ab.description || '';
@@ -466,7 +704,7 @@ export function loadAbility(id) {
 
     const elBase = document.getElementById('ab-base-trigger');
     if (elBase) {
-        let optionExists = Array.from(elBase.options).some(opt => opt.value === comp.base);
+        const optionExists = Array.from(elBase.options).some(opt => opt.value === comp.base);
         if (!optionExists && comp.base === 'COMBAT_ENDED') {
             const newOpt = document.createElement('option');
             newOpt.value = 'COMBAT_ENDED';
@@ -487,7 +725,7 @@ export function loadAbility(id) {
 
     if (typeof window.updateTriggerComposite === 'function') window.updateTriggerComposite();
 
-    StudioState.additionalTriggers = ab.additionalTriggers || [];
+    StudioState.additionalTriggers = Array.isArray(ab.additionalTriggers) ? [...ab.additionalTriggers] : [];
     if (typeof window.renderAdditionalTriggers === 'function') window.renderAdditionalTriggers();
 
     const elLimit = document.getElementById('ab-trigger-limit');
@@ -532,9 +770,6 @@ export function loadAbility(id) {
 
     const elScope = document.getElementById('ab-trigger-scope');
     if (elScope) elScope.value = ab.triggerScope || 'PERSONAL';
-
-    const topbar = document.getElementById('global-topbar') || document.getElementById('studio-topbar');
-    if (topbar) topbar.showButtons(true);
 
     const srcAct = ab.activation || ab.targeting || {};
     const elActMethod = document.getElementById('ab-act-method');
@@ -594,7 +829,6 @@ export function loadAbility(id) {
                 payloads: []
             };
 
-            const effQT = srcEffScope.quickTargeting || {};
             group.quickTargeting = {
                 zones: Array.isArray(e.quickTargeting?.zones) ? e.quickTargeting.zones : ['FIELD'],
                 alignment: Array.isArray(e.quickTargeting?.alignment) ? e.quickTargeting.alignment :
@@ -626,13 +860,133 @@ export function loadAbility(id) {
 
             return group;
         });
-    } else { StudioState.effectGroups = []; }
+    } else {
+        StudioState.effectGroups = [];
+    }
+}
+
+export async function refreshAbilityVersionDropdownOptions(abilityId, latestVer, selectedVer = latestVer) {
+    const selectEl = ensureAbilityVersionDropdownMounted();
+    if (!selectEl) return;
+
+    selectEl.classList.remove('hidden');
+    selectEl.innerHTML = `<option value="${latestVer}">v${latestVer}</option>`;
+    selectEl.value = String(selectedVer);
+
+    let versions = StudioState.abilityVersionsCache[abilityId];
+    if (!versions) {
+        versions = await fetchAbilityVersions(abilityId);
+        StudioState.abilityVersionsCache[abilityId] = versions;
+    }
+
+    if (StudioState.currentEditingId !== abilityId) return;
+
+    const versionNums = new Set([latestVer, ...(versions || []).map(v => Number(v.version) || 1)]);
+    const sortedNums = Array.from(versionNums).sort((a, b) => b - a);
+
+    selectEl.innerHTML = sortedNums.map(vNum => {
+        const suffix = (vNum === latestVer && sortedNums.length > 1) ? ' (Latest)' : '';
+        return `<option value="${vNum}">v${vNum}${suffix}</option>`;
+    }).join('');
+
+    selectEl.value = String(StudioState.viewingVersion || latestVer);
+}
+
+export async function switchAbilityVersion(targetVersion) {
+    const abilityId = StudioState.currentEditingId;
+    if (!abilityId) return;
+
+    const latestAb = StudioState.allAbilities.find(a => a.abilityId === abilityId);
+    if (!latestAb) return;
+
+    const latestVer = Number(latestAb.version) || 1;
+    const verNum = Number(targetVersion) || latestVer;
+    const selectEl = ensureAbilityVersionDropdownMounted();
+
+    if (window.CreatorController && window.CreatorState?.isDirty && !StudioState.isReadOnlyVersion) {
+        const discard = await window.CreatorController.showDirtyModal();
+        if (!discard) {
+            if (selectEl) selectEl.value = String(StudioState.viewingVersion);
+            return;
+        }
+    }
+
+    const wsTitle = document.getElementById('workspace-title');
+
+    if (verNum >= latestVer) {
+        StudioState.viewingVersion = latestVer;
+        StudioState.isReadOnlyVersion = false;
+
+        populateAbilityFormFields(latestAb);
+        if (typeof window.renderLogicTrees === 'function') window.renderLogicTrees();
+        if (typeof window.renderEffects === 'function') window.renderEffects();
+        if (typeof window.updateTargetingUI === 'function') window.updateTargetingUI();
+        setAbilityWorkspaceReadOnly(false, latestVer, latestVer);
+
+        updateJSONPreview();
+        if (wsTitle && window.CreatorController) wsTitle.innerText = `⚡ Editing Ability (v${latestVer})`;
+        if (window.CreatorController) window.CreatorController.clearDirty();
+        if (selectEl) selectEl.value = String(latestVer);
+        return;
+    }
+
+    let versions = StudioState.abilityVersionsCache[abilityId];
+    if (!versions) {
+        versions = await fetchAbilityVersions(abilityId);
+        StudioState.abilityVersionsCache[abilityId] = versions;
+    }
+
+    const snapshot = (versions || []).find(v => Number(v.version) === verNum);
+    if (!snapshot) {
+        showToast(`Ability snapshot v${verNum} could not be found.`, 'error');
+        if (selectEl) selectEl.value = String(StudioState.viewingVersion);
+        return;
+    }
+
+    StudioState.viewingVersion = verNum;
+    StudioState.isReadOnlyVersion = true;
+
+    populateAbilityFormFields(snapshot);
+    if (typeof window.renderLogicTrees === 'function') window.renderLogicTrees();
+    if (typeof window.renderEffects === 'function') window.renderEffects();
+    if (typeof window.updateTargetingUI === 'function') window.updateTargetingUI();
+    setAbilityWorkspaceReadOnly(true, verNum, latestVer);
+
+    updateJSONPreview();
+    if (wsTitle && window.CreatorController) wsTitle.innerText = `⚡ Viewing Ability (v${verNum} Snapshot)`;
+    if (window.CreatorController) window.CreatorController.clearDirty();
+    if (selectEl) selectEl.value = String(verNum);
+}
+
+export function loadAbility(id) {
+    const ab = StudioState.allAbilities.find(a => a.abilityId === id);
+    if (!ab) return;
+
+    const latestVer = Number(ab.version) || 1;
+    StudioState.currentEditingId = ab.abilityId;
+    StudioState.latestVersion = latestVer;
+    StudioState.viewingVersion = latestVer;
+    StudioState.isReadOnlyVersion = false;
+
+    if (!window.CreatorController) {
+        window.location.hash = id;
+        const headingEl = document.getElementById('form-heading');
+        if (headingEl) headingEl.innerText = `⚡ Edit: ${getEditorDisplayName(ab)}`;
+    }
+
+    const topbar = document.getElementById('global-topbar') || document.getElementById('studio-topbar');
+    if (topbar) topbar.showButtons(true);
+
+    populateAbilityFormFields(ab);
 
     if (typeof window.renderLogicTrees === 'function') window.renderLogicTrees();
     if (typeof window.renderEffects === 'function') window.renderEffects();
     if (typeof window.updateTargetingUI === 'function') window.updateTargetingUI();
+    setAbilityWorkspaceReadOnly(false, latestVer, latestVer);
+
     updateJSONPreview();
     renderAssociatedCards();
+    refreshAbilityVersionDropdownOptions(ab.abilityId, latestVer, latestVer);
 }
 
 export function getAssociatedCards() {
@@ -698,9 +1052,23 @@ export function getAssociatedCards() {
 
 export function getAbilityTestTarget(ability) {
     const testUnit = getAssociatedCards().find(card => card.type === 'unit');
-    return testUnit
-        ? { item: testUnit, type: 'card' }
-        : { item: ability, type: 'ability' };
+    if (testUnit) {
+        // When testing a historical read-only ability snapshot, inject that exact snapshot onto a clone of the test unit
+        if (StudioState.isReadOnlyVersion) {
+            const clonedUnit = JSON.parse(JSON.stringify(testUnit));
+            clonedUnit.abilities = (clonedUnit.abilities || []).map(a => {
+                const aId = typeof a === 'string' ? a : (a.abilityId || a.id);
+                if (aId === ability.abilityId) {
+                    const hyd = hydrateAbility({ abilityId: aId, paramX: a.paramX ?? null, isSelectable: !!a.isSelectable }, [ability, ...StudioState.allAbilities]);
+                    return hyd || ability;
+                }
+                return a;
+            });
+            return { item: clonedUnit, type: 'card' };
+        }
+        return { item: testUnit, type: 'card' };
+    }
+    return { item: ability, type: 'ability' };
 }
 
 export function renderAssociatedCards() {
@@ -728,8 +1096,8 @@ export function renderAssociatedCards() {
         const json = encodeURIComponent(JSON.stringify(c)).replace(/'/g, "%27");
         const matchedTribe = StudioState.customTribesList?.find(t => t.id === c.tribe || t.name === c.tribe);
         const tribeName = matchedTribe ? matchedTribe.name : (c.tribe || 'Generic');
-
         const linkHref = window.CreatorController ? `#${c.id}` : `cards.html#${c.id}`;
+        const verLabel = `v${c.version || 1}`;
 
         return `
         <div oncontextmenu="event.preventDefault(); window.inspectCard('${json}')" title="Right-click to inspect ${escapeEditorHtml(getEditorDisplayName(c))}" class="py-1.5 px-2 bg-slate-900/60 border border-slate-700/50 rounded-lg text-xs flex justify-between items-center transition-all group cursor-context-menu hover:border-sky-500/50 overflow-hidden">
@@ -737,11 +1105,11 @@ export function renderAssociatedCards() {
                 <span class="w-4 h-4 rounded bg-amber-500 text-black font-extrabold flex items-center justify-center text-[8px] shrink-0 shadow">${c.cost || 0}</span>
                 <div class="flex flex-col truncate flex-1 min-w-0">
                     <span class="font-bold text-sky-300 truncate group-hover:text-white transition-colors text-[11px] leading-tight">${escapeEditorHtml(getEditorDisplayName(c))}</span>
-                    <span class="text-[9px] text-slate-400 capitalize truncate leading-tight">${tribeName} • ${c.type || 'Unit'}</span>
+                    <span class="text-[9px] text-slate-400 capitalize truncate leading-tight">${tribeName} • ${c.type || 'Unit'} • ${verLabel}</span>
                 </div>
             </div>
             <div class="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
-                <button type="button" onclick="window.testAssociatedCard('${c.id}')" title="Test this card" class="text-slate-500 hover:text-purple-400 transition p-1">
+                <button type="button" data-allow-readonly="true" onclick="window.testAssociatedCard('${c.id}')" title="Test this card" class="text-slate-500 hover:text-purple-400 transition p-1">
                     🧪
                 </button>
                 <a href="${linkHref}" title="Edit ${escapeEditorHtml(getEditorDisplayName(c))}" class="text-slate-500 hover:text-sky-400 transition p-1">
@@ -749,7 +1117,8 @@ export function renderAssociatedCards() {
                 </a>
             </div>
         </div>
-    `}).join('');
+    `;
+    }).join('');
 }
 
 export function updateGlobalCard(updatedCard) {
@@ -797,7 +1166,8 @@ export async function initCardAssigner() {
     usagePanel.appendChild(container);
 
     const customCards = await fetchCustomCards();
-    const allCards = [...CARD_CATALOG, ...customCards];
+    const customIds = new Set(customCards.map(c => c.id));
+    const allCards = [...CARD_CATALOG.filter(c => !customIds.has(c.id)), ...customCards];
     const datalist = document.getElementById('assign-card-options');
 
     allCards.forEach(c => {
@@ -809,10 +1179,16 @@ export async function initCardAssigner() {
 
     const input = document.getElementById('assign-card-input');
     input.addEventListener('change', async (e) => {
+        if (StudioState.isReadOnlyVersion) {
+            showToast('Switch to the latest ability version before assigning to a card.', 'warning');
+            input.value = '';
+            return;
+        }
+
         const val = e.target.value.toLowerCase();
         const match = allCards.find(c => (c.name || '').toLowerCase() === val);
 
-        let loadId = StudioState.activeAssignerId || window.location.hash.replace('#', '').replace('ability_', '');
+        let loadId = StudioState.activeAssignerId || window.location.hash.replace('#', '');
         if (window.CreatorController) loadId = StudioState.currentEditingId;
 
         if (!loadId) {
@@ -833,9 +1209,21 @@ export async function initCardAssigner() {
                 const fullAb = abs.find(a => a.abilityId === loadId);
 
                 if (fullAb) {
-                    match.abilities.push({ abilityId: fullAb.abilityId, paramX: null });
-                    await saveCardToCatalog(match);
-                    showToast(`Ability assigned to ${match.name}!`, 'success');
+                    const prevCardSnap = JSON.parse(JSON.stringify(match));
+                    match.abilities.push({
+                        abilityId: fullAb.abilityId,
+                        abilityVersion: Number(fullAb.version) || 1,
+                        paramX: null,
+                        isSelectable: false
+                    });
+                    match.version = (Number(match.version) || 1) + 1;
+                    match.updatedAt = Date.now();
+
+                    await saveCardToCatalog(match, {
+                        previousSnapshot: prevCardSnap,
+                        abilityRegistry: abs
+                    });
+                    showToast(`Ability assigned to ${match.name} (now v${match.version})!`, 'success');
 
                     updateGlobalCard(match);
                     loadAbility(loadId);
@@ -854,12 +1242,19 @@ export async function initCardAssigner() {
     });
 }
 
+window.updateAbilityRequiresX = (checked) => {
+    if (StudioState.isReadOnlyVersion) return;
+    StudioState.requiresX = !!checked;
+    updateJSONPreview();
+};
+
 window.inspectCard = (cardJson) => {
     openInspectionModal(JSON.parse(decodeURIComponent(cardJson)), StudioState.allAbilities);
 };
 
 // Bind window functions
 window.loadAbility = loadAbility;
+window.switchAbilityVersion = switchAbilityVersion;
 window.copyJSONPreview = copyJSONPreview;
 window.testAssociatedCard = testAssociatedCard;
 window.updateGlobalCard = updateGlobalCard;

@@ -431,6 +431,7 @@ function injectDebugCards(state, sandboxData) {
     state.players.player1.hand.push(instantiateEntity(butcherCard, abilities, state, 'player1'));
     state.players.player1.hand.push(instantiateEntity(butcherCard, abilities, state, 'player1'));
     state.players.player1.hand.push(instantiateEntity(butcherCard, abilities, state, 'player1'));
+    state.players.player1.hand.push(instantiateEntity(butcherCard, abilities, state, 'player1'));
 
     const riseAndServeCard = getCatalogItem(cards, 'Rise and Serve', FALLBACK_DUMMY);
     state.players.player1.hand.push(instantiateEntity(riseAndServeCard, abilities, state, 'player1'));

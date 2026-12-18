@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Henchies 2 - Match Statistics & Balance Analytics</title>
+  <style>html { visibility: hidden; }</style>
+  <script src="src/local_session.js"></script>
+  <script type="module" src="src/auth_guard.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #0f172a; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 9999px; }
+    .glass-panel {
+      background: rgba(15, 23, 42, 0.85);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+  </style>
+  <link rel="stylesheet" href="components/styles.css">
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col font-sans select-none overflow-x-hidden">
+
+  <!-- Toast Container Top Center -->
+  <div id="toast-container" class="fixed top-20 left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 pointer-events-none max-w-md w-full px-4 items-center"></div>
+
+  <!-- Global Header Navigation -->
+  <main-nav active-page="statistics" subtitle="Match Telemetry & Balance Analytics"></main-nav>
+
+  <!-- Main Analytics Content -->
+  <main class="flex-1 max-w-[1650px] w-full mx-auto p-3 sm:p-4 flex flex-col gap-4">
+
+    <!-- QUERY & FILTER BAR -->
+    <section class="glass-panel rounded-2xl p-4 border border-slate-800 shadow-2xl flex flex-col gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
+        <div class="flex items-center gap-2.5">
+          <span class="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-400 flex items-center justify-center text-base font-black shadow-inner">📊</span>
+          <div>
+            <h1 class="text-base sm:text-lg font-black text-amber-400 uppercase tracking-wider leading-tight">Balance & Telemetry Reports</h1>
+            <p class="text-[11px] text-slate-400">Analyze version-pinned original 41-card decks, win rate per copy (1x–4x), ability versions, and Avatar matchups.</p>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <span id="demo-mode-badge" class="hidden px-2.5 py-1 rounded-lg bg-fuchsia-950/80 border border-fuchsia-500/50 text-fuchsia-300 text-[10px] font-black uppercase tracking-wider">
+            🧪 Viewing Simulated Sample Data
+          </span>
+          <button id="btn-toggle-demo" type="button" class="bg-slate-800 hover:bg-slate-700 text-fuchsia-300 border border-slate-700 hover:border-fuchsia-500/40 font-bold text-xs px-3 py-1.5 rounded-lg transition">
+            🧪 Sample Data
+          </button>
+          <button id="btn-export-csv" type="button" class="bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 font-bold text-xs px-3 py-1.5 rounded-lg transition">
+            📥 Export CSV
+          </button>
+          <button id="btn-run-query" type="button" class="bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs px-4 py-1.5 rounded-lg shadow-lg transition uppercase tracking-wider">
+            🔄 Run Report
+          </button>
+        </div>
+      </div>
+
+      <!-- Filter Controls Grid -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-end">
+        <!-- Pushdown Card / Ability Filter -->
+        <div class="flex flex-col gap-1 lg:col-span-2">
+          <label class="text-[10px] font-black text-slate-400 uppercase tracking-wider">Focus Card or Ability (Optional Server Filter)</label>
+          <div class="flex gap-1.5">
+            <input type="text" id="query-focus-input" list="query-focus-options" placeholder="All Cards & Abilities (Full Meta Scan)..." class="bg-slate-900 border border-slate-700 text-xs px-2.5 py-1.5 rounded-lg text-amber-300 font-bold flex-1 min-w-0 focus:outline-none focus:border-amber-500" />
+            <datalist id="query-focus-options"></datalist>
+            <button id="btn-clear-focus" type="button" title="Clear Focus Filter" class="bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white px-2.5 py-1.5 rounded-lg border border-slate-700 text-xs font-bold">✕</button>
+          </div>
+        </div>
+
+        <!-- Time Window -->
+        <div class="flex flex-col gap-1">
+          <label class="text-[10px] font-black text-slate-400 uppercase tracking-wider">Time Window</label>
+          <select id="query-timeframe" class="bg-slate-900 border border-slate-700 text-xs px-2.5 py-1.5 rounded-lg text-slate-200 font-bold focus:outline-none focus:border-amber-500">
+            <option value="ALL">All Time</option>
+            <option value="24H">Last 24 Hours</option>
+            <option value="7D">Last 7 Days</option>
+            <option value="30D">Last 30 Days</option>
+            <option value="90D">Last 90 Days</option>
+          </select>
+        </div>
+
+        <!-- Queue Type -->
+        <div class="flex flex-col gap-1">
+          <label class="text-[10px] font-black text-slate-400 uppercase tracking-wider">Queue Mode</label>
+          <select id="query-queue" class="bg-slate-900 border border-slate-700 text-xs px-2.5 py-1.5 rounded-lg text-slate-200 font-bold focus:outline-none focus:border-amber-500">
+            <option value="ALL">All PvP Queues</option>
+            <option value="open_queue">Open Queue Only</option>
+            <option value="direct_invite">Direct Invite Only</option>
+            <option value="self_play">Self-Play (AI vs AI) Only</option>
+            <option value="ai">Player vs AI Only</option>
+            <option value="WITH_AI">All Queues (PvP + AI + Self-Play)</option>
+          </select>
+        </div>
+
+        <!-- Minimum Sample Size -->
+        <div class="flex flex-col gap-1">
+          <label class="text-[10px] font-black text-slate-400 uppercase tracking-wider">Min Games (Sample N)</label>
+          <select id="query-min-games" class="bg-slate-900 border border-slate-700 text-xs px-2.5 py-1.5 rounded-lg text-sky-300 font-bold focus:outline-none focus:border-amber-500">
+            <option value="1">1+ Games (Show All)</option>
+            <option value="3">3+ Games</option>
+            <option value="5">5+ Games</option>
+            <option value="10">10+ Games</option>
+            <option value="25">25+ Games</option>
+          </select>
+        </div>
+
+        <!-- Max Fetch Cap -->
+        <div class="flex flex-col gap-1">
+          <label class="text-[10px] font-black text-slate-400 uppercase tracking-wider">Match Sample Cap</label>
+          <select id="query-limit" class="bg-slate-900 border border-slate-700 text-xs px-2.5 py-1.5 rounded-lg text-slate-200 font-bold focus:outline-none focus:border-amber-500">
+            <option value="250">Latest 250 Matches</option>
+            <option value="500">Latest 500 Matches</option>
+            <option value="1000" selected>Latest 1,000 Matches</option>
+            <option value="2500">Latest 2,500 Matches</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Contextual AI Settings Filter Bar (Shown only when an AI / Self-Play Queue Mode is selected) -->
+      <div id="ai-filters-row" class="hidden flex-wrap items-center gap-3 px-3 py-2 rounded-xl bg-indigo-950/40 border border-indigo-500/30">
+        <span class="text-[10px] font-black text-indigo-300 uppercase tracking-wider">🤖 AI Settings Filter:</span>
+        <div class="flex items-center gap-1.5">
+          <label for="query-ai-difficulty" class="text-[10px] font-bold text-slate-400 uppercase">Difficulty</label>
+          <select id="query-ai-difficulty" class="bg-slate-900 border border-indigo-800/70 text-xs px-2.5 py-1 rounded-lg text-indigo-200 font-bold focus:outline-none focus:border-amber-500">
+            <option value="ALL">All Difficulties</option>
+            <option value="EASY">Easy</option>
+            <option value="MEDIUM">Medium</option>
+            <option value="HARD">Hard</option>
+            <option value="UNFAIR">Unfair</option>
+          </select>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <label for="query-ai-profile" class="text-[10px] font-bold text-slate-400 uppercase">Profile</label>
+          <select id="query-ai-profile" class="bg-slate-900 border border-indigo-800/70 text-xs px-2.5 py-1 rounded-lg text-indigo-200 font-bold focus:outline-none focus:border-amber-500">
+            <option value="ALL">All Profiles</option>
+            <option value="BALANCED">Balanced</option>
+            <option value="AGGRO">Aggro</option>
+            <option value="CONTROL">Control</option>
+          </select>
+        </div>
+        <span class="text-[10px] text-slate-400 italic ml-auto">Studio sandbox test matches are always excluded.</span>
+      </div>
+
+      <!-- Hygiene Checkboxes & Table Filters -->
+      <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+        <div class="flex flex-wrap items-center gap-4">
+          <label class="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-300" title="Excludes matches where both players included the same card@version so win rates aren't pulled toward 50%">
+            <input type="checkbox" id="chk-exclude-mirrors" checked class="accent-amber-500 w-3.5 h-3.5 rounded" />
+            <span>Exclude Mirror Matches from WR%</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-300" title="Filters out AI games, async timeouts, and <2 turn non-games">
+            <input type="checkbox" id="chk-balance-valid" checked class="accent-emerald-500 w-3.5 h-3.5 rounded" />
+            <span>Balance-Valid Matches Only (<code class="text-[10px] text-emerald-400">Turns ≥ 2</code>, No Timeouts)</span>
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-300" title="Roll up all versions of a card into a single row instead of isolating @v1, @v2, etc.">
+            <input type="checkbox" id="chk-rollup-versions" class="accent-sky-500 w-3.5 h-3.5 rounded" />
+            <span>Roll Up Versions by Card ID</span>
+          </label>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <input type="text" id="table-search" placeholder="🔍 Filter results by name/ID..." class="bg-slate-900 border border-slate-700 text-xs px-2.5 py-1 rounded-lg text-amber-300 font-bold focus:outline-none focus:border-amber-500 w-48" />
+          <select id="table-tribe-filter" class="bg-slate-900 border border-slate-700 text-xs px-2 py-1 rounded-lg text-amber-300 font-bold focus:outline-none">
+            <option value="ALL">All Tribes</option>
+          </select>
+          <select id="table-type-filter" class="bg-slate-900 border border-slate-700 text-xs px-2 py-1 rounded-lg text-slate-300 font-bold focus:outline-none">
+            <option value="NON_AVATAR">Standard Cards (40-Card Deck)</option>
+            <option value="ALL">All Cards (Incl. Avatars)</option>
+            <option value="avatar">Avatars Only</option>
+            <option value="unit">Units</option>
+            <option value="spell">Spells</option>
+            <option value="equipment">Equipment</option>
+            <option value="artifact">Artifacts</option>
+            <option value="boon">Boons</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <!-- KPI SUMMARY STRIP -->
+    <section class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div class="glass-panel rounded-2xl p-3.5 border border-slate-800 flex flex-col justify-between">
+        <span class="text-[10px] font-black text-slate-400 uppercase tracking-wider">Matches Analyzed</span>
+        <div class="flex items-baseline justify-between mt-1">
+          <span id="kpi-matches" class="text-2xl font-black text-white">0</span>
+          <span id="kpi-decks" class="text-[11px] font-bold text-slate-400">0 Deck Snapshots</span>
+        </div>
+        <div id="kpi-date-span" class="text-[10px] text-slate-500 mt-1 truncate">No matches loaded</div>
+      </div>
+
+      <div class="glass-panel rounded-2xl p-3.5 border border-slate-800 flex flex-col justify-between">
+        <span class="text-[10px] font-black text-slate-400 uppercase tracking-wider">1st Player Advantage (Play / Draw)</span>
+        <div class="flex items-baseline justify-between mt-1">
+          <span id="kpi-first-wr" class="text-2xl font-black text-amber-400">—</span>
+          <span id="kpi-second-wr" class="text-[11px] font-bold text-sky-400">2nd: —</span>
+        </div>
+        <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden mt-1.5 flex">
+          <div id="kpi-first-bar" class="bg-amber-400 h-full transition-all duration-300" style="width: 50%"></div>
+          <div id="kpi-second-bar" class="bg-sky-500 h-full transition-all duration-300" style="width: 50%"></div>
+        </div>
+      </div>
+
+      <div class="glass-panel rounded-2xl p-3.5 border border-slate-800 flex flex-col justify-between">
+        <span class="text-[10px] font-black text-slate-400 uppercase tracking-wider">Match Pacing</span>
+        <div class="flex items-baseline justify-between mt-1">
+          <span id="kpi-avg-turns" class="text-2xl font-black text-emerald-400">—</span>
+          <span id="kpi-avg-duration" class="text-[11px] font-bold text-slate-400">Avg Duration: —</span>
+        </div>
+        <div id="kpi-median-turns" class="text-[10px] text-slate-500 mt-1">Median length: — turns</div>
+      </div>
+
+      <div class="glass-panel rounded-2xl p-3.5 border border-slate-800 flex flex-col justify-between">
+        <span class="text-[10px] font-black text-slate-400 uppercase tracking-wider">End Reasons</span>
+        <div class="flex items-baseline justify-between mt-1">
+          <span id="kpi-defeat-rate" class="text-2xl font-black text-indigo-300">—</span>
+          <span id="kpi-forfeit-rate" class="text-[11px] font-bold text-rose-400">Forfeit: —</span>
+        </div>
+        <div id="kpi-end-breakdown" class="text-[10px] text-slate-500 mt-1 truncate">Defeat: 0 • Forfeit: 0</div>
+      </div>
+    </section>
+
+    <!-- REPORT TABS -->
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-1">
+      <div class="flex flex-wrap gap-1.5" id="report-tabs">
+        <button type="button" data-tab="cards" class="report-tab-btn px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition bg-amber-500 text-black shadow">
+          🎴 Card Win Rate & Per-Copy (1x–4x)
+        </button>
+        <button type="button" data-tab="versions" class="report-tab-btn px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition bg-slate-900 text-slate-400 hover:text-white border border-slate-800">
+          🕓 Version Patch Diffs
+        </button>
+        <button type="button" data-tab="abilities" class="report-tab-btn px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition bg-slate-900 text-slate-400 hover:text-white border border-slate-800">
+          ⚡ Ability Versions
+        </button>
+        <button type="button" data-tab="avatars" class="report-tab-btn px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition bg-slate-900 text-slate-400 hover:text-white border border-slate-800">
+          👑 Avatar Matchup Matrix
+        </button>
+        <button type="button" data-tab="synergy" class="report-tab-btn px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition bg-slate-900 text-slate-400 hover:text-white border border-slate-800">
+          🔗 Card Synergies & Ledger
+        </button>
+      </div>
+
+      <div class="flex items-center gap-2 text-[11px] text-slate-400">
+        <span>Sort:</span>
+        <select id="report-sort" class="bg-slate-900 border border-slate-700 text-xs px-2.5 py-1 rounded-lg text-sky-300 font-bold focus:outline-none">
+          <option value="wr_desc">Win Rate (High → Low)</option>
+          <option value="wr_asc">Win Rate (Low → High)</option>
+          <option value="games_desc" selected>Sample Size (Most Played)</option>
+          <option value="inc_desc">Inclusion % (Meta Share)</option>
+          <option value="name_asc">Name (A → Z)</option>
+        </select>
+      </div>
+    </div>
+
+    <!-- REPORT VIEWPORT -->
+    <section id="report-viewport" class="glass-panel rounded-2xl p-4 border border-slate-800 shadow-2xl min-h-[420px] flex flex-col">
+      <div class="text-xs text-slate-400 italic p-8 text-center">Loading catalog and match telemetry...</div>
+    </section>
+
+  </main>
+
+  <!-- Version Mechanical Diff Modal -->
+  <div id="version-diff-modal" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm hidden items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl max-w-3xl w-full max-h-[88vh] flex flex-col">
+      <div class="flex justify-between items-center p-4 border-b border-slate-800">
+        <div>
+          <h3 id="diff-modal-title" class="text-base font-black text-amber-400 uppercase tracking-wider">Version Snapshot Diff</h3>
+          <p id="diff-modal-subtitle" class="text-[11px] text-slate-400">Comparing immutable Firestore version snapshots</p>
+        </div>
+        <button id="btn-close-diff-modal" type="button" class="text-slate-400 hover:text-white font-bold text-xl px-2">&times;</button>
+      </div>
+      <div id="diff-modal-body" class="p-4 overflow-y-auto flex-1 flex flex-col gap-3 text-xs"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/statistics/statistics_controller.js"></script>
+</body>
+</html>

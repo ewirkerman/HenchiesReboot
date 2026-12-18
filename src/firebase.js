@@ -1,7 +1,8 @@
 /**
  * Henchies 2 Firebase Persistence & Multiplayer Sync Module
  * Includes Firestore real-time snapshot sync + LocalStorage fallback for seamless local/offline testing.
- * Updated to include Anonymous Authentication to pass Firestore security rules.
+ * Updated to include Anonymous Authentication to pass Firestore security rules,
+ * immutable version snapshots for Cards and Abilities, and end-of-game Match Records.
  */
 
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js';
@@ -17,6 +18,7 @@ import {
 // NEW: Imported getToken and onMessage for profile.js notification refactor
 import { getMessaging, getToken, onMessage } from 'https://www.gstatic.com/firebasejs/10.8.0/firebase-messaging.js';
 import { normalizeGameRoom, removeUndefinedFields } from './firestore_utils.js';
+import { captureInitialDecksSnapshot, buildMatchRecord, parseGameState, isSandboxMatch } from './match_records.js';
 
 // Default Firebase Configuration
 const firebaseConfig = {
@@ -107,12 +109,56 @@ const isReadyForDB = () => {
 // GAME ROOM & MULTIPLAYER SYNC API
 // ---------------------------------------------------------------------------
 
+// Tracks gameIds already recorded in this client session to avoid redundant transactions
+const recordedMatchSessionSet = new Set();
+
+/**
+ * Inspects a game state or action payload to detect whether the match has reached completion.
+ */
+function detectMatchCompletion(actionPayload, parsedState) {
+    if (actionPayload?.type === 'FORFEIT') {
+        const forfeitingSlot = actionPayload.playerId;
+        const winner = forfeitingSlot === 'player1'
+            ? 'player2'
+            : (forfeitingSlot === 'player2' ? 'player1' : null);
+        return { isFinished: true, endReason: 'forfeit', winner };
+    }
+    if (
+        parsedState?.status === 'finished' ||
+        parsedState?.gameOver === true ||
+        Boolean(parsedState?.winner || parsedState?.winnerId || parsedState?.winnerSlot) ||
+        actionPayload?.status === 'finished' ||
+        actionPayload?.gameOver === true
+    ) {
+        return {
+            isFinished: true,
+            endReason: parsedState?.endReason || actionPayload?.endReason || null,
+            winner: parsedState?.winner || parsedState?.winnerId || actionPayload?.winner || null
+        };
+    }
+    return { isFinished: false };
+}
+
 export async function createGameRoom(gameId, state) {
     const currentUid = auth?.currentUser?.uid;
+    const now = Date.now();
+    const isAiMatch = Boolean(state.players?.player1?.isAI || state.players?.player2?.isAI);
+    const initialDecks = captureInitialDecksSnapshot(
+        state,
+        memoryCache.cards || [],
+        memoryCache.abilities || []
+    );
+
     const payload = removeUndefinedFields({
         gameId,
         status: state.status,
-        isOpen: true,
+        isOpen: isAiMatch ? false : true,
+        isAI: isAiMatch,
+        queueType: state.queueType || (isAiMatch ? 'ai' : 'open_queue'),
+        engineVersion: state.engineVersion || '1.0.0',
+        firstPlayerSlot: state.firstPlayerId || state.activePlayerId || 'player1',
+        startedAt: state.startedAt || now,
+        initialDecks,
         participants: [state.players.player1.name],
         participantUids: currentUid ? [currentUid] : [],
         playerUids: currentUid ? { player1: currentUid } : {},
@@ -128,7 +174,7 @@ export async function createGameRoom(gameId, state) {
         turn_start_state: state.turn_start_state || JSON.stringify(state),
         action_log: state.action_log || [],
         history_log: state.history_log || [],
-        updatedAt: Date.now()
+        updatedAt: now
     });
 
     // Bypass Firebase completely for Sandbox test rooms
@@ -169,13 +215,16 @@ export async function createGameRoom(gameId, state) {
 export async function pushActionToLog(gameId, actionPayload, updatedTurnStartState, currentHistoryLog) {
     console.log(`[DIAGNOSTIC] pushActionToLog triggered for room ${gameId}. Action type:`, actionPayload?.type);
     const currentUid = auth?.currentUser?.uid;
+    const parsedState = parseGameState(updatedTurnStartState);
+    const completionCheck = detectMatchCompletion(actionPayload, parsedState);
+
     if (gameId.startsWith('TEST_')) {
         const existing = localStorage.getItem(`henchies_game_${gameId}`);
         if (existing) {
             const data = JSON.parse(existing);
 
-            // Fix: Reset the log array at the start of a new turn to prevent infinite scaling
-            if (actionPayload.type === 'END_TURN' || actionPayload.type === 'PLAYER_JOINED') {
+            // Fix: Reset the log array at the start of a new turn or state checkpoint to prevent infinite scaling
+            if (actionPayload.type === 'END_TURN' || actionPayload.type === 'PLAYER_JOINED' || Boolean(updatedTurnStartState)) {
                 data.action_log = [actionPayload];
             } else {
                 if (!data.action_log) data.action_log = [];
@@ -184,6 +233,10 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
 
             if (currentHistoryLog) data.history_log = currentHistoryLog;
             if (updatedTurnStartState) data.turn_start_state = updatedTurnStartState;
+            if (parsedState?.turnNumber) data.turnNumber = parsedState.turnNumber;
+            if (parsedState?.activePlayerId) data.activePlayerId = parsedState.activePlayerId;
+            if (parsedState?.turnPhase) data.turnPhase = parsedState.turnPhase;
+
             if (actionPayload.type === 'PLAYER_JOINED') {
                 data.isOpen = false;
                 if (!data.participants) data.participants = [];
@@ -194,9 +247,17 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
                     if (!data.playerUids) data.playerUids = {};
                     data.playerUids.player2 = currentUid;
                 }
+                if (parsedState) {
+                    const joinedSnap = captureInitialDecksSnapshot(parsedState, memoryCache.cards || [], memoryCache.abilities || []);
+                    data.initialDecks = { ...(data.initialDecks || {}), ...joinedSnap };
+                }
+            }
+            if (completionCheck.isFinished) {
+                data.status = 'finished';
+                data.endedAt = Date.now();
+                if (completionCheck.winner) data.winner = completionCheck.winner;
             }
             if (actionPayload.type === 'FORFEIT') {
-                data.status = 'finished';
                 if (actionPayload.playerName) {
                     if (!Array.isArray(data.viewedCompletedBy)) data.viewedCompletedBy = [];
                     if (!data.viewedCompletedBy.includes(actionPayload.playerName)) {
@@ -213,6 +274,25 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
             data.updatedAt = Date.now();
             localStorage.setItem(`henchies_game_${gameId}`, JSON.stringify(data));
             window.dispatchEvent(new CustomEvent('henchies_local_game_update', { detail: data }));
+
+            // Persist legacy local Player-vs-AI (TEST_AI_) completion to Firestore while keeping TEST_ sandboxes excluded
+            if (
+                gameId.startsWith('TEST_AI_') &&
+                !isSandboxMatch(gameId, parsedState, data) &&
+                completionCheck.isFinished &&
+                parsedState
+            ) {
+                recordCompletedMatch(gameId, {
+                    roomData: data,
+                    finalState: parsedState,
+                    actionLog: [actionPayload],
+                    completionMeta: {
+                        endedAt: data.endedAt || Date.now(),
+                        winner: completionCheck.winner || undefined,
+                        endReason: completionCheck.endReason || undefined
+                    }
+                }).catch(err => console.warn('[MATCH-RECORDS] Non-fatal error saving AI match record:', err));
+            }
         }
         return;
     }
@@ -229,14 +309,18 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
     }
 
     try {
+        const now = Date.now();
         const firestoreActionPayload = removeUndefinedFields(actionPayload);
         const updateData = {
-            updatedAt: Date.now()
+            updatedAt: now
         };
         if (currentUid) updateData.participantUids = arrayUnion(currentUid);
+        if (parsedState?.turnNumber) updateData.turnNumber = parsedState.turnNumber;
+        if (parsedState?.activePlayerId) updateData.activePlayerId = parsedState.activePlayerId;
+        if (parsedState?.turnPhase) updateData.turnPhase = parsedState.turnPhase;
 
-        // Fix: Reset the log array at the start of a new turn in Firebase
-        if (firestoreActionPayload.type === 'END_TURN' || firestoreActionPayload.type === 'PLAYER_JOINED') {
+        // Fix: Reset the log array at the start of a new turn or state checkpoint in Firebase
+        if (firestoreActionPayload.type === 'END_TURN' || firestoreActionPayload.type === 'PLAYER_JOINED' || Boolean(updatedTurnStartState)) {
             updateData.action_log = [firestoreActionPayload];
         } else {
             updateData.action_log = arrayUnion(firestoreActionPayload);
@@ -252,10 +336,28 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
             }
             if (firestoreActionPayload.playerName !== undefined) {
                 updateData.participants = arrayUnion(firestoreActionPayload.playerName);
+                updateData.players = { player2Name: firestoreActionPayload.playerName };
+            }
+            if (parsedState) {
+                const joinedSnap = captureInitialDecksSnapshot(
+                    parsedState,
+                    memoryCache.cards || [],
+                    memoryCache.abilities || []
+                );
+                if (joinedSnap.player2) {
+                    updateData.initialDecks = { player2: joinedSnap.player2 };
+                }
             }
         }
-        if (firestoreActionPayload.type === 'FORFEIT') {
+
+        if (completionCheck.isFinished) {
             updateData.status = 'finished';
+            updateData.endedAt = now;
+            if (completionCheck.winner) updateData.winner = completionCheck.winner;
+            if (completionCheck.endReason) updateData.endReason = completionCheck.endReason;
+        }
+
+        if (firestoreActionPayload.type === 'FORFEIT') {
             // The player who forfeited already knows the match ended; keep it visible for their opponent
             if (firestoreActionPayload.playerName) {
                 updateData.viewedCompletedBy = arrayUnion(firestoreActionPayload.playerName);
@@ -272,6 +374,26 @@ export async function pushActionToLog(gameId, actionPayload, updatedTurnStartSta
         await Promise.race([writePromise, timeoutPromise]);
 
         console.log(`[DIAGNOSTIC] Successfully wrote action to Firestore!`);
+
+        // Automatically persist immutable match_records/{gameId} when the game concludes
+        if (completionCheck.isFinished) {
+            recordCompletedMatch(gameId, {
+                finalState: parsedState,
+                actionLog: [firestoreActionPayload],
+                completionMeta: {
+                    endedAt: now,
+                    winner: completionCheck.winner || undefined,
+                    endReason: completionCheck.endReason || undefined,
+                    ...(firestoreActionPayload.type === 'FORFEIT'
+                        ? {
+                            forfeitingUid: currentUid || undefined,
+                            forfeitingName: firestoreActionPayload.playerName || undefined,
+                            forfeitingSlot: firestoreActionPayload.playerId || undefined
+                        }
+                        : {})
+                }
+            }).catch(err => console.warn('[MATCH-RECORDS] Non-fatal error saving match record on action:', err));
+        }
     } catch (e) {
         console.error("[DIAGNOSTIC] pushActionToLog failed or timed out:", e);
         window.dispatchEvent(new CustomEvent('henchies_toast', {
@@ -295,7 +417,13 @@ export async function markCompletedGameViewed(gameId, username, completionMeta =
         if (completionMeta.winner) {
             updateData.winner = completionMeta.winner;
         }
+        if (completionMeta.endReason) {
+            updateData.endReason = completionMeta.endReason;
+        }
         await setDoc(doc(db, "games", gameId), updateData, { merge: true });
+
+        // Ensure immutable match_records/{gameId} exists even if match completion was detected client-side
+        await recordCompletedMatch(gameId, { completionMeta });
         return true;
     } catch (e) {
         console.error("[FIREBASE] Failed to mark completed game as viewed:", e);
@@ -303,21 +431,304 @@ export async function markCompletedGameViewed(gameId, username, completionMeta =
     }
 }
 
+/**
+ * Builds and persists an immutable `match_records/{gameId}` analytics document.
+ * Strictly blocks Studio sandbox matches (`TEST_*` other than `TEST_AI_*` and `PassAI` games).
+ * Safe and idempotent across multiple async clients via Firestore transactions.
+ */
+export async function recordCompletedMatch(gameId, options = {}) {
+    if (!gameId) return null;
+
+    const {
+        roomData = null,
+        finalState = null,
+        actionLog = null,
+        completionMeta = {}
+    } = options;
+
+    // Never record Studio / Deckbuilder sandbox test matches
+    if (isSandboxMatch(gameId, finalState, roomData)) {
+        return null;
+    }
+
+    if (recordedMatchSessionSet.has(gameId)) {
+        return null;
+    }
+
+    // Ensure card & ability caches are hydrated so fallback version numbers resolve cleanly
+    const [catalogCards, catalogAbilities] = await Promise.all([
+        memoryCache.cards ? Promise.resolve(memoryCache.cards) : fetchCustomCards(),
+        memoryCache.abilities ? Promise.resolve(memoryCache.abilities) : fetchCustomAbilities()
+    ]);
+
+    const isLocalAiRoom = gameId.startsWith('TEST_AI_');
+
+    if (await isReadyForDB()) {
+        try {
+            const matchRecordRef = doc(db, "match_records", gameId);
+
+            let resolvedRoomData = roomData;
+            if (isLocalAiRoom) {
+                if (!resolvedRoomData) {
+                    resolvedRoomData = JSON.parse(localStorage.getItem(`henchies_game_${gameId}`) || 'null');
+                }
+                if (!resolvedRoomData) return null;
+            } else {
+                const gameRef = doc(db, "games", gameId);
+                if (!resolvedRoomData) {
+                    const roomSnap = await getDoc(gameRef);
+                    if (!roomSnap.exists()) return null;
+                    resolvedRoomData = roomSnap.data();
+                }
+            }
+
+            if (isSandboxMatch(gameId, finalState, resolvedRoomData)) {
+                return null;
+            }
+
+            if (resolvedRoomData.matchRecordSavedAt) {
+                recordedMatchSessionSet.add(gameId);
+                return null;
+            }
+
+            const record = buildMatchRecord({
+                gameId,
+                roomData: resolvedRoomData,
+                finalState,
+                actionLog,
+                completionMeta,
+                catalogCards,
+                catalogAbilities
+            });
+
+            // Skip unjoined lobbies or sandbox matches
+            if (!record) return null;
+
+            await runTransaction(db, async (transaction) => {
+                const existingRecordSnap = await transaction.get(matchRecordRef);
+                if (existingRecordSnap.exists()) return;
+
+                transaction.set(matchRecordRef, record);
+                if (!isLocalAiRoom) {
+                    transaction.set(doc(db, "games", gameId), { matchRecordSavedAt: record.endedAt }, { merge: true });
+                }
+            });
+
+            if (isLocalAiRoom) {
+                try {
+                    const stored = JSON.parse(localStorage.getItem(`henchies_game_${gameId}`) || 'null');
+                    if (stored) {
+                        stored.matchRecordSavedAt = record.endedAt;
+                        localStorage.setItem(`henchies_game_${gameId}`, JSON.stringify(stored));
+                    }
+                } catch (err) { }
+            }
+
+            recordedMatchSessionSet.add(gameId);
+            console.log(`📊 [MATCH-RECORDS] Saved immutable match record for ${gameId}`);
+            return record;
+        } catch (e) {
+            console.warn(`[MATCH-RECORDS] Failed to persist match record for ${gameId} to Firestore:`, e);
+            return null;
+        }
+    }
+
+    // LocalStorage fallback when offline (still strictly excluding sandbox games)
+    try {
+        const localRoom = roomData || JSON.parse(localStorage.getItem(`henchies_game_${gameId}`) || 'null');
+        if (!localRoom || isSandboxMatch(gameId, finalState, localRoom)) return null;
+
+        const record = buildMatchRecord({
+            gameId,
+            roomData: localRoom,
+            finalState,
+            actionLog,
+            completionMeta,
+            catalogCards,
+            catalogAbilities
+        });
+        if (!record) return null;
+
+        const existingRecords = JSON.parse(localStorage.getItem('henchies_match_records') || '[]');
+        if (!existingRecords.some(r => r.gameId === gameId)) {
+            existingRecords.push(record);
+            localStorage.setItem('henchies_match_records', JSON.stringify(existingRecords));
+        }
+        recordedMatchSessionSet.add(gameId);
+        return record;
+    } catch (e) {
+        console.warn('[MATCH-RECORDS] LocalStorage match record fallback failed:', e);
+        return null;
+    }
+}
+
+/**
+ * Directly persists a pre-built `match_records/{gameId}` document (such as
+ * matches completed by the Deckbuilder AI Benchmark worker pool) to Firestore
+ * and the local fallback cache.
+ */
+export async function saveMatchRecordDirect(record) {
+    if (!record || !record.gameId) return false;
+    if (isSandboxMatch(record.gameId, null, record)) return false;
+    if (recordedMatchSessionSet.has(record.gameId)) return true;
+
+    const cleanRecord = removeUndefinedFields(JSON.parse(JSON.stringify(record)));
+
+    if (await isReadyForDB()) {
+        try {
+            await setDoc(doc(db, "match_records", cleanRecord.gameId), cleanRecord);
+            recordedMatchSessionSet.add(cleanRecord.gameId);
+            return true;
+        } catch (e) {
+            console.warn(`[MATCH-RECORDS] Direct Firestore write failed for ${cleanRecord.gameId}, falling back to LocalStorage:`, e);
+        }
+    }
+
+    try {
+        const existingRecords = JSON.parse(localStorage.getItem('henchies_match_records') || '[]');
+        if (!existingRecords.some(r => r.gameId === cleanRecord.gameId)) {
+            existingRecords.push(cleanRecord);
+            localStorage.setItem('henchies_match_records', JSON.stringify(existingRecords));
+        }
+        recordedMatchSessionSet.add(cleanRecord.gameId);
+        return true;
+    } catch (e) {
+        console.warn('[MATCH-RECORDS] LocalStorage direct match record fallback failed:', e);
+        return false;
+    }
+}
+
+/**
+ * Queries `match_records` using indexed flat keys (e.g. non-mirror card version win rates,
+ * win rate per copy count, ability version impact, avatar matchups, or AI profile/difficulty).
+ * Uses a single primary Firestore index constraint and applies secondary filters in memory
+ * so composite indexes are never required for ad-hoc report combinations.
+ */
+export async function fetchMatchRecords(filters = {}) {
+    const {
+        cardVersionKey = null,
+        cardCopyKey = null,
+        abilityVersionKey = null,
+        avatarMatchupKey = null,
+        participantUid = null,
+        queueType = null,
+        includeAI = false,
+        aiDifficulty = null,
+        aiProfile = null,
+        sinceTimestamp = null,
+        untilTimestamp = null,
+        excludeMirrors = true,
+        onlyValidForBalance = true,
+        maxResults = 1000
+    } = filters;
+
+    const matchesSecondaryFilters = (rec) => {
+        if (!rec || isSandboxMatch(rec.gameId, null, rec)) return false;
+        if (onlyValidForBalance && !rec.isValidForBalance) return false;
+        if (!includeAI && rec.isAI) return false;
+        if (queueType && queueType !== 'ALL' && rec.queueType !== queueType) return false;
+        if (aiDifficulty && aiDifficulty !== 'ALL') {
+            const targetDiff = String(aiDifficulty).toUpperCase();
+            const hasDiff = rec.aiDifficulties?.includes(targetDiff) ||
+                rec.players?.player1?.aiDifficulty === targetDiff ||
+                rec.players?.player2?.aiDifficulty === targetDiff;
+            if (!hasDiff) return false;
+        }
+        if (aiProfile && aiProfile !== 'ALL') {
+            const targetProf = String(aiProfile).toUpperCase();
+            const hasProf = rec.aiProfiles?.includes(targetProf) ||
+                rec.players?.player1?.aiProfile === targetProf ||
+                rec.players?.player2?.aiProfile === targetProf;
+            if (!hasProf) return false;
+        }
+        if (sinceTimestamp && (rec.endedAt || 0) < sinceTimestamp) return false;
+        if (untilTimestamp && (rec.endedAt || 0) > untilTimestamp) return false;
+        if (avatarMatchupKey && rec.avatarMatchupKey !== avatarMatchupKey) return false;
+        if (cardCopyKey) {
+            const arr = excludeMirrors ? rec.nonMirrorCardCopyKeys : rec.cardCopyKeys;
+            if (!arr?.includes(cardCopyKey)) return false;
+        }
+        if (cardVersionKey) {
+            const arr = excludeMirrors ? rec.nonMirrorCardVersionKeys : rec.cardVersionKeys;
+            if (!arr?.includes(cardVersionKey)) return false;
+        }
+        if (abilityVersionKey && !rec.abilityVersionKeys?.includes(abilityVersionKey)) return false;
+        if (participantUid && !rec.participantUids?.includes(participantUid)) return false;
+        return true;
+    };
+
+    if (await isReadyForDB()) {
+        try {
+            const constraints = [];
+
+            // Select the single most selective indexed clause so Firestore uses built-in single-field indexes
+            if (cardCopyKey) {
+                const field = excludeMirrors ? 'nonMirrorCardCopyKeys' : 'cardCopyKeys';
+                constraints.push(where(field, 'array-contains', cardCopyKey));
+            } else if (cardVersionKey) {
+                const field = excludeMirrors ? 'nonMirrorCardVersionKeys' : 'cardVersionKeys';
+                constraints.push(where(field, 'array-contains', cardVersionKey));
+            } else if (abilityVersionKey) {
+                constraints.push(where('abilityVersionKeys', 'array-contains', abilityVersionKey));
+            } else if (avatarMatchupKey) {
+                constraints.push(where('avatarMatchupKey', '==', avatarMatchupKey));
+            } else if (participantUid) {
+                constraints.push(where('participantUids', 'array-contains', participantUid));
+            } else if (onlyValidForBalance) {
+                constraints.push(where('isValidForBalance', '==', true));
+            } else if (queueType && queueType !== 'ALL') {
+                constraints.push(where('queueType', '==', queueType));
+            }
+
+            if (maxResults > 0) {
+                // Over-fetch slightly when secondary in-memory filters are active
+                const fetchCap = (sinceTimestamp || untilTimestamp || (queueType && queueType !== 'ALL'))
+                    ? Math.min(maxResults * 3, 5000)
+                    : maxResults;
+                constraints.push(limit(fetchCap));
+            }
+
+            const snap = await getDocs(query(collection(db, 'match_records'), ...constraints));
+            const records = [];
+            snap.forEach(docSnap => {
+                const data = docSnap.data();
+                if (matchesSecondaryFilters(data)) {
+                    records.push(data);
+                }
+            });
+
+            return records
+                .sort((a, b) => (b.endedAt || 0) - (a.endedAt || 0))
+                .slice(0, maxResults > 0 ? maxResults : undefined);
+        } catch (e) {
+            console.error('[MATCH-RECORDS] Firestore query failed:', e);
+        }
+    }
+
+    // Offline LocalStorage fallback
+    const localRecords = JSON.parse(localStorage.getItem('henchies_match_records') || '[]');
+    return localRecords
+        .filter(matchesSecondaryFilters)
+        .sort((a, b) => (b.endedAt || 0) - (a.endedAt || 0))
+        .slice(0, maxResults > 0 ? maxResults : undefined);
+}
+
 export async function subscribeToGameRoom(gameId, callback) {
     if (gameId.startsWith('TEST_')) {
         const initial = localStorage.getItem(`henchies_game_${gameId}`);
         if (initial) callback(JSON.parse(initial));
 
-        window.addEventListener('henchies_local_game_update', (e) => {
+        const localHandler = (e) => {
             if (e.detail && e.detail.gameId === gameId) {
                 callback(e.detail);
             }
-        });
-        return;
+        };
+        window.addEventListener('henchies_local_game_update', localHandler);
+        return () => window.removeEventListener('henchies_local_game_update', localHandler);
     }
 
     if (await isReadyForDB()) {
-        onSnapshot(doc(db, "games", gameId), (docSnap) => {
+        return onSnapshot(doc(db, "games", gameId), (docSnap) => {
             if (docSnap.exists()) {
                 callback(docSnap.data());
             } else {
@@ -327,6 +738,8 @@ export async function subscribeToGameRoom(gameId, callback) {
             console.error("Firestore subscription error:", err);
         });
     }
+
+    return () => { };
 }
 
 // ---------------------------------------------------------------------------
@@ -400,25 +813,178 @@ function syncCollection(collectionName, cacheKey, type, idKey) {
 }
 
 // ---------------------------------------------------------------------------
+// IMMUTABLE VERSION SNAPSHOT HELPERS
+// ---------------------------------------------------------------------------
+
+function collectTransitiveAbilitySnapshots(cardAbilities, abilitySource) {
+    const registry = Array.isArray(abilitySource) && abilitySource.length > 0
+        ? abilitySource
+        : (memoryCache.abilities || []);
+
+    const snapshotsById = new Map();
+    const queue = [];
+
+    (cardAbilities || []).forEach(ab => {
+        const abId = ab?.abilityId || ab?.id || (typeof ab === 'string' ? ab : null);
+        if (!abId) return;
+        // Prefer full ability definition from registry or hydrated ability object
+        const fullDef = (ab && ab.effects !== undefined && ab.trigger !== undefined)
+            ? ab
+            : registry.find(r => r.abilityId === abId);
+
+        if (fullDef && !snapshotsById.has(abId)) {
+            const cleanDef = JSON.parse(JSON.stringify(fullDef));
+            delete cleanDef.displayDescription;
+            cleanDef.version = Number(cleanDef.version) || 1;
+            snapshotsById.set(abId, cleanDef);
+        }
+        queue.push(abId);
+    });
+
+    // Also include referenced/granted sub-abilities so historical glossary & dependent panels work accurately
+    while (queue.length > 0) {
+        const currentId = queue.shift();
+        const ab = snapshotsById.get(currentId) || registry.find(r => r.abilityId === currentId);
+        if (!ab) continue;
+
+        if (!snapshotsById.has(currentId)) {
+            const cleanDef = JSON.parse(JSON.stringify(ab));
+            delete cleanDef.displayDescription;
+            cleanDef.version = Number(cleanDef.version) || 1;
+            snapshotsById.set(currentId, cleanDef);
+        }
+
+        const enqueueIfNew = (depId) => {
+            if (depId && !snapshotsById.has(depId)) queue.push(depId);
+        };
+
+        const text = `${ab.description || ''}`;
+        const mentionRegex = /@\[(.*?)\]/g;
+        let match;
+        while ((match = mentionRegex.exec(text)) !== null) {
+            enqueueIfNew(match[1]);
+        }
+
+        (ab.effects || []).forEach(g => {
+            (g.payloads || []).forEach(p => {
+                if (p.type === 'UPDATE_ABILITY_LEVEL') enqueueIfNew(p.abilityId);
+                if (p.type === 'GRANT_ABILITY' || p.type === 'REMOVE_ABILITY') enqueueIfNew(p.grantedAbilityId);
+                (p.nestedGroup?.payloads || []).forEach(np => {
+                    if (np.type === 'UPDATE_ABILITY_LEVEL') enqueueIfNew(np.abilityId);
+                    if (np.type === 'GRANT_ABILITY' || np.type === 'REMOVE_ABILITY') enqueueIfNew(np.grantedAbilityId);
+                });
+            });
+        });
+    }
+
+    return Array.from(snapshotsById.values());
+}
+
+function normalizeCardForStorage(cardData, abilitySource, timestampOverride = null) {
+    const rawClone = JSON.parse(JSON.stringify(cardData));
+    const registry = Array.isArray(abilitySource) && abilitySource.length > 0
+        ? abilitySource
+        : (memoryCache.abilities || []);
+
+    const version = Number(rawClone.version) || 1;
+    const abilitySnapshots = Array.isArray(rawClone.abilitySnapshots) && rawClone.abilitySnapshots.length > 0
+        ? rawClone.abilitySnapshots
+        : collectTransitiveAbilitySnapshots(rawClone.abilities, registry);
+
+    const normalizedAbilities = (rawClone.abilities || []).map(ab => {
+        const abilityId = ab.abilityId || ab.id || ab;
+        const matchedAb = registry.find(r => r.abilityId === abilityId);
+        const abilityVersion = Number(ab.version || ab.abilityVersion || matchedAb?.version) || 1;
+        return {
+            abilityId,
+            abilityVersion,
+            paramX: ab.paramX !== undefined ? ab.paramX : null,
+            isSelectable: !!ab.isSelectable
+        };
+    });
+
+    const liveDoc = removeUndefinedFields({
+        ...rawClone,
+        version,
+        abilities: normalizedAbilities,
+        updatedAt: timestampOverride || Date.now()
+    });
+    delete liveDoc.abilitySnapshots;
+
+    const snapshotDoc = removeUndefinedFields({
+        ...liveDoc,
+        abilitySnapshots,
+        snapshotSavedAt: liveDoc.updatedAt
+    });
+
+    return { liveDoc, snapshotDoc };
+}
+
+function saveLocalVersionSnapshot(storagePrefix, itemId, versionDoc) {
+    try {
+        const key = `${storagePrefix}_${itemId}`;
+        const existing = JSON.parse(localStorage.getItem(key) || '[]');
+        const idx = existing.findIndex(v => Number(v.version) === Number(versionDoc.version));
+        if (idx !== -1) existing[idx] = versionDoc;
+        else existing.push(versionDoc);
+        existing.sort((a, b) => (Number(b.version) || 1) - (Number(a.version) || 1));
+        localStorage.setItem(key, JSON.stringify(existing));
+    } catch (e) {
+        console.warn("LocalStorage version snapshot cache skipped:", e);
+    }
+}
+
+function ensureLocalVersionSnapshotIfMissing(storagePrefix, itemId, versionDoc) {
+    try {
+        const key = `${storagePrefix}_${itemId}`;
+        const existing = JSON.parse(localStorage.getItem(key) || '[]');
+        const hasVer = existing.some(v => Number(v.version) === Number(versionDoc.version));
+        if (!hasVer) {
+            existing.push(versionDoc);
+            existing.sort((a, b) => (Number(b.version) || 1) - (Number(a.version) || 1));
+            localStorage.setItem(key, JSON.stringify(existing));
+        }
+    } catch (e) {
+        console.warn("LocalStorage previous version backfill skipped:", e);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CATALOG OPERATIONS
 // ---------------------------------------------------------------------------
 
-export async function saveCardToCatalog(cardData) {
-    const dbPayload = JSON.parse(JSON.stringify(cardData));
-    if (dbPayload.abilities) {
-        dbPayload.abilities = dbPayload.abilities.map(ab => {
-            return {
-                abilityId: ab.abilityId || ab.id || ab,
-                paramX: ab.paramX !== undefined ? ab.paramX : null,
-                isSelectable: !!ab.isSelectable // Included in Firestore mapping so it persists
-            };
-        });
+export async function saveCardToCatalog(cardData, options = {}) {
+    const { previousSnapshot = null, abilityRegistry = null } = options;
+    const { liveDoc: dbPayload, snapshotDoc } = normalizeCardForStorage(cardData, abilityRegistry);
+
+    let prevSnapshotDoc = null;
+    if (previousSnapshot && (Number(previousSnapshot.version) || 1) < dbPayload.version) {
+        const normalizedPrev = normalizeCardForStorage(
+            { ...previousSnapshot, version: Number(previousSnapshot.version) || 1 },
+            abilityRegistry,
+            previousSnapshot.updatedAt || (dbPayload.updatedAt - 1)
+        );
+        prevSnapshotDoc = normalizedPrev.snapshotDoc;
     }
-    dbPayload.updatedAt = Date.now(); // Force fresh timestamp for delta sync
+
+    let cloudSaved = false;
     if (await isReadyForDB()) {
         try {
-            await setDoc(doc(db, "cards", dbPayload.id), dbPayload);
-            console.log("Card saved to Firestore");
+            // Backfill previous version snapshot (e.g. legacy v1 card getting its first bump to v2) without overwriting if already stored
+            if (prevSnapshotDoc) {
+                const prevRef = doc(db, "cards", dbPayload.id, "versions", String(prevSnapshotDoc.version));
+                const prevSnap = await getDoc(prevRef);
+                if (!prevSnap.exists()) {
+                    await setDoc(prevRef, prevSnapshotDoc);
+                }
+            }
+
+            await Promise.all([
+                setDoc(doc(db, "cards", dbPayload.id), dbPayload),
+                setDoc(doc(db, "cards", dbPayload.id, "versions", String(dbPayload.version)), snapshotDoc)
+            ]);
+            cloudSaved = true;
+            console.log(`Card ${dbPayload.id} (v${dbPayload.version}) saved to Firestore with snapshot`);
         } catch (e) {
             console.warn("Firestore card save failed, saving to LocalStorage", e);
         }
@@ -431,13 +997,47 @@ export async function saveCardToCatalog(cardData) {
         else memoryCache.cards.push(dbPayload);
     }
 
-    // Update LocalStorage fallback
+    // Update LocalStorage fallback & local version history
     const existing = JSON.parse(localStorage.getItem('henchies_custom_cards') || '[]');
     const idx = existing.findIndex(c => c.id === dbPayload.id);
     if (idx !== -1) existing[idx] = dbPayload;
     else existing.push(dbPayload);
     localStorage.setItem('henchies_custom_cards', JSON.stringify(existing));
-    return true;
+
+    if (prevSnapshotDoc) {
+        ensureLocalVersionSnapshotIfMissing('henchies_card_versions', dbPayload.id, prevSnapshotDoc);
+    }
+    saveLocalVersionSnapshot('henchies_card_versions', dbPayload.id, snapshotDoc);
+
+    return cloudSaved || !isFirebaseOnline;
+}
+
+export async function fetchCardVersions(cardId) {
+    if (!cardId) return [];
+    const localVersions = JSON.parse(localStorage.getItem(`henchies_card_versions_${cardId}`) || '[]');
+
+    if (await isReadyForDB()) {
+        try {
+            const snap = await getDocs(collection(db, "cards", cardId, "versions"));
+            const versionsByNum = new Map();
+            localVersions.forEach(v => versionsByNum.set(Number(v.version) || 1, v));
+            snap.forEach(docSnap => {
+                const data = docSnap.data();
+                const ver = Number(data.version || docSnap.id) || 1;
+                versionsByNum.set(ver, { ...data, version: ver });
+            });
+            const merged = Array.from(versionsByNum.values())
+                .sort((a, b) => (Number(b.version) || 1) - (Number(a.version) || 1));
+            try {
+                localStorage.setItem(`henchies_card_versions_${cardId}`, JSON.stringify(merged));
+            } catch (e) { }
+            return merged;
+        } catch (e) {
+            console.warn(`Failed to fetch cloud versions for card ${cardId}, using local cache`, e);
+        }
+    }
+
+    return localVersions.sort((a, b) => (Number(b.version) || 1) - (Number(a.version) || 1));
 }
 
 export function fetchCustomCards() {
@@ -464,14 +1064,44 @@ export async function deleteCardFromCatalog(cardId) {
 }
 
 
-export async function saveAbilityToCatalog(abilityData) {
+export async function saveAbilityToCatalog(abilityData, options = {}) {
+    const { previousSnapshot = null } = options;
     const dbPayload = JSON.parse(JSON.stringify(abilityData));
     delete dbPayload.displayDescription;
+    dbPayload.version = Number(dbPayload.version) || 1;
     dbPayload.updatedAt = Date.now(); // Force fresh timestamp for delta sync
+
+    const snapshotDoc = removeUndefinedFields({
+        ...dbPayload,
+        snapshotSavedAt: dbPayload.updatedAt
+    });
+
+    let prevSnapshotDoc = null;
+    if (previousSnapshot && (Number(previousSnapshot.version) || 1) < dbPayload.version) {
+        const cleanPrev = JSON.parse(JSON.stringify(previousSnapshot));
+        delete cleanPrev.displayDescription;
+        cleanPrev.version = Number(cleanPrev.version) || 1;
+        prevSnapshotDoc = removeUndefinedFields({
+            ...cleanPrev,
+            snapshotSavedAt: cleanPrev.updatedAt || (dbPayload.updatedAt - 1)
+        });
+    }
+
     if (await isReadyForDB()) {
         try {
-            await setDoc(doc(db, "abilities", dbPayload.abilityId), dbPayload);
-            console.log("Ability saved to Firestore");
+            if (prevSnapshotDoc) {
+                const prevRef = doc(db, "abilities", dbPayload.abilityId, "versions", String(prevSnapshotDoc.version));
+                const prevSnap = await getDoc(prevRef);
+                if (!prevSnap.exists()) {
+                    await setDoc(prevRef, prevSnapshotDoc);
+                }
+            }
+
+            await Promise.all([
+                setDoc(doc(db, "abilities", dbPayload.abilityId), removeUndefinedFields(dbPayload)),
+                setDoc(doc(db, "abilities", dbPayload.abilityId, "versions", String(dbPayload.version)), snapshotDoc)
+            ]);
+            console.log(`Ability ${dbPayload.abilityId} (v${dbPayload.version}) saved to Firestore with snapshot`);
         } catch (e) {
             console.warn("Firestore ability save failed, saving to LocalStorage", e);
         }
@@ -488,7 +1118,41 @@ export async function saveAbilityToCatalog(abilityData) {
     if (idx !== -1) existing[idx] = dbPayload;
     else existing.push(dbPayload);
     localStorage.setItem('henchies_custom_abilities', JSON.stringify(existing));
+
+    if (prevSnapshotDoc) {
+        ensureLocalVersionSnapshotIfMissing('henchies_ability_versions', dbPayload.abilityId, prevSnapshotDoc);
+    }
+    saveLocalVersionSnapshot('henchies_ability_versions', dbPayload.abilityId, snapshotDoc);
+
     return true;
+}
+
+export async function fetchAbilityVersions(abilityId) {
+    if (!abilityId) return [];
+    const localVersions = JSON.parse(localStorage.getItem(`henchies_ability_versions_${abilityId}`) || '[]');
+
+    if (await isReadyForDB()) {
+        try {
+            const snap = await getDocs(collection(db, "abilities", abilityId, "versions"));
+            const versionsByNum = new Map();
+            localVersions.forEach(v => versionsByNum.set(Number(v.version) || 1, v));
+            snap.forEach(docSnap => {
+                const data = docSnap.data();
+                const ver = Number(data.version || docSnap.id) || 1;
+                versionsByNum.set(ver, { ...data, version: ver });
+            });
+            const merged = Array.from(versionsByNum.values())
+                .sort((a, b) => (Number(b.version) || 1) - (Number(a.version) || 1));
+            try {
+                localStorage.setItem(`henchies_ability_versions_${abilityId}`, JSON.stringify(merged));
+            } catch (e) { }
+            return merged;
+        } catch (e) {
+            console.warn(`Failed to fetch cloud versions for ability ${abilityId}, using local cache`, e);
+        }
+    }
+
+    return localVersions.sort((a, b) => (Number(b.version) || 1) - (Number(a.version) || 1));
 }
 
 export function fetchCustomAbilities() {
@@ -614,6 +1278,10 @@ export async function fetchUserDecks(username, forceRefresh = false) {
         'null'
     );
 
+    if (!forceRefresh && memoryCache.decks[ownerKey] && Object.keys(memoryCache.decks[ownerKey]).length > 0 && !(await isReadyForDB())) {
+        return memoryCache.decks[ownerKey];
+    }
+
     if (await isReadyForDB()) {
         try {
             console.log(`[FIREBASE] ☁️ Fetching DECKS for ${username} from Cloud...`);
@@ -637,7 +1305,7 @@ export async function fetchUserDecks(username, forceRefresh = false) {
     return memoryCache.decks[ownerKey];
 }
 
-export async function saveDeckToCatalog(username, deckName, deckData) {
+export async function saveDeckToCatalog(username, deckName, deckData, options = {}) {
     try {
         const ownerUid = auth?.currentUser?.uid || '';
         const ownerKey = ownerUid || username;
@@ -647,13 +1315,19 @@ export async function saveDeckToCatalog(username, deckName, deckData) {
         ) || documents.find(docSnap => docSnap.data().deckName === deckName);
         const deckRef = existingDeck?.ref ||
             doc(db, "custom_decks", getDeckDocumentId(ownerKey, deckName));
-        const payload = {
+        const existingBenchmark = existingDeck?.data()?.aiBenchmark ||
+            memoryCache.decks?.[ownerKey]?.[deckName]?.aiBenchmark;
+        const resolvedBenchmark = options.aiBenchmark !== undefined
+            ? options.aiBenchmark
+            : existingBenchmark;
+        const payload = removeUndefinedFields({
             username,
             deckName,
             deckData,
             updatedAt: Date.now(),
-            ...(ownerUid ? { ownerUid } : {})
-        };
+            ...(ownerUid ? { ownerUid } : {}),
+            ...(resolvedBenchmark ? { aiBenchmark: resolvedBenchmark } : {})
+        });
         await setDoc(deckRef, payload);
 
         if (!memoryCache.decks[ownerKey]) memoryCache.decks[ownerKey] = {};
@@ -665,6 +1339,58 @@ export async function saveDeckToCatalog(username, deckName, deckData) {
         console.error("Error saving deck:", e);
         return false;
     }
+}
+
+/**
+ * Persists flat AI benchmark summary metadata directly on a saved deck document
+ * (`custom_decks/{docId}.aiBenchmark`) as matches progress or abort.
+ */
+export async function saveDeckBenchmarkMetadata(username, deckName, aiBenchmark) {
+    if (!username || !deckName || !aiBenchmark) return false;
+    const ownerUid = auth?.currentUser?.uid || '';
+    const ownerKey = ownerUid || username;
+    const cleanBenchmark = removeUndefinedFields(JSON.parse(JSON.stringify(aiBenchmark)));
+    const now = Date.now();
+
+    // Update RAM & LocalStorage immediately so aborts or refreshes never lose progress
+    if (!memoryCache.decks[ownerKey]) {
+        memoryCache.decks[ownerKey] = JSON.parse(localStorage.getItem(`henchies_decks_${ownerKey}`) || '{}');
+    }
+    if (!memoryCache.decks[ownerKey][deckName]) {
+        memoryCache.decks[ownerKey][deckName] = { username, deckName };
+    }
+    memoryCache.decks[ownerKey][deckName] = {
+        ...memoryCache.decks[ownerKey][deckName],
+        aiBenchmark: cleanBenchmark,
+        updatedAt: now
+    };
+    try {
+        localStorage.setItem(`henchies_decks_${ownerKey}`, JSON.stringify(memoryCache.decks[ownerKey]));
+    } catch (e) { }
+
+    if (await isReadyForDB()) {
+        try {
+            const documents = await getUserDeckDocuments(username, ownerUid);
+            const existingDeck = documents.find(
+                docSnap => docSnap.data().ownerUid === ownerUid && docSnap.data().deckName === deckName
+            ) || documents.find(docSnap => docSnap.data().deckName === deckName);
+            const deckRef = existingDeck?.ref ||
+                doc(db, "custom_decks", getDeckDocumentId(ownerKey, deckName));
+
+            await setDoc(deckRef, removeUndefinedFields({
+                username,
+                deckName,
+                ...(ownerUid ? { ownerUid } : {}),
+                aiBenchmark: cleanBenchmark,
+                updatedAt: now
+            }), { merge: true });
+            return true;
+        } catch (e) {
+            console.warn("Error saving deck AI benchmark metadata to cloud:", e);
+            return false;
+        }
+    }
+    return true;
 }
 
 export async function deleteDeckFromCatalog(username, deckName) {
@@ -727,6 +1453,7 @@ export async function sendDirectInvite(fromName, toName, gameId) {
                 status: 'pending',
                 createdAt: Date.now()
             });
+            await setDoc(doc(db, "games", gameId), { queueType: 'direct_invite' }, { merge: true }).catch(() => { });
             return true;
         } catch (e) {
             console.error("Error sending invite:", e);

@@ -5,6 +5,7 @@ import { updateJSONPreview } from './catalog_sync.js';
 import { escapeEditorHtml, getEditorDisplayName } from '../editor_names.js';
 
 export function handleDescriptionInput(e) {
+  if (StudioState.isReadOnlyVersion) return;
   const val = e.target.value;
   const cursor = e.target.selectionStart;
   const textBeforeCursor = val.slice(0, cursor);
@@ -23,17 +24,30 @@ export function handleDescriptionInput(e) {
 }
 
 export function handleDescriptionKeydown(e) {
-  if (!StudioState.mentionActive) return;
-  if (e.key === 'ArrowDown') { e.preventDefault(); StudioState.selectedMentionIndex = Math.min(StudioState.selectedMentionIndex + 1, StudioState.filteredMentions.length - 1); renderMentionDropdown(); }
-  else if (e.key === 'ArrowUp') { e.preventDefault(); StudioState.selectedMentionIndex = Math.max(StudioState.selectedMentionIndex - 1, 0); renderMentionDropdown(); }
-  else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); insertMention(StudioState.filteredMentions[StudioState.selectedMentionIndex]); }
-  else if (e.key === 'Escape') { closeMentionDropdown(); }
+  if (StudioState.isReadOnlyVersion || !StudioState.mentionActive) return;
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    StudioState.selectedMentionIndex = Math.min(StudioState.selectedMentionIndex + 1, StudioState.filteredMentions.length - 1);
+    renderMentionDropdown();
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    StudioState.selectedMentionIndex = Math.max(StudioState.selectedMentionIndex - 1, 0);
+    renderMentionDropdown();
+  } else if (e.key === 'Enter' || e.key === 'Tab') {
+    e.preventDefault();
+    insertMention(StudioState.filteredMentions[StudioState.selectedMentionIndex]);
+  } else if (e.key === 'Escape') {
+    closeMentionDropdown();
+  }
 }
 
 export function showMentionDropdown(query) {
   const q = query.toLowerCase();
   StudioState.filteredMentions = StudioState.allAbilities.filter(a => getEditorDisplayName(a).toLowerCase().includes(q));
-  if (StudioState.filteredMentions.length === 0) { closeMentionDropdown(); return; }
+  if (StudioState.filteredMentions.length === 0) {
+    closeMentionDropdown();
+    return;
+  }
   StudioState.selectedMentionIndex = 0;
   document.getElementById('mention-dropdown').classList.remove('hidden');
   renderMentionDropdown();
@@ -51,16 +65,17 @@ export function renderMentionDropdown() {
 
 export function closeMentionDropdown() {
   StudioState.mentionActive = false;
-  document.getElementById('mention-dropdown').classList.add('hidden');
+  document.getElementById('mention-dropdown')?.classList.add('hidden');
 }
 
 export function insertMentionById(id) {
+  if (StudioState.isReadOnlyVersion) return;
   const ab = StudioState.allAbilities.find(a => a.abilityId === id);
   if (ab) insertMention(ab);
 }
 
 export function insertMention(ability) {
-  if (!ability) return;
+  if (StudioState.isReadOnlyVersion || !ability) return;
   const descInput = document.getElementById('ab-description');
   const val = descInput.value;
   const cursor = descInput.selectionStart;

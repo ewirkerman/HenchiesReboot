@@ -16,8 +16,10 @@ import {
 import {
   scoreHand,
   getEntityPower,
+  summarizeOpposingAttackers,
   scoreBoardSide,
   getActiveThreat,
+  getIncomingTurnThreat,
   getReadyThreat,
   getFairHiddenThreat,
   scoreBodyguardDefense,
@@ -32,6 +34,40 @@ import {
 // ============================================================================
 // Primary Board & Crack-Back Evaluators
 // ============================================================================
+
+/**
+ * Computes the monotonic danger posed by `threat` against a defender with
+ * `defenderHp` and `bgHp` bodyguard HP.
+ *
+ * Guarantees for all `threat >= 0`, `bgHp >= 0`, `defenderHp > 0`:
+ * - Non-decreasing in `threat`: adding attackers NEVER penalizes the attacker
+ *   (and killing enemy attackers NEVER penalizes the defender).
+ * - Non-increasing in `bgHp`: blocking unblocked threat ALWAYS helps the defender
+ *   (and over-blocking past `threat` yields 0 extra credit).
+ * - Non-increasing in `defenderHp`: lower defender HP raises unblocked danger.
+ */
+function computeThreatDanger(threat, bgHp, defenderHp, hpWeight, options = {}) {
+  if (threat <= 0 || hpWeight <= 0) return 0;
+
+  const blocked = Math.min(threat, Math.max(0, bgHp));
+  const unblocked = Math.max(0, threat - blocked);
+  const baseBlockedRate = options.baseBlockedRate ?? 0.20;
+  const extraUnblockedScale = options.extraUnblockedScale ?? 1.0;
+
+  let extraUnblockedRate = 0;
+  if (unblocked > 0 && extraUnblockedScale > 0) {
+    if (defenderHp > 0 && defenderHp <= 6) {
+      extraUnblockedRate = unblocked >= defenderHp ? 1.15 : 0.75;
+    } else if (defenderHp > 0 && defenderHp <= 12) {
+      extraUnblockedRate = unblocked >= 3 ? 0.45 : 0.30;
+    } else if (unblocked >= 4) {
+      extraUnblockedRate = 0.15 + Math.min(0.15, (unblocked - 3) * 0.03);
+    }
+  }
+
+  return (threat * hpWeight * baseBlockedRate) +
+    (unblocked * hpWeight * extraUnblockedRate * extraUnblockedScale);
+}
 
 export function evaluateStateWithProfile(state, playerId, profile, collectDetails = true, options = {}) {
   const player = state.players[playerId];
@@ -95,9 +131,34 @@ export function evaluateStateWithProfile(state, playerId, profile, collectDetail
   const oAvatarPower = Math.max(0, getEntityPower(state, opponent, oAvatar));
   const avatarPowerDiff = (pAvatarPower - oAvatarPower) * (boardWeight * 1.25);
 
+  const pAttackers = summarizeOpposingAttackers(state, player);
+  const oAttackers = summarizeOpposingAttackers(state, opponent);
+
   details.boardAdvantage =
-    scoreBoardSide(state, player, playerId, false, boardWeight, oppHpWeight, pHealth, details, collectDetails) +
-    scoreBoardSide(state, opponent, opponentId, true, boardWeight, selfHpWeight, oHealth, details, collectDetails) +
+    scoreBoardSide(
+      state,
+      player,
+      playerId,
+      false,
+      boardWeight,
+      oppHpWeight,
+      pHealth,
+      details,
+      collectDetails,
+      oAttackers
+    ) +
+    scoreBoardSide(
+      state,
+      opponent,
+      opponentId,
+      true,
+      boardWeight,
+      selfHpWeight,
+      oHealth,
+      details,
+      collectDetails,
+      pAttackers
+    ) +
     avatarPowerDiff;
 
   details.equatorAdvantage = scoreEquator(
@@ -112,7 +173,7 @@ export function evaluateStateWithProfile(state, playerId, profile, collectDetail
   );
 
   const pThreat = getActiveThreat(state, player);
-  const oThreat = getActiveThreat(state, opponent);
+  const oThreat = getIncomingTurnThreat(state, opponent, opponentId);
   const pBgHP = getBodyguardHP(player, state.activePlayerId);
   const oBgHP = getBodyguardHP(opponent, state.activePlayerId);
   const myopic = Boolean(state._myopicHeuristics);
@@ -166,9 +227,56 @@ export function evaluateStateWithProfile(state, playerId, profile, collectDetail
   const fairHiddenThreat = myopic ? 0 : getFairHiddenThreat(state, opponent);
   const effectiveIncomingThreat = oThreat + fairHiddenThreat;
   const selfBgDefenseScale = (myopic && pHealth > 10) ? 0.25 : 1.0;
-  const selfBodyguardScore =
-    scoreBodyguardDefense(pAvatarTaunting ? 0 : pBgHP, pHealth, effectiveIncomingThreat, effectiveSelfDefenseWeight) *
-    selfBgDefenseScale;
+  const activeSelfBgHP = pAvatarTaunting ? 0 : pBgHP;
+
+  // Monotonic threat & bodyguard danger on both sides:
+  // - `selfIncomingDanger` penalizes enemy threat and rises steeply for unblocked
+  //   damage at low HP, so blocking lethal with `Blocker` earns strong credit while
+  //   killing enemy attackers NEVER hurts our defense score.
+  // - `oppIncomingDanger` credits our active threat (and rises further for unblocked
+  //   damage past enemy bodyguards), so playing attackers NEVER lowers our score
+  //   and self-stunning attackers with `Blocker` NEVER creates phantom gains.
+  const selfIncomingDanger = computeThreatDanger(
+    oThreat,
+    activeSelfBgHP,
+    pHealth,
+    effectiveSelfDefenseWeight,
+    {
+      baseBlockedRate: 0.35,
+      extraUnblockedScale: selfBgDefenseScale
+    }
+  );
+  const oppIncomingDanger = computeThreatDanger(
+    pThreat,
+    oEffectiveBgHP,
+    oHealth,
+    oppHpWeight,
+    {
+      baseBlockedRate: 0.20,
+      extraUnblockedScale: 0.35
+    }
+  );
+
+  // Cap purely speculative Fair-mode unseen haste threat so the AI blocks with
+  // idle R1 / pacified units for free without perpetually self-stunning R0 -> R-1
+  // attackers at 5-8 HP against zero ready enemy attackers (Game 1 T19-T24 stalemate).
+  const excessSpeculativeBgHP = Math.max(0, activeSelfBgHP - oThreat);
+  let speculativeBodyguardScore = 0;
+  if (excessSpeculativeBgHP > 0 && fairHiddenThreat > 0) {
+    if (pHealth > 0 && pHealth <= 4) {
+      speculativeBodyguardScore =
+        0.35 *
+        scoreBodyguardDefense(
+          excessSpeculativeBgHP,
+          pHealth,
+          Math.min(2.0, fairHiddenThreat),
+          effectiveSelfDefenseWeight
+        );
+    } else if (pHealth > 4 && pHealth <= 8) {
+      speculativeBodyguardScore = Math.min(excessSpeculativeBgHP, 1.5) * 1.25;
+    }
+  }
+  const scaledSpeculativeBgScore = speculativeBodyguardScore * selfBgDefenseScale;
   const tauntExposureMultiplier = pHealth <= 6 ? 0.45 : 0.25;
   const lowHpTauntExposure = (pAvatarTaunting && pHealth > 0 && pHealth <= 12 && effectiveIncomingThreat > 0)
     ? -(Math.min(pHealth, effectiveIncomingThreat) * effectiveSelfDefenseWeight * tauntExposureMultiplier)
@@ -187,15 +295,14 @@ export function evaluateStateWithProfile(state, playerId, profile, collectDetail
   );
 
   details.threatAndDefense =
-    -(oThreat * (effectiveSelfDefenseWeight * 0.5)) +
-    (pThreat * (oppHpWeight * 0.2)) +
+    -selfIncomingDanger +
+    oppIncomingDanger +
     pCrackBackPressure +
     pUnstoppableLethalBonus +
-    selfBodyguardScore +
+    scaledSpeculativeBgScore +
     lowHpTauntExposure +
     tauntBodyguardBypassPenalty +
-    avatarTacticalScore -
-    scoreBodyguardDefense(oEffectiveBgHP, oHealth, pThreat, oppHpWeight);
+    avatarTacticalScore;
 
   const useHandOnlyCurve = Boolean(options.sacrificeEval || state.turnPhase === 'SACRIFICE_DECISION');
   const cachedCurves = !useHandOnlyCurve ? state._curveNeedsByPlayer : null;

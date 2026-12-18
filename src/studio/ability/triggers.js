@@ -2,7 +2,7 @@
 
 import { StudioState } from './state.js';
 import { ACTION_MANIFEST, ACTION_CATEGORIES, EVENT_MANIFEST, EVENT_CATEGORIES } from '../../engine/actions/action_index.js';
-import { updateJSONPreview } from './catalog_sync.js';
+import { updateJSONPreview, syncAbilityReadOnlyDOM } from './catalog_sync.js';
 import { getValidScopes, getValidActivationMethods } from '../../ability_validation.js';
 import { generateQuickMatrixHTML } from './ability_renderer.js';
 import { renderEffects, revalidatePayloadTypes } from './payloads.js';
@@ -125,6 +125,8 @@ export function renderAdditionalTriggers() {
         baseOptionsHtml += `<optgroup label="${categoryName} Events">` + events.map(t => `<option value="${t}">${formatEventLabel(t)}</option>`).join('') + `</optgroup>`;
     });
 
+    const isReadOnly = !!StudioState.isReadOnlyVersion;
+
     container.innerHTML = StudioState.additionalTriggers.map((trigStr, idx) => {
         const comp = parseTriggerToComposite(trigStr);
         const manifest = ACTION_MANIFEST[comp.base] || EVENT_MANIFEST[comp.base] || {};
@@ -136,41 +138,44 @@ export function renderAdditionalTriggers() {
         return `
         <div class="flex items-center gap-1.5 bg-slate-900/60 p-1.5 rounded border border-slate-700/80">
             <span class="text-[9px] text-slate-500 font-black uppercase tracking-widest px-1">OR</span>
-            <select onchange="window.updateAdditionalTrigger(${idx}, 'base', this.value)" class="bg-slate-950 border border-slate-700 p-1 rounded text-amber-300 text-[10px] font-bold flex-1 w-full min-w-[80px]">
+            <select ${isReadOnly ? 'disabled' : ''} onchange="window.updateAdditionalTrigger(${idx}, 'base', this.value)" class="bg-slate-950 border border-slate-700 p-1 rounded text-amber-300 text-[10px] font-bold flex-1 w-full min-w-[80px]">
                 ${baseOptionsHtml.replace(`value="${comp.base}"`, `value="${comp.base}" selected`)}
             </select>
             ${hasPhase ? `
-            <select onchange="window.updateAdditionalTrigger(${idx}, 'phase', this.value)" class="bg-slate-950 border border-slate-700 p-1 rounded text-amber-300 text-[10px] font-bold w-20 shrink-0">
+            <select ${isReadOnly ? 'disabled' : ''} onchange="window.updateAdditionalTrigger(${idx}, 'phase', this.value)" class="bg-slate-950 border border-slate-700 p-1 rounded text-amber-300 text-[10px] font-bold w-20 shrink-0">
                 <option value="ON" ${comp.phase === 'ON' ? 'selected' : ''}>React</option>
                 <option value="WOULD" ${comp.phase === 'WOULD' ? 'selected' : ''}>Int</option>
                 <option value="MODIFY" ${comp.phase === 'MODIFY' ? 'selected' : ''}>Mod</option>
             </select>
             ` : ''}
             ${hasDual ? `
-            <select onchange="window.updateAdditionalTrigger(${idx}, 'role', this.value)" class="bg-slate-950 border border-slate-700 p-1 rounded text-amber-300 text-[10px] font-bold w-20 shrink-0">
+            <select ${isReadOnly ? 'disabled' : ''} onchange="window.updateAdditionalTrigger(${idx}, 'role', this.value)" class="bg-slate-950 border border-slate-700 p-1 rounded text-amber-300 text-[10px] font-bold w-20 shrink-0">
                 <option value="ACTIVE" ${comp.role === 'ACTIVE' ? 'selected' : ''}>Subj</option>
                 <option value="PASSIVE" ${comp.role === 'PASSIVE' ? 'selected' : ''}>Obj</option>
             </select>
             ` : ''}
-            <button type="button" onclick="window.removeAdditionalTrigger(${idx})" class="text-red-400 hover:text-red-300 font-black px-1.5">&times;</button>
+            ${isReadOnly ? '' : `<button type="button" onclick="window.removeAdditionalTrigger(${idx})" class="text-red-400 hover:text-red-300 font-black px-1.5">&times;</button>`}
         </div>
         `;
     }).join('');
 }
 
 export function addAdditionalTrigger() {
+    if (StudioState.isReadOnlyVersion) return;
     StudioState.additionalTriggers.push('TURN_STARTING');
     renderAdditionalTriggers();
     updateJSONPreview();
 }
 
 export function removeAdditionalTrigger(idx) {
+    if (StudioState.isReadOnlyVersion) return;
     StudioState.additionalTriggers.splice(idx, 1);
     renderAdditionalTriggers();
     updateJSONPreview();
 }
 
 export function updateAdditionalTrigger(idx, field, value) {
+    if (StudioState.isReadOnlyVersion) return;
     const comp = parseTriggerToComposite(StudioState.additionalTriggers[idx]);
     comp[field] = value;
 
@@ -276,7 +281,7 @@ export function updateTargetingUI() {
 
     const scope = scopeSelect ? scopeSelect.value : 'PERSONAL';
 
-    if (triggerValue !== StudioState.lastTriggerValue) {
+    if (!StudioState.isReadOnlyVersion && triggerValue !== StudioState.lastTriggerValue) {
         if (baseTrigger === 'ON_BE_PLAYED' || baseTrigger === 'PLAY' || baseTrigger === 'PLAY_OPTIONAL') {
             StudioState.activationQuickTargeting.ignoreBattlelines = true;
         } else if (baseTrigger === 'MANUAL') {
@@ -286,9 +291,9 @@ export function updateTargetingUI() {
     }
 
     if (triggerLimitSelect) {
-        if (baseTrigger === 'UNTRIGGERABLE') {
+        if (baseTrigger === 'UNTRIGGERABLE' || StudioState.isReadOnlyVersion) {
             triggerLimitSelect.disabled = true;
-            triggerLimitSelect.title = "Not applicable for UNTRIGGERABLE abilities";
+            triggerLimitSelect.title = baseTrigger === 'UNTRIGGERABLE' ? "Not applicable for UNTRIGGERABLE abilities" : "";
         } else {
             triggerLimitSelect.disabled = false;
             triggerLimitSelect.title = "";
@@ -297,7 +302,9 @@ export function updateTargetingUI() {
 
     const validActMethods = getValidActivationMethods(baseTrigger, scope);
     if (actMethodSelect) {
-        if (!validActMethods.includes(actMethodSelect.value)) actMethodSelect.value = validActMethods[0];
+        if (!StudioState.isReadOnlyVersion && !validActMethods.includes(actMethodSelect.value)) {
+            actMethodSelect.value = validActMethods[0];
+        }
 
         actMethodSelect.innerHTML = validActMethods.map(m => {
             const label = m === 'NONE' ? 'None (Self, Global, or Auto-Trigger)' : 'Player Choice (Click 1 Target)';
@@ -360,6 +367,10 @@ export function updateTargetingUI() {
                 if (advancedIcon) advancedIcon.style.transform = 'rotate(0deg)';
             }
         }
+    }
+
+    if (StudioState.isReadOnlyVersion) {
+        syncAbilityReadOnlyDOM();
     }
 
     updateJSONPreview();

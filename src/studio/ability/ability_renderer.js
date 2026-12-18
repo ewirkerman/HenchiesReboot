@@ -3,7 +3,14 @@ import { CARD_TYPES, CARD_TYPE_LABELS } from '../../engine/card_types.js';
 import { escapeEditorHtml, getEditorDisplayName } from '../editor_names.js';
 import { getAbilityOptionValue } from '../card/ability_options.js';
 
-export const OPERATORS = { '==': 'Is (==)', '!=': 'Is Not (!=)', '>': 'Greater Than (>)', '<': 'Less Than (<)', '>=': 'X or more (>=)', '<=': 'X or less (<=)' };
+export const OPERATORS = {
+    '==': 'Is (==)',
+    '!=': 'Is Not (!=)',
+    '>': 'Greater Than (>)',
+    '<': 'Less Than (<)',
+    '>=': 'X or more (>=)',
+    '<=': 'X or less (<=)'
+};
 
 export function generateQuickMatrixHTML(context, targetState, index = null, showIncludeSelf = false) {
     const activeBg = context === 'activation' ? 'bg-indigo-600 border-indigo-500' : 'bg-fuchsia-600 border-fuchsia-500';
@@ -13,7 +20,7 @@ export function generateQuickMatrixHTML(context, targetState, index = null, show
         const arr = currentArray || [];
         return options.map(opt => {
             const isActive = arr.includes(opt.value);
-            const baseClass = "px-3 py-1.5 text-[10px] font-bold rounded-md cursor-pointer transition-all border whitespace-nowrap";
+            const baseClass = "px-3 py-1.5 text-[10px] font-bold rounded-md cursor-pointer transition-all border whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed";
             const activeClass = isActive
                 ? `${activeBg} text-white shadow-md`
                 : `bg-slate-800 border-slate-700 text-slate-400 ${hoverBg}`;
@@ -36,7 +43,6 @@ export function generateQuickMatrixHTML(context, targetState, index = null, show
         label: CARD_TYPE_LABELS[type] || type.charAt(0).toUpperCase() + type.slice(1),
         value: type.toUpperCase()
     }));
-    // Add non-card entities explicitly if needed
     entityOptions.push({ label: 'Buff', value: 'BUFF' }, { label: 'Debuff', value: 'DEBUFF' });
 
     const toggleBoolHandler = context === 'activation'
@@ -65,7 +71,7 @@ export function generateQuickMatrixHTML(context, targetState, index = null, show
                 </div>
                 <div class="w-full md:w-auto flex flex-col justify-end">
                     <label class="text-[9px] font-bold text-slate-500 uppercase tracking-widest block mb-2">Restrictions</label>
-                    <button type="button" onclick="${toggleBoolHandler}" class="px-3 py-1.5 text-[10px] font-bold rounded-md cursor-pointer transition-all border whitespace-nowrap flex items-center gap-2 ${boolActiveClass}">
+                    <button type="button" onclick="${toggleBoolHandler}" class="px-3 py-1.5 text-[10px] font-bold rounded-md cursor-pointer transition-all border whitespace-nowrap flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed ${boolActiveClass}">
                         <div class="w-3 h-3 rounded-sm border ${isIgnoreLines ? 'border-white bg-white/20' : 'border-slate-500'} flex items-center justify-center transition-colors">
                             ${isIgnoreLines ? '✓' : ''}
                         </div>
@@ -90,7 +96,7 @@ export function generateConditionHTML(treeType, cond, path, parentBorderClass) {
     const ctxOptions = Object.entries(CONTEXT_TYPES).map(([val, label]) => `<option value="${val}" ${contextVal === val ? 'selected' : ''}>${label}</option>`).join('');
 
     const attrOptions = Object.entries(ATTRIBUTE_MANIFEST)
-        .filter(([key, def]) => def.evaluable && def.domain === currentDomain)
+        .filter(([, def]) => def.evaluable && def.domain === currentDomain)
         .map(([key, def]) => `<option value="${key}" ${cond.attribute === key ? 'selected' : ''}>${def.label}</option>`)
         .join('');
 
@@ -101,7 +107,7 @@ export function generateConditionHTML(treeType, cond, path, parentBorderClass) {
     let customScriptExtra = '';
 
     if (cond.attribute === 'customScript') {
-        valueInputHTML = `<input type="text" value="${cond.value || ''}" placeholder="return target.strength < source.strength;" onchange="window.updateNodeField('${treeType}', '${pathStr}', 'value', this.value)" class="bg-slate-900 border border-slate-700 p-1 rounded text-amber-300 font-mono flex-1 min-w-[80px]" />`;
+        valueInputHTML = `<input type="text" value="${escapeEditorHtml(cond.value || '')}" placeholder="return target.strength < source.strength;" onchange="window.updateNodeField('${treeType}', '${pathStr}', 'value', this.value)" class="bg-slate-900 border border-slate-700 p-1 rounded text-amber-300 font-mono flex-1 min-w-[80px]" />`;
         customScriptExtra = `
         <div class="w-full flex flex-col gap-1 mt-1 pl-1">
             <div class="flex justify-between text-[9px] text-slate-400 font-bold px-1">
@@ -112,7 +118,7 @@ export function generateConditionHTML(treeType, cond, path, parentBorderClass) {
                 <input type="checkbox" ${cond.undoSafe !== false ? 'checked' : ''} onchange="window.updateNodeField('${treeType}', '${pathStr}', 'undoSafe', this.checked)" class="accent-amber-500 w-3 h-3" />
                 <span class="font-bold uppercase tracking-wider">Undo Safe</span>
             </label>
-            <input type="text" value="${cond.description || ''}" placeholder="Language desc (e.g. whose strength is less than this card)" onchange="window.updateNodeField('${treeType}', '${pathStr}', 'description', this.value)" class="bg-slate-900 border border-slate-700 p-1 rounded text-white flex-1 w-full" />
+            <input type="text" value="${escapeEditorHtml(cond.description || '')}" placeholder="Language desc (e.g. whose strength is less than this card)" onchange="window.updateNodeField('${treeType}', '${pathStr}', 'description', this.value)" class="bg-slate-900 border border-slate-700 p-1 rounded text-white flex-1 w-full" />
         </div>`;
     } else if (typeDef.type === 'select') {
         const activeVal = cond.value !== undefined ? cond.value : (typeDef.options[0] || '');
@@ -126,10 +132,10 @@ export function generateConditionHTML(treeType, cond, path, parentBorderClass) {
     } else if (typeDef.type === 'text') {
         if (typeDef.options && typeDef.options.length > 0) {
             const listId = `datalist-${treeType}-${pathStr.replace(/[^a-zA-Z0-9]/g, '')}`;
-            valueInputHTML = `<input type="text" list="${listId}" value="${cond.value || ''}" placeholder="Value..." onchange="window.updateNodeField('${treeType}', '${pathStr}', 'value', this.value)" class="bg-slate-900 border border-slate-700 p-1 rounded text-white flex-1 min-w-[80px]" />
+            valueInputHTML = `<input type="text" list="${listId}" value="${escapeEditorHtml(cond.value || '')}" placeholder="Value..." onchange="window.updateNodeField('${treeType}', '${pathStr}', 'value', this.value)" class="bg-slate-900 border border-slate-700 p-1 rounded text-white flex-1 min-w-[80px]" />
             <datalist id="${listId}">${typeDef.options.map(opt => `<option value="${opt}"></option>`).join('')}</datalist>`;
         } else {
-            valueInputHTML = `<input type="text" value="${cond.value || ''}" placeholder="Value..." onchange="window.updateNodeField('${treeType}', '${pathStr}', 'value', this.value)" class="bg-slate-900 border border-slate-700 p-1 rounded text-white flex-1 min-w-[80px]" />`;
+            valueInputHTML = `<input type="text" value="${escapeEditorHtml(cond.value || '')}" placeholder="Value..." onchange="window.updateNodeField('${treeType}', '${pathStr}', 'value', this.value)" class="bg-slate-900 border border-slate-700 p-1 rounded text-white flex-1 min-w-[80px]" />`;
         }
     } else {
         const xChecked = cond.valueIsX === true;
@@ -147,7 +153,7 @@ export function generateConditionHTML(treeType, cond, path, parentBorderClass) {
         <select onchange="window.updateNodeField('${treeType}', '${pathStr}', 'attribute', this.value)" class="bg-slate-950 border border-slate-700 p-1 rounded text-cyan-300 font-bold flex-1 min-w-[120px]">${attrOptions}</select>
         <select onchange="window.updateNodeField('${treeType}', '${pathStr}', 'operator', this.value)" class="bg-slate-950 border border-slate-700 p-1 rounded text-pink-300 font-bold w-20 shrink-0">${opOptions}</select>
         ${valueInputHTML}
-        <button type="button" onclick='window.removeNode("${treeType}", "${pathStr}")' class="text-slate-500 hover:text-red-400 font-bold px-2">&times;</button>
+        <button type="button" onclick='window.removeNode("${treeType}", "${pathStr}")' class="text-slate-500 hover:text-red-400 font-bold px-2 disabled:opacity-30">&times;</button>
         ${customScriptExtra}
     </div>
     `;
@@ -188,9 +194,9 @@ export function generateGroupHTML(treeType, group, path) {
             </select>
         </div>
         <div class="flex items-center gap-1">
-            <button type="button" onclick='window.addConditionToGroup("${treeType}", "${pathStr}")' class="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-600 text-[10px] font-bold px-1.5 py-0.5 rounded transition">+ Condition</button>
-            <button type="button" onclick='window.addGroupToGroup("${treeType}", "${pathStr}")' class="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-600 text-[10px] font-bold px-1.5 py-0.5 rounded transition">+ Group</button>
-            ${!isRoot ? `<button type="button" onclick='window.removeNode("${treeType}", "${pathStr}")' class="text-slate-500 hover:text-red-400 font-black px-1.5 ml-1 transition">&times;</button>` : ''}
+            <button type="button" onclick='window.addConditionToGroup("${treeType}", "${pathStr}")' class="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-600 text-[10px] font-bold px-1.5 py-0.5 rounded transition disabled:opacity-40">+ Condition</button>
+            <button type="button" onclick='window.addGroupToGroup("${treeType}", "${pathStr}")' class="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-600 text-[10px] font-bold px-1.5 py-0.5 rounded transition disabled:opacity-40">+ Group</button>
+            ${!isRoot ? `<button type="button" onclick='window.removeNode("${treeType}", "${pathStr}")' class="text-slate-500 hover:text-red-400 font-black px-1.5 ml-1 transition disabled:opacity-30">&times;</button>` : ''}
         </div>
         </div>
         <div class="flex flex-col gap-1.5">${childrenHTML}</div>
@@ -202,10 +208,11 @@ export function generateEffectsHTML(ctx) {
     const {
         effectGroups, baseTrigger, scope, actMethod, activationQuickTargeting,
         getValidActionsForZones, calculateEffectiveZones, EFFECT_TYPES, getValidEffectTypes, ACTION_MANIFEST, ACTION_CATEGORIES,
-        allAbilities, allCards, customTribesList, getValidTargetMethods
+        allAbilities, allCards, customTribesList, getValidTargetMethods,
+        requiresX, isReadOnly = false
     } = ctx;
 
-    // Unified payload renderer to handle BOTH root actions and nested actions (dynamic sizes)
+    // Unified payload renderer to handle BOTH root actions and nested actions
     function renderPayload(payload, gIdx, pIdx, nestedPath = [], group = null) {
         const isNested = nestedPath.length > 0;
         const isElseNested = isNested && nestedPath[0] === 'else';
@@ -216,7 +223,6 @@ export function generateEffectsHTML(ctx) {
         ).join(',')}]`;
         const manifest = ACTION_MANIFEST[payload.type] || { canInvert: true, canBeCost: true, validDurations: ['INSTANT'] };
 
-        // Setup Update Generators Based on Context
         const upd = (field, valStr) =>
             `window.updatePayloadAtPath(${gIdx}, ${pIdx}, ${nestedPathJson}, '${field}', ${valStr})`;
 
@@ -230,13 +236,12 @@ export function generateEffectsHTML(ctx) {
             ? `window.updateSummonCardAtPath(${gIdx}, ${pIdx}, ${nestedPathJson}, ${valStr})`
             : `window.updateSummonCard(${gIdx}, ${pIdx}, ${valStr})`;
 
-        // Contextual Types Setup
         let validEffectTypes = EFFECT_TYPES;
         if (!isNested) {
             let baseZones = group.quickTargeting?.zones || ['FIELD'];
             if (group.targetMethod === 'SAME_AS_ACTIVATION') baseZones = activationQuickTargeting?.zones || ['FIELD'];
 
-            let effectiveZones = calculateEffectiveZones(baseZones, group.payloads, pIdx);
+            const effectiveZones = calculateEffectiveZones(baseZones, group.payloads, pIdx);
 
             const baseValidEffectTypes = typeof getValidActionsForZones !== 'undefined'
                 ? (group.targetMethod === 'SELF' ? EFFECT_TYPES : getValidActionsForZones(effectiveZones))
@@ -244,24 +249,23 @@ export function generateEffectsHTML(ctx) {
 
             validEffectTypes = getValidEffectTypes(baseTrigger, baseValidEffectTypes);
 
-            if (!validEffectTypes.includes(payload.type)) {
+            if (!isReadOnly && !validEffectTypes.includes(payload.type)) {
                 payload.type = validEffectTypes.includes('DEAL_DAMAGE') ? 'DEAL_DAMAGE' : (validEffectTypes.length > 0 ? validEffectTypes[0] : 'CUSTOM_SCRIPT');
             }
         }
 
-        let typeOptions = Object.entries(ACTION_CATEGORIES).map(([cat, actions]) => {
-            const validActions = actions.filter(a => isNested ? true : validEffectTypes.includes(a));
+        const typeOptions = Object.entries(ACTION_CATEGORIES).map(([cat, actions]) => {
+            const validActions = actions.filter(a => (isNested || isReadOnly) ? true : validEffectTypes.includes(a));
             if (validActions.length === 0) return '';
             return `<optgroup label="${cat}">${validActions.map(t => `<option value="${t}" ${payload.type === t ? 'selected' : ''}>${t.replace(/_/g, ' ')}</option>`).join('')}</optgroup>`;
         }).join('');
 
-        // --- Generate Field HTML dynamically based on requirements ---
         let fieldsHtml = '';
 
         if (manifest.requiresAmount) {
-            let amtValue = payload.amount !== undefined ? payload.amount : 1;
-            let xChecked = payload.amountIsX ? 'checked' : '';
-            let inputDisabled = payload.amountIsX ? 'disabled opacity-50' : '';
+            const amtValue = payload.amount !== undefined ? payload.amount : 1;
+            const xChecked = payload.amountIsX ? 'checked' : '';
+            const inputDisabled = payload.amountIsX ? 'disabled opacity-50' : '';
 
             if (payload.type === 'SET_STAT' && payload.stat === 'line') {
                 fieldsHtml += `<div class="flex-1 min-w-[100px] pb-0.5"><label class="block text-[9px] font-bold text-slate-400 mb-0.5 uppercase tracking-wider">Line</label><select onchange="${upd('amount', 'this.value')}" class="bg-slate-950 border border-slate-700 p-1.5 rounded text-white font-black w-full text-[10px]">
@@ -283,12 +287,12 @@ export function generateEffectsHTML(ctx) {
         }
 
         if (manifest.requiresStat) {
-            let validStats = Object.entries(ATTRIBUTE_MANIFEST).filter(([key, def]) => {
+            const validStats = Object.entries(ATTRIBUTE_MANIFEST).filter(([, def]) => {
                 if (payload.type === 'SET_STAT') return def.settable;
                 if (payload.type === 'MODIFY_STAT') return def.modifiable;
                 return false;
             });
-            let statOptions = validStats.map(([key, def]) => `<option value="${key}" ${payload.stat === key ? 'selected' : ''}>${def.label}</option>`).join('');
+            const statOptions = validStats.map(([key, def]) => `<option value="${key}" ${payload.stat === key ? 'selected' : ''}>${def.label}</option>`).join('');
 
             fieldsHtml += `<div class="flex-1 min-w-[120px] pb-0.5"><label class="block text-[9px] font-bold text-amber-400 mb-0.5 uppercase tracking-wider">Target Stat</label><select onchange="${upd('stat', 'this.value')}" class="bg-slate-950 border border-slate-700 p-1.5 rounded text-amber-300 font-bold w-full text-[10px]">${statOptions}</select></div>`;
         }
@@ -341,9 +345,9 @@ export function generateEffectsHTML(ctx) {
             <datalist id="${listId}">${customOptions}</datalist></div>`;
 
             if (payload.type === 'GRANT_ABILITY') {
-                let xChecked = payload.grantedAbilityParamXIsX ? 'checked' : '';
-                let inputDisabled = payload.grantedAbilityParamXIsX ? 'disabled opacity-50' : '';
-                let paramVal = payload.grantedAbilityParamX !== undefined && payload.grantedAbilityParamX !== null ? payload.grantedAbilityParamX : '';
+                const xChecked = payload.grantedAbilityParamXIsX ? 'checked' : '';
+                const inputDisabled = payload.grantedAbilityParamXIsX ? 'disabled opacity-50' : '';
+                const paramVal = payload.grantedAbilityParamX !== undefined && payload.grantedAbilityParamX !== null ? payload.grantedAbilityParamX : '';
                 fieldsHtml += `<div class="flex-1 min-w-[120px] pb-0.5 flex flex-col"><label class="flex justify-between items-center text-[9px] font-bold text-cyan-400 mb-0.5 uppercase tracking-wider"><span>Param X</span><label class="flex items-center gap-1 cursor-pointer text-amber-400 hover:text-amber-300 ml-1"><input type="checkbox" onchange="${upd('grantedAbilityParamXIsX', 'this.checked')}" ${xChecked} class="w-2.5 h-2.5 accent-amber-500">Var X</label></label><input type="number" value="${paramVal}" placeholder="None" onchange="${upd('grantedAbilityParamX', 'this.value === \'\' ? null : parseInt(this.value)')}" class="bg-slate-950 border border-slate-700 p-1.5 rounded text-white font-black w-full text-[10px] ${inputDisabled}" /></div>`;
             }
         }
@@ -355,7 +359,7 @@ export function generateEffectsHTML(ctx) {
             if (foundCard) displayValue = foundCard.name;
             const listId = isNested ? `nest-card-list-${gIdx}-${pIdx}-${nestedPath.join('-')}` : `card-list-${gIdx}-${pIdx}`;
 
-            fieldsHtml += `<div class="flex-1 min-w-[160px] pb-0.5"><label class="block text-[9px] font-bold text-fuchsia-400 mb-0.5 uppercase tracking-wider">Card to Summon</label><input list="${listId}" value="${displayValue}" onchange="${updCard('this.value')}" placeholder="Search or type card name..." class="bg-slate-950 border border-slate-700 p-1.5 rounded text-fuchsia-300 font-bold w-full text-[10px]" />
+            fieldsHtml += `<div class="flex-1 min-w-[160px] pb-0.5"><label class="block text-[9px] font-bold text-fuchsia-400 mb-0.5 uppercase tracking-wider">Card to Summon</label><input list="${listId}" value="${escapeEditorHtml(displayValue)}" onchange="${updCard('this.value')}" placeholder="Search or type card name..." class="bg-slate-950 border border-slate-700 p-1.5 rounded text-fuchsia-300 font-bold w-full text-[10px]" />
             <datalist id="${listId}">${cardOptions}</datalist></div>`;
         }
 
@@ -384,7 +388,6 @@ export function generateEffectsHTML(ctx) {
             </select></div>`;
         }
 
-        // Settings / Checkbox group
         let checkboxesHtml = '';
         if (manifest.canOverheal) checkboxesHtml += `<label class="flex items-center gap-1.5 cursor-pointer hover:text-white transition whitespace-nowrap bg-slate-900/50 px-2 py-1 rounded"><input type="checkbox" ${payload.overheal ? 'checked' : ''} onchange="${upd('overheal', 'this.checked')}" class="accent-emerald-500 w-3 h-3" /><span class="text-[9px] font-black text-emerald-400 uppercase tracking-wider">Overheal</span></label>`;
         if (manifest.canBlockDuplicates) checkboxesHtml += `<label class="flex items-center gap-1.5 cursor-pointer hover:text-white transition whitespace-nowrap bg-slate-900/50 px-2 py-1 rounded"><input type="checkbox" ${payload.blockDuplicates ? 'checked' : ''} onchange="${upd('blockDuplicates', 'this.checked')}" class="accent-cyan-500 w-3 h-3" /><span class="text-[9px] font-black text-cyan-400 uppercase tracking-wider">Block Dupes</span></label>`;
@@ -402,7 +405,7 @@ export function generateEffectsHTML(ctx) {
                     <label class="text-[10px] font-bold text-amber-400">⚡ Execution Script</label>
                     <div class="flex items-center gap-2">
                         <span class="text-slate-500 font-normal text-[10px]">Vars: (state, target, params, engine, actionDepth) | <a href="../docs.html" target="_blank" class="text-sky-400 hover:underline">📚 API Docs</a></span>
-                        <button type="button" onmousedown="event.preventDefault()" onclick="window.prettifyPayloadScriptAtPath(${gIdx}, ${pIdx}, ${nestedPathJson}, this)" class="bg-slate-800 hover:bg-slate-700 text-amber-300 px-2 py-1 rounded text-[10px] font-bold">Prettify</button>
+                        <button type="button" onmousedown="event.preventDefault()" onclick="window.prettifyPayloadScriptAtPath(${gIdx}, ${pIdx}, ${nestedPathJson}, this)" class="bg-slate-800 hover:bg-slate-700 text-amber-300 px-2 py-1 rounded text-[10px] font-bold disabled:opacity-40">Prettify</button>
                     </div>
                 </div>
                 <textarea onchange="${upd('script', 'this.value')}" rows="8" class="bg-slate-950 border border-slate-700 p-2 rounded text-amber-300 font-mono text-[11px] w-full focus:outline-none focus:border-amber-500">${escapeEditorHtml(payload.script || '')}</textarea>
@@ -411,11 +414,10 @@ export function generateEffectsHTML(ctx) {
                     <span class="font-bold uppercase tracking-wider">Undo Safe</span>
                 </label>
                 <label class="block text-[10px] font-bold text-amber-400 mb-1 mt-2">Script Language Description</label>
-                <input type="text" onchange="${upd('description', 'this.value')}" value="${payload.description || ''}" placeholder="e.g. set {POSS} health to 1" class="bg-slate-950 border border-slate-700 p-1.5 rounded text-white font-bold w-full text-[10px]" />
+                <input type="text" onchange="${upd('description', 'this.value')}" value="${escapeEditorHtml(payload.description || '')}" placeholder="e.g. set {POSS} health to 1" class="bg-slate-950 border border-slate-700 p-1.5 rounded text-white font-bold w-full text-[10px]" />
             </div>`;
         }
 
-        // --- Nested Group Builder ---
         if (manifest.hasNestedGroup && payload.nestedGroup) {
             const ng = payload.nestedGroup;
 
@@ -425,8 +427,8 @@ export function generateEffectsHTML(ctx) {
 
             const conditionalLogicHtml = manifest.hasLogicTree ? `
                 <div class="w-full mb-3 bg-slate-950/70 p-2 rounded border border-amber-700/50">
-                        <label class="block text-[10px] font-black text-amber-400 tracking-wider mb-2">CONDITION MUST PASS</label>
-                        ${generateGroupHTML(`conditional_${gIdx}_${pIdx}${nestedPath.length ? `_${nestedPath.join('_')}` : ''}`, ng.logicTree || { type: 'group', logicalOperator: 'AND', children: [] }, [])}
+                    <label class="block text-[10px] font-black text-amber-400 tracking-wider mb-2">CONDITION MUST PASS</label>
+                    ${generateGroupHTML(`conditional_${gIdx}_${pIdx}${nestedPath.length ? `_${nestedPath.join('_')}` : ''}`, ng.logicTree || { type: 'group', logicalOperator: 'AND', children: [] }, [])}
                 </div>
             ` : '';
 
@@ -437,7 +439,7 @@ export function generateEffectsHTML(ctx) {
             <div class="w-full mt-3 bg-slate-900/80 p-3 rounded-lg border border-fuchsia-700/50 shadow-inner">
                 <div class="flex justify-between items-center mb-3 border-b border-fuchsia-900/50 pb-2">
                    <label class="block text-[11px] font-black text-fuchsia-400 tracking-wider">🎯 ${manifest.hasLogicTree ? 'CONDITIONAL ACTIONS' : 'POST-SUMMON ACTIONS'}</label>
-                   <button type="button" onclick="window.addNestedPayloadAtPath(${gIdx}, ${pIdx}, ${nestedPathJson})" class="text-[10px] bg-fuchsia-600 hover:bg-fuchsia-500 text-white px-3 py-1 rounded shadow transition">+ Add Nested Action</button>
+                   <button type="button" onclick="window.addNestedPayloadAtPath(${gIdx}, ${pIdx}, ${nestedPathJson})" class="text-[10px] bg-fuchsia-600 hover:bg-fuchsia-500 text-white px-3 py-1 rounded shadow transition disabled:opacity-40">+ Add Nested Action</button>
                 </div>
                 ${conditionalLogicHtml}
                 ${!manifest.hasLogicTree ? `<div class="flex flex-wrap gap-3 mb-3 w-full">
@@ -470,12 +472,12 @@ export function generateEffectsHTML(ctx) {
                     <div class="mt-3 pt-3 border-t border-sky-900/50">
                         <div class="flex justify-between items-center mb-2">
                             <label class="block text-[11px] font-black text-sky-400 tracking-wider">ELSE ACTIONS</label>
-                            <button type="button" onclick="window.addElsePayload(${gIdx}, ${pIdx})" class="text-[10px] bg-sky-700 hover:bg-sky-600 text-white px-3 py-1 rounded shadow transition">+ Add Else Action</button>
+                            <button type="button" onclick="window.addElsePayload(${gIdx}, ${pIdx})" class="text-[10px] bg-sky-700 hover:bg-sky-600 text-white px-3 py-1 rounded shadow transition disabled:opacity-40">+ Add Else Action</button>
                         </div>
                         <div class="flex flex-col gap-2">
                             ${(payload.elsePayloads || []).map((elsePayload, elseIndex) =>
-                                renderPayload(elsePayload, gIdx, pIdx, ['else', elseIndex], group)
-                            ).join('')}
+                renderPayload(elsePayload, gIdx, pIdx, ['else', elseIndex], group)
+            ).join('')}
                         </div>
                         ${(payload.elsePayloads || []).length === 0 ? `<div class="text-[10px] text-slate-500 italic mt-2 text-center p-2 border border-dashed border-slate-700 rounded">No else actions defined.</div>` : ''}
                     </div>
@@ -485,7 +487,6 @@ export function generateEffectsHTML(ctx) {
             fullWidthHtml += nestedGroupHtml;
         }
 
-        // --- Container Packaging ---
         const containerClasses = isNested
             ? "flex flex-col gap-2 bg-slate-950 p-2 pl-6 rounded border border-slate-700/60 relative shadow-sm transition-all mt-1 w-full"
             : "flex flex-col gap-2 bg-slate-950 p-3 pl-8 rounded-lg border border-slate-800 relative shadow-md transition-all";
@@ -496,7 +497,7 @@ export function generateEffectsHTML(ctx) {
                 ? `window.removeNestedPayloadAtPath(${gIdx}, ${pIdx}, ${JSON.stringify(nestedPath.slice(0, -1))}, ${nestedPath[nestedPath.length - 1]})`
                 : `window.removePayload(${gIdx}, ${pIdx})`;
 
-        const dragHandles = !isNested ? `
+        const dragHandles = (!isNested && !isReadOnly) ? `
             draggable="true"
             ondragstart="window.handlePayloadDragStart(event, ${gIdx}, ${pIdx})"
             ondragover="window.handlePayloadDragOver(event, ${gIdx})"
@@ -504,12 +505,14 @@ export function generateEffectsHTML(ctx) {
             ondragend="window.handlePayloadDragEnd(event)"
         ` : '';
 
-        const dragIcon = !isNested ? `<div class="absolute left-1.5 top-1/2 -translate-y-1/2 text-slate-600 hover:text-slate-400 cursor-grab active:cursor-grabbing text-lg" title="Drag to reorder">☰</div>` : '';
+        const dragIcon = (!isNested && !isReadOnly)
+            ? `<div class="absolute left-1.5 top-1/2 -translate-y-1/2 text-slate-600 hover:text-slate-400 cursor-grab active:cursor-grabbing text-lg" title="Drag to reorder">☰</div>`
+            : '';
 
         return `
             <div ${dragHandles} class="${containerClasses}">
                 ${dragIcon}
-                <button type="button" onclick="${removeFn}" class="absolute top-1 right-2 text-slate-600 hover:text-red-400 font-black px-1.5 text-[16px] leading-none transition-colors">&times;</button>
+                ${isReadOnly ? '' : `<button type="button" onclick="${removeFn}" class="absolute top-1 right-2 text-slate-600 hover:text-red-400 font-black px-1.5 text-[16px] leading-none transition-colors">&times;</button>`}
                 <div class="w-full flex flex-wrap items-end gap-3 pr-4">
                     <div class="flex-1 min-w-[200px] flex flex-col pb-0.5">
                         <label class="block text-[9px] font-bold text-emerald-500 mb-0.5 uppercase tracking-wider">Action Effect</label>
@@ -537,7 +540,8 @@ export function generateEffectsHTML(ctx) {
     }
 
     const existingCheckbox = document.getElementById('ab-requires-x');
-    const xCheckedStr = (existingCheckbox && existingCheckbox.checked) ? 'checked' : '';
+    const isReqX = requiresX !== undefined ? !!requiresX : !!(existingCheckbox && existingCheckbox.checked);
+    const xCheckedStr = isReqX ? 'checked' : '';
 
     const globalSettingsHtml = `
         <div class="w-full mb-4 bg-slate-900/80 p-3 rounded-lg border border-amber-700/50 shadow-inner flex flex-col md:flex-row items-start md:items-center justify-between gap-3">
@@ -546,7 +550,7 @@ export function generateEffectsHTML(ctx) {
                 <span class="text-[9px] text-slate-400">Require an X value to be provided when assigning this ability to a card.</span>
             </div>
             <label class="flex items-center gap-2 cursor-pointer bg-slate-950 p-2 rounded border border-slate-700 hover:border-amber-500 transition">
-                <input type="checkbox" id="ab-requires-x" class="accent-amber-500 w-4 h-4" ${xCheckedStr} onchange="if(window.updateJSONPreview) window.updateJSONPreview()" />
+                <input type="checkbox" id="ab-requires-x" class="accent-amber-500 w-4 h-4" ${xCheckedStr} onchange="if(window.updateAbilityRequiresX) window.updateAbilityRequiresX(this.checked)" />
                 <span class="text-[10px] font-bold text-amber-300 uppercase tracking-wider">Requires X</span>
             </label>
         </div>
@@ -568,11 +572,13 @@ export function generateEffectsHTML(ctx) {
 
             return `
               <div class="flex flex-col gap-3 bg-slate-900/80 p-4 rounded-xl border border-slate-700 relative shadow-inner">
+                ${isReadOnly ? '' : `
                 <button type="button" onclick="window.removeEffectGroup(${gIdx})" class="absolute top-2 right-2 text-slate-500 hover:text-red-400 font-black px-1.5 bg-slate-950 rounded">&times; Remove Target Group</button>
                 <div class="absolute top-2 right-40 flex gap-1">
                     <button type="button" onclick="window.moveEffectGroup(${gIdx}, -1)" class="bg-slate-800 hover:bg-slate-700 text-white px-2 py-0.5 rounded text-[10px] font-bold shadow ${moveUpDisabled}">↑ Move Up</button>
                     <button type="button" onclick="window.moveEffectGroup(${gIdx}, 1)" class="bg-slate-800 hover:bg-slate-700 text-white px-2 py-0.5 rounded text-[10px] font-bold shadow ${moveDownDisabled}">↓ Move Down</button>
                 </div>
+                `}
                 
                 <div class="flex flex-col gap-2">
                   <h4 class="text-[11px] font-black text-fuchsia-400 uppercase tracking-widest flex items-center gap-1">
@@ -582,7 +588,7 @@ export function generateEffectsHTML(ctx) {
                     <select onchange="window.updateEffectGroup(${gIdx}, 'targetMethod', this.value)" class="bg-slate-950 border border-slate-700 p-1.5 rounded text-white flex-1 font-bold min-w-[200px]">
                       ${(function () {
                     const validTargets = getValidTargetMethods(baseTrigger, scope, actMethod);
-                    if (!validTargets.includes(group.targetMethod)) {
+                    if (!isReadOnly && !validTargets.includes(group.targetMethod)) {
                         group.targetMethod = validTargets.includes('SAME_AS_ACTIVATION') ? 'SAME_AS_ACTIVATION' : validTargets[0];
                     }
                     const labels = {
@@ -598,7 +604,10 @@ export function generateEffectsHTML(ctx) {
                         'AUTO_FIRST': 'Auto-Target FIRST N Valid Below',
                         'AUTO_LAST': 'Auto-Target LAST N Valid Below'
                     };
-                    return validTargets.map(t => `<option value="${t}" ${group.targetMethod === t ? 'selected' : ''}>${labels[t]}</option>`).join('');
+                    const optionsList = isReadOnly && !validTargets.includes(group.targetMethod)
+                        ? [...validTargets, group.targetMethod]
+                        : validTargets;
+                    return optionsList.map(t => `<option value="${t}" ${group.targetMethod === t ? 'selected' : ''}>${labels[t] || t}</option>`).join('');
                 })()}
                     </select>
                     ${['AUTO_RANDOM', 'AUTO_FIRST', 'AUTO_LAST'].includes(group.targetMethod) ? `
@@ -619,7 +628,7 @@ export function generateEffectsHTML(ctx) {
                   ` : ''}
                   
                   <div class="mt-2">
-                     <button type="button" onclick="window.toggleAdvancedLogic('effect', ${gIdx})" class="text-[10px] font-bold text-slate-400 hover:text-fuchsia-400 flex items-center gap-1.5 transition-colors bg-slate-900/80 hover:bg-slate-800 px-3 py-1.5 rounded-lg border border-slate-700/50 w-max">
+                     <button type="button" data-allow-readonly="true" onclick="window.toggleAdvancedLogic('effect', ${gIdx})" class="text-[10px] font-bold text-slate-400 hover:text-fuchsia-400 flex items-center gap-1.5 transition-colors bg-slate-900/80 hover:bg-slate-800 px-3 py-1.5 rounded-lg border border-slate-700/50 w-max">
                        <span style="transform: rotate(${group.showAdvanced ? '90deg' : '0deg'});" class="transition-transform duration-200">▶</span>
                        <span>⚙️ Advanced Filters (Conditions & Scope)</span>
                      </button>
@@ -638,7 +647,7 @@ export function generateEffectsHTML(ctx) {
                 <div class="mt-3 pl-3 md:pl-5 border-l-2 border-emerald-500/30 flex flex-col gap-3">
                    <h5 class="text-[10px] font-black text-slate-400 uppercase tracking-widest flex justify-between items-center pr-2 border-b border-slate-800 pb-1">
                       <span>⚡ Executed Actions (${group.payloads.length})</span>
-                      <button type="button" onclick="window.addPayload(${gIdx})" class="text-emerald-400 hover:text-emerald-300 transition-colors">+ Add Action</button>
+                      ${isReadOnly ? '' : `<button type="button" onclick="window.addPayload(${gIdx})" class="text-emerald-400 hover:text-emerald-300 transition-colors">+ Add Action</button>`}
                    </h5>
                    ${payloadsHtml}
                    ${group.payloads.length === 0 ? `<div class="text-xs text-slate-500 italic">No actions defined for this target.</div>` : ''}

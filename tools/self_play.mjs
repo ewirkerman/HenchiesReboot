@@ -2,14 +2,15 @@
  * Headless Node AI-vs-AI self-play runner for Henchies 2.
  *
  * Loads exported catalogs (`./llm_abilities_export.json`, `./llm_cards_export.json`),
- * runs one or more deterministic matches between two MinimaxAI instances, and writes
- * a concise Markdown digest designed for LLM strategic & algorithmic review.
+ * runs one or more deterministic matches between two MinimaxAI instances, writes
+ * a concise Markdown digest designed for LLM strategic & algorithmic review, and
+ * optionally uploads version-pinned `match_records` to Firestore (`--upload-records`).
  *
  * Example usage (from project root):
  *   node scripts/self_play.mjs --config ./scripts/self_play.config.json
- *   node scripts/self_play.mjs --config ./scripts/self_play.config.json --games 8 --seed 99
+ *   node scripts/self_play.mjs --config ./scripts/self_play.config.json --games 8 --seed 99 --upload-records
  *   node scripts/self_play.mjs --games 2 --budget 500 --seed 42
- *   node scripts/self_play.mjs --games 8 --workers 4 --budget 400 --seed 100
+ *   node scripts/self_play.mjs --games 8 --workers 4 --budget 400 --seed 100 --upload-records
  *   node scripts/self_play.mjs --p1-profile AGGRO --p2-profile CONTROL --p1-avatar Megatonne --p2-avatar Harmonia
  *   node scripts/self_play.mjs --p1-deck ./decks/robot.json --p2-deck ./decks/mythic.json --out ./report.md
  *   node scripts/self_play.mjs --p1-player Alice --p1-deck-name "Robot Rush" --p2-player Bob
@@ -40,6 +41,7 @@ import {
   endTurn,
   executeSacrificeDecision
 } from '../src/engine/flow.js';
+import { captureInitialDecksSnapshot, buildMatchRecord } from '../src/match_records.js';
 import { MinimaxAI, evaluateStateWithProfile } from '../src/ai/minimax_ai.js';
 import { getFreeActionKey } from '../src/ai/base.js';
 import {
@@ -93,14 +95,15 @@ const DEFAULT_ARGS = {
   abilities: './llm_abilities_export.json',
   cards: './llm_cards_export.json',
   out: './self_play_report.md',
-  deckSize: 30
+  deckSize: 30,
+  uploadRecords: false
 };
 
 /**
  * Loads and normalizes a JSON config file.
  * Supports both nested `p1` / `p2` blocks and flat keys (e.g. `p1Profile`).
  */
-function loadConfigFile(configPath) {
+export function loadConfigFile(configPath) {
   const resolved = path.resolve(configPath);
   if (!fs.existsSync(resolved)) {
     throw new Error(`Config file not found: ${resolved}`);
@@ -133,6 +136,7 @@ function loadConfigFile(configPath) {
   setIfDefined('cards', raw.cards);
   setIfDefined('out', raw.out);
   setIfDefined('listDecks', raw.listDecks);
+  setIfDefined('uploadRecords', raw.uploadRecords);
 
   // Flat player keys (optional)
   setIfDefined('p1Profile', raw.p1Profile);
@@ -150,16 +154,20 @@ function loadConfigFile(configPath) {
   setIfDefined('p1AiOptions', raw.p1AiOptions);
   setIfDefined('p2AiOptions', raw.p2AiOptions);
 
-  // Nested `p1` / `p2` player objects (preferred)
+  // With a player, nested `deck` names a Firestore deck; otherwise it is a file path.
   for (const prefix of ['p1', 'p2']) {
     const block = raw[prefix];
     if (!block || typeof block !== 'object' || Array.isArray(block)) continue;
     setIfDefined(`${prefix}Profile`, block.profile);
     setIfDefined(`${prefix}Difficulty`, block.difficulty);
     setIfDefined(`${prefix}Avatar`, block.avatar);
-    setIfDefined(`${prefix}Deck`, block.deck);
     setIfDefined(`${prefix}Player`, block.player);
-    setIfDefined(`${prefix}DeckName`, block.deckName);
+    if (block.player && block.deckName === undefined) {
+      setIfDefined(`${prefix}DeckName`, block.deck);
+    } else {
+      setIfDefined(`${prefix}Deck`, block.deck);
+      setIfDefined(`${prefix}DeckName`, block.deckName);
+    }
     if (block.aiOptions && typeof block.aiOptions === 'object' && !Array.isArray(block.aiOptions)) {
       normalized[`${prefix}AiOptions`] = {
         ...(normalized[`${prefix}AiOptions`] || {}),
@@ -210,6 +218,17 @@ function parseArgs(argv) {
       case '--cards': cliOverrides.cards = next; i++; break;
       case '--out': cliOverrides.out = next; i++; break;
       case '--deck-size': cliOverrides.deckSize = Number(next); i++; break;
+      case '--upload-records':
+        if (next && !next.startsWith('-')) {
+          cliOverrides.uploadRecords = next !== 'false' && next !== '0';
+          i++;
+        } else {
+          cliOverrides.uploadRecords = true;
+        }
+        break;
+      case '--no-upload-records':
+        cliOverrides.uploadRecords = false;
+        break;
       default: break;
     }
   }
@@ -236,6 +255,7 @@ function parseArgs(argv) {
   merged.p2Difficulty = String(merged.p2Difficulty || 'HARD').toUpperCase();
   merged.p1AiOptions = (merged.p1AiOptions && typeof merged.p1AiOptions === 'object') ? merged.p1AiOptions : {};
   merged.p2AiOptions = (merged.p2AiOptions && typeof merged.p2AiOptions === 'object') ? merged.p2AiOptions : {};
+  merged.uploadRecords = Boolean(merged.uploadRecords);
 
   return merged;
 }
@@ -265,6 +285,84 @@ function mapFirestoreDocument(fields) {
     obj[key] = mapFirestoreValue(fields[key]);
   }
   return obj;
+}
+
+/**
+ * Serializes a plain JS value into Firestore REST typed Value format.
+ */
+export function toFirestoreValue(val) {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { nullValue: null };
+    return Number.isInteger(val)
+      ? { integerValue: String(val) }
+      : { doubleValue: val };
+  }
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) {
+    return {
+      arrayValue: {
+        values: val.filter((v) => v !== undefined).map(toFirestoreValue)
+      }
+    };
+  }
+  if (typeof val === 'object') {
+    return {
+      mapValue: {
+        fields: toFirestoreFields(val)
+      }
+    };
+  }
+  return { stringValue: String(val) };
+}
+
+export function toFirestoreFields(obj) {
+  const fields = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v === undefined) continue;
+    fields[k] = toFirestoreValue(v);
+  }
+  return fields;
+}
+
+/**
+ * Batch-uploads completed self-play `match_records` documents to Firestore via REST `:commit`.
+ */
+export async function uploadMatchRecordsToFirestore(records, idToken) {
+  const validRecords = (records || []).filter((r) => r && r.gameId);
+  if (validRecords.length === 0) return 0;
+
+  const commitUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_CONFIG.projectId}/databases/(default)/documents:commit`;
+  const batchSize = 200; // Firestore REST commit limit is 500 writes per request
+  let uploadedCount = 0;
+
+  for (let i = 0; i < validRecords.length; i += batchSize) {
+    const chunk = validRecords.slice(i, i + batchSize);
+    const writes = chunk.map((rec) => ({
+      update: {
+        name: `projects/${FIREBASE_CONFIG.projectId}/databases/(default)/documents/match_records/${encodeURIComponent(rec.gameId)}`,
+        fields: toFirestoreFields(rec)
+      }
+    }));
+
+    const res = await fetch(commitUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ writes })
+    });
+
+    const data = await res.json();
+    if (!res.ok || data?.error) {
+      throw new Error(`Firestore match_records batch upload failed: ${data?.error?.message || res.statusText}`);
+    }
+    uploadedCount += chunk.length;
+  }
+
+  return uploadedCount;
 }
 
 async function authenticateFirebaseAnonymously() {
@@ -462,22 +560,39 @@ function mulberry32(seed) {
 // Catalog Loading & Deck Construction
 // ============================================================================
 
+function normalizeTribeSlug(rawTribe) {
+  return String(rawTribe || '').trim().replace(/^tribe_/i, '').toLowerCase();
+}
+
 function loadCatalogs(abilitiesPath, cardsPath) {
   const rawAbilities = JSON.parse(fs.readFileSync(path.resolve(abilitiesPath), 'utf8'));
   const abilityCatalog = rawAbilities.map((entry) => (entry && entry.input ? entry.input : entry));
 
   const cardCatalog = JSON.parse(fs.readFileSync(path.resolve(cardsPath), 'utf8'));
 
-  // Build tribeCatalog from unique tribe strings present in cardCatalog
+  // Build canonical tribeCatalog keyed by normalized tribe slug so mixed raw strings
+  // (e.g. "Undead" and "tribe_undead") collapse to a single canonical `tribe_<slug>` entry.
   const tribeMap = new Map();
   for (const card of cardCatalog) {
     if (!card?.tribe) continue;
-    const raw = String(card.tribe);
-    if (!tribeMap.has(raw)) {
-      const cleanName = raw.replace(/^tribe_/i, '');
-      tribeMap.set(raw, {
-        id: raw,
-        name: cleanName.charAt(0).toUpperCase() + cleanName.slice(1)
+    const raw = String(card.tribe).trim();
+    const cleanLower = normalizeTribeSlug(raw);
+    if (!cleanLower) continue;
+
+    const canonicalName = cleanLower
+      .split('_')
+      .map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : ''))
+      .join(' ');
+    const isNeutral = cleanLower === 'carnie' || cleanLower === 'generic';
+    const canonicalId = isNeutral
+      ? canonicalName
+      : (raw.toLowerCase().startsWith('tribe_') ? raw.toLowerCase() : `tribe_${cleanLower}`);
+
+    const existing = tribeMap.get(cleanLower);
+    if (!existing || (!existing.id.startsWith('tribe_') && canonicalId.startsWith('tribe_'))) {
+      tribeMap.set(cleanLower, {
+        id: canonicalId,
+        name: canonicalName
       });
     }
   }
@@ -505,8 +620,8 @@ function isCollectibleCard(card) {
 
 function isCarnieOrGeneric(tribe) {
   if (!tribe) return true;
-  const t = String(tribe).toLowerCase();
-  return t === 'carnie' || t === 'tribe_carnie' || t === 'generic' || t === 'tribe_generic';
+  const t = normalizeTribeSlug(tribe);
+  return !t || t === 'carnie' || t === 'generic';
 }
 
 function buildDeckFromFile(deckPath, cardCatalog) {
@@ -542,10 +657,10 @@ function buildAutoDeck(cardCatalog, avatarQuery, deckSize, rng, fallbackIndex = 
     avatar = avatars[fallbackIndex % avatars.length];
   }
 
-  const avatarTribe = String(avatar.tribe || '').toLowerCase();
+  const avatarTribe = normalizeTribeSlug(avatar.tribe);
   const nonAvatars = cardCatalog.filter((c) => isCollectibleCard(c) && c.type !== 'avatar');
 
-  const tribePool = nonAvatars.filter((c) => String(c.tribe || '').toLowerCase() === avatarTribe);
+  const tribePool = nonAvatars.filter((c) => normalizeTribeSlug(c.tribe) === avatarTribe);
   const neutralPool = nonAvatars.filter((c) => isCarnieOrGeneric(c.tribe));
   const combinedPool = [...tribePool, ...tribePool, ...neutralPool]; // weight toward tribal synergy
   const sourcePool = combinedPool.length > 0 ? combinedPool : nonAvatars;
@@ -571,6 +686,10 @@ function buildAutoDeck(cardCatalog, avatarQuery, deckSize, rng, fallbackIndex = 
 function hydrateDeck(rawDeck, abilityCatalog, playerId) {
   return rawDeck.map((card) => {
     const inst = instantiateEntity(card, abilityCatalog, null, playerId);
+    // Preserve card version metadata on hydrated entity for match_records snapshotting
+    if (card.version !== undefined && inst.version === undefined) {
+      inst.version = card.version;
+    }
     // Remove pre-stamped instanceId so initGame/joinGame assigns canonical p1_/p2_ IDs
     delete inst.instanceId;
     return inst;
@@ -680,10 +799,11 @@ function hasReadyAttacker(state, playerId) {
 // Single Match Runner
 // ============================================================================
 
-function runSingleGame(gameIndex, args, catalogs, preloadedDecks = {}) {
+function runSingleGame(gameIndex, args, catalogs, preloadedDecks = {}, runId = 'SP_LOCAL') {
   const { abilityCatalog, cardCatalog, tribeCatalog } = catalogs;
   const gameSeed = (args.seed + (gameIndex * 7919)) >>> 0;
   const deckRng = mulberry32(gameSeed ^ 0x517CC1B7);
+  const matchGameId = `${runId}_g${gameIndex + 1}`;
 
   const rawP1Deck = preloadedDecks.p1
     ? preloadedDecks.p1.cards
@@ -700,7 +820,7 @@ function runSingleGame(gameIndex, args, catalogs, preloadedDecks = {}) {
   const p2Deck = hydrateDeck(rawP2Deck, abilityCatalog, 'player2');
 
   const state = initGame(
-    `selfplay_${gameIndex + 1}`,
+    matchGameId,
     `AI_P1(${args.p1Profile})`,
     p1Deck,
     abilityCatalog,
@@ -710,7 +830,22 @@ function runSingleGame(gameIndex, args, catalogs, preloadedDecks = {}) {
   state.rngSeed = gameSeed;
   joinGame(state, `AI_P2(${args.p2Profile})`, p2Deck);
   state.players.player1.isAI = true;
+  state.players.player1.aiProfile = args.p1Profile;
+  state.players.player1.aiDifficulty = args.p1Difficulty;
+  state.players.player1.aiBudgetMs = Number(args.p1AiOptions?.timeBudgetMs) || args.budget;
   state.players.player2.isAI = true;
+  state.players.player2.aiProfile = args.p2Profile;
+  state.players.player2.aiDifficulty = args.p2Difficulty;
+  state.players.player2.aiBudgetMs = Number(args.p2AiOptions?.timeBudgetMs) || args.budget;
+  if (preloadedDecks.p1?.deckName) state.players.player1.deckId = preloadedDecks.p1.deckName;
+  if (preloadedDecks.p2?.deckName) state.players.player2.deckId = preloadedDecks.p2.deckName;
+
+  // Capture untouched starting decks before Turn 1 setup mutates zones
+  const initialDecks = args.uploadRecords
+    ? captureInitialDecksSnapshot(state, cardCatalog, abilityCatalog)
+    : null;
+  const matchStartedAt = Date.now();
+
   state.debugConfig = { suppressAll: true };
   state.isReconstructing = true; // Silence verbose engine console.log spam
 
@@ -919,11 +1054,39 @@ function runSingleGame(gameIndex, args, catalogs, preloadedDecks = {}) {
     console.info = origInfo;
   }
 
+  const matchEndedAt = Date.now();
   const p1Dead = isPlayerDead(state, 'player1');
   const p2Dead = isPlayerDead(state, 'player2');
   let winner = 'DRAW / TURN_CAP';
   if (p1Dead && !p2Dead) winner = 'player2';
   else if (p2Dead && !p1Dead) winner = 'player1';
+
+  const isDecided = winner === 'player1' || winner === 'player2';
+  const matchRecord = args.uploadRecords
+    ? buildMatchRecord({
+      gameId: matchGameId,
+      roomData: {
+        queueType: 'self_play',
+        isOpen: false,
+        startedAt: matchStartedAt,
+        endedAt: matchEndedAt,
+        firstPlayerSlot: 'player1',
+        initialDecks,
+        players: {
+          player1Name: state.players.player1.name,
+          player2Name: state.players.player2.name
+        }
+      },
+      finalState: state,
+      completionMeta: {
+        endedAt: matchEndedAt,
+        winnerSlot: isDecided ? winner : null,
+        endReason: isDecided ? 'avatar_defeated' : (p1Dead && p2Dead ? 'draw' : 'turn_cap')
+      },
+      catalogCards: cardCatalog,
+      catalogAbilities: abilityCatalog
+    })
+    : null;
 
   const totalDecisions = metrics.actions + metrics.passes;
   const avgMs = totalDecisions > 0 ? (metrics.totalSearchMs / totalDecisions) : 0;
@@ -954,7 +1117,8 @@ function runSingleGame(gameIndex, args, catalogs, preloadedDecks = {}) {
     avgMs,
     avgAbsDrift,
     anomaliesCount: anomalies.length,
-    markdown: [...header, ...lines].join('\n')
+    markdown: [...header, ...lines].join('\n'),
+    matchRecord
   };
 }
 
@@ -971,7 +1135,7 @@ function resolveWorkerCount(requestedWorkers, totalGames) {
   return Math.min(totalGames, Math.max(1, cpuCount - 1));
 }
 
-function runGamesInWorkerPool(args, catalogs, preloadedDecks, workerCount) {
+function runGamesInWorkerPool(args, catalogs, preloadedDecks, workerCount, runId) {
   return new Promise((resolve, reject) => {
     const results = new Array(args.games);
     const pendingIndices = Array.from({ length: args.games }, (_, idx) => idx);
@@ -1004,7 +1168,7 @@ function runGamesInWorkerPool(args, catalogs, preloadedDecks, workerCount) {
 
     for (let i = 0; i < workerCount; i++) {
       const worker = new Worker(new URL(import.meta.url), {
-        workerData: { args, catalogs, preloadedDecks }
+        workerData: { args, catalogs, preloadedDecks, runId }
       });
       workers.push(worker);
 
@@ -1109,25 +1273,38 @@ async function main() {
   }
 
   const workerCount = resolveWorkerCount(args.workers, args.games);
+  const runId = `SP_${Date.now()}_s${args.seed}`;
 
   console.log(
     `Loaded ${catalogs.abilityCatalog.length} abilities, ${catalogs.cardCatalog.length} cards, ` +
     `${catalogs.tribeCatalog.length} tribes. Running ${args.games} game(s) at ${args.budget}ms/move ` +
-    `across ${workerCount} worker(s)...`
+    `across ${workerCount} worker(s)...` +
+    (args.uploadRecords ? ` [Firestore upload enabled: ${runId}]` : '')
   );
 
   let results;
   if (workerCount > 1) {
-    results = await runGamesInWorkerPool(args, catalogs, preloadedDecks, workerCount);
+    results = await runGamesInWorkerPool(args, catalogs, preloadedDecks, workerCount, runId);
   } else {
     results = [];
     for (let g = 0; g < args.games; g++) {
-      const res = runSingleGame(g, args, catalogs, preloadedDecks);
+      const res = runSingleGame(g, args, catalogs, preloadedDecks, runId);
       results.push(res);
       console.log(
         `Game ${g + 1}/${args.games}: Winner=${res.winner} | Turns=${res.turns} | ` +
         `Avg=${res.avgMs.toFixed(0)}ms | Avg|MIN drift|=${res.avgAbsDrift.toFixed(1)} | Anomalies=${res.anomaliesCount}`
       );
+    }
+  }
+
+  if (args.uploadRecords) {
+    const recordsToUpload = results.map((r) => r.matchRecord).filter(Boolean);
+    if (recordsToUpload.length > 0) {
+      if (!authCache.token) {
+        authCache.token = await authenticateFirebaseAnonymously();
+      }
+      const uploaded = await uploadMatchRecordsToFirestore(recordsToUpload, authCache.token);
+      console.log(`📊 Uploaded ${uploaded} self-play match record(s) to Firestore (queueType: "self_play").`);
     }
   }
 
@@ -1156,14 +1333,14 @@ if (isMainThread && process.argv[1] && path.resolve(process.argv[1]) === fileURL
     process.exitCode = 1;
   });
 } else if (!isMainThread && parentPort) {
-  const { args, catalogs, preloadedDecks } = workerData;
+  const { args, catalogs, preloadedDecks, runId } = workerData;
   parentPort.on('message', (msg) => {
     if (msg?.done) {
       parentPort.close();
       return;
     }
     try {
-      const result = runSingleGame(msg.gameIndex, args, catalogs, preloadedDecks);
+      const result = runSingleGame(msg.gameIndex, args, catalogs, preloadedDecks, runId);
       parentPort.postMessage({ ok: true, gameIndex: msg.gameIndex, result });
     } catch (err) {
       parentPort.postMessage({

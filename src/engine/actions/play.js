@@ -3,15 +3,19 @@ import {
     cloneEntityFast,
     findEntityLocation,
     hasEngineFlag,
+    isFieldZone,
     markHiddenInformationReveal,
     moveEntity,
     normalizeEntityCooldownGroups
 } from '../utils.js';
-import { resolveTargetById } from '../targeting.js';
+import { FieldAction } from './field.js';
 import { SetStatAction } from './set_stat.js';
 
 export class PlayAction extends Action {
     execute(engine) {
+        const loc = findEntityLocation(engine, this.payload.target);
+        const ownerId = loc ? loc.playerId : (this.payload.target?.ownerId || engine.state.activePlayerId);
+
         const instance = cloneEntityFast(this.payload.target, null);
         instance._cowPile = false;
         instance.maxHealth = instance.maxHealth || instance.health || 1;
@@ -22,7 +26,9 @@ export class PlayAction extends Action {
         normalizeEntityCooldownGroups(instance);
 
         // Spells go to the equator temporarily so they exist in a valid zone before being Trashed
-        let destZone = (instance.type === 'artifact' || instance.type === 'equipment' || instance.type === 'spell') ? 'equator' : (instance.type === 'boon' ? 'avatar' : (this.payload.targetLine || 'back'));
+        let destZone = (instance.type === 'artifact' || instance.type === 'equipment' || instance.type === 'spell')
+            ? 'equator'
+            : (instance.type === 'boon' ? 'avatar' : (this.payload.targetLine || 'back'));
 
         if (instance.type === 'unit') {
             instance.defaultLine = instance.defaultLine || 'mid';
@@ -31,31 +37,10 @@ export class PlayAction extends Action {
             }
         }
 
-        const loc = findEntityLocation(engine, this.payload.target);
-        const ownerId = loc ? loc.playerId : engine.state.activePlayerId;
-        markHiddenInformationReveal(engine, loc, ownerId, destZone);
-        if (loc && loc.array) loc.array.splice(loc.index, 1);
-
-        moveEntity(engine, instance, ownerId, destZone);
-
-        this.payload.target = instance;
-
-        if (instance.type === 'unit') {
-            instance.line = instance.defaultLine || 'mid';
-
-            if (destZone !== instance.line) {
-                const tempEffect = new SetStatAction({
-                    source: instance,
-                    target: instance,
-                    stat: 'line',
-                    amount: destZone,
-                    duration: 'TEMPORARY'
-                });
-                tempEffect.execute(engine);
-            } else {
-                instance.line = destZone;
-            }
+        if (loc && loc.array) {
+            loc.array[loc.index] = instance;
         }
+        this.payload.target = instance;
 
         if (!engine.state?.simulation) {
             // Emit a clean, structured history entry (no raw [instanceId=...] in player-facing text)
@@ -88,25 +73,49 @@ export class PlayAction extends Action {
             });
         }
 
-        const ctx = this.payload.eventContext || {};
-        if (ctx.chosenAbilityId) {
-            const ability = instance.abilities?.find(a => a.abilityId === ctx.chosenAbilityId);
-            if (ability && ability.trigger === 'PLAY_OPTIONAL') {
-                const targetEntity = ctx.abilityTargetId
-                    ? resolveTargetById(engine.state, ctx.abilityTargetId)
-                    : null;
-                engine.processingDepth++;
-                engine.executeAbility(ability, instance, { target: targetEntity, eventContext: ctx }, ownerId);
-                engine.processingDepth--;
-            }
-        }
+        if (instance.type !== 'spell' && isFieldZone(destZone)) {
+            const FieldActionClass = ACTION_REGISTRY['FIELD'] || FieldAction;
+            const fielded = new FieldActionClass({
+                source: this.payload.source,
+                target: instance,
+                destination: destZone,
+                eventContext: this.payload.eventContext,
+                actingPlayerId: ownerId,
+                _ownerId: ownerId,
+                _allowUnlocated: !loc,
+                _suppressHistoryLog: true,
+                _onPlaced: (eng, placed, finalZone) => {
+                    if (placed.type === 'unit') {
+                        placed.line = placed.defaultLine || 'mid';
+                        if (finalZone !== placed.line) {
+                            const tempEffect = new SetStatAction({
+                                source: placed,
+                                target: placed,
+                                stat: 'line',
+                                amount: finalZone,
+                                duration: 'TEMPORARY'
+                            });
+                            tempEffect.execute(eng);
+                        } else {
+                            placed.line = finalZone;
+                        }
+                    }
+                }
+            }).run(engine);
 
-        if (instance.type !== 'spell' && engine.utils.isFieldZone(destZone)) {
-            engine.emit('FIELD', { source: this.payload.source, target: instance, eventContext: this.payload.eventContext });
-            engine.emit('BE_FIELDED', { source: this.payload.source, target: instance, eventContext: this.payload.eventContext });
-            engine.emit('ON_FIELD', { source: this.payload.source, target: instance, eventContext: this.payload.eventContext });
-            engine.emit('ON_BE_FIELDED', { source: this.payload.source, target: instance, eventContext: this.payload.eventContext });
+            // If WOULD_FIELD / WOULD_BE_FIELDED cancelled entering the field, move the spent card
+            // out of hand/deck into discard rather than leaving it unspent in hand/deck.
+            if (!fielded) {
+                const postLoc = findEntityLocation(engine, instance);
+                if (postLoc && (postLoc.zone === 'hand' || postLoc.zone === 'deck')) {
+                    moveEntity(engine, instance, ownerId, 'discard');
+                }
+            }
         } else if (instance.type === 'spell') {
+            markHiddenInformationReveal(engine, loc, ownerId, destZone);
+            if (loc && loc.array) loc.array.splice(loc.index, 1);
+            moveEntity(engine, instance, ownerId, destZone);
+
             // Trigger the TRASH sequence for spells to properly move them to the discard pile
             const TrashAction = ACTION_REGISTRY['TRASH'];
             if (TrashAction) {

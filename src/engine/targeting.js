@@ -133,10 +133,19 @@ function isDefaultPlayAbility(ability) {
     return DEFAULT_PLAY_TRIGGERS_SET.has(trigger);
 }
 
-function checkAttackTargetValidity(state, attacker, target, usePerception) {
+/**
+ * Determines whether a defending entity actively occupies/blocks its battleline
+ * from the attacker's visibility perspective (independent of attacker-side target restrictions like Timid).
+ */
+function canOccupyBattleline(state, target, usePerception) {
     if (target.type === 'boon') return false;
-    if (isTimidAgainst(state, attacker, target)) return false;
     if (isHidden(state, target) && !usePerception) return false;
+    return true;
+}
+
+function checkAttackTargetValidity(state, attacker, target, usePerception) {
+    if (!canOccupyBattleline(state, target, usePerception)) return false;
+    if (isTimidAgainst(state, attacker, target)) return false;
     return true;
 }
 
@@ -160,17 +169,22 @@ function getFieldTargets(state, targetPlayerId, attacker, usePerception, enforce
         return allValidTargets;
     }
 
-    // Fast path when enforcing battlelines: check taunt first, then front->sheltered, bodyguard/avatar, sideline
+    // Fast path when enforcing battlelines: check taunt first, then front->sheltered, bodyguard/avatar, sideline.
+    // An active blocker in taunt (or the foremost occupied battleline) locks targeting to that line
+    // even if attacker-specific restrictions (such as Timid against a Taunting Avatar) filter out the blocker itself.
     const tauntArr = lines.taunt;
     if (tauntArr && tauntArr.length > 0) {
+        let hasActiveTaunter = false;
         const tauntTargets = [];
         for (let i = 0; i < tauntArr.length; i++) {
             const ent = tauntArr[i];
-            if (checkAttackTargetValidity(state, attacker, ent, usePerception)) {
+            if (!canOccupyBattleline(state, ent, usePerception)) continue;
+            hasActiveTaunter = true;
+            if (!isTimidAgainst(state, attacker, ent)) {
                 tauntTargets.push({ id: ent.instanceId || ent.id, line: 'taunt', playerId: targetPlayerId });
             }
         }
-        if (tauntTargets.length > 0) return tauntTargets;
+        if (hasActiveTaunter) return tauntTargets;
     }
 
     const validTargets = [];
@@ -178,15 +192,16 @@ function getFieldTargets(state, targetPlayerId, attacker, usePerception, enforce
         const lineName = BATTLELINE_ORDER[li];
         const arr = lines[lineName];
         if (!arr || arr.length === 0) continue;
-        let foundInLine = false;
+        let hasActiveBlockerInLine = false;
         for (let i = 0; i < arr.length; i++) {
             const ent = arr[i];
-            if (checkAttackTargetValidity(state, attacker, ent, usePerception)) {
+            if (!canOccupyBattleline(state, ent, usePerception)) continue;
+            hasActiveBlockerInLine = true;
+            if (!isTimidAgainst(state, attacker, ent)) {
                 validTargets.push({ id: ent.instanceId || ent.id, line: lineName, playerId: targetPlayerId });
-                foundInLine = true;
             }
         }
-        if (foundInLine) break;
+        if (hasActiveBlockerInLine) break;
     }
 
     let foundBodyguard = false;
@@ -194,9 +209,10 @@ function getFieldTargets(state, targetPlayerId, attacker, usePerception, enforce
     if (bgArr && bgArr.length > 0) {
         for (let i = 0; i < bgArr.length; i++) {
             const ent = bgArr[i];
-            if (checkAttackTargetValidity(state, attacker, ent, usePerception)) {
+            if (!canOccupyBattleline(state, ent, usePerception)) continue;
+            foundBodyguard = true;
+            if (!isTimidAgainst(state, attacker, ent)) {
                 validTargets.push({ id: ent.instanceId || ent.id, line: 'bodyguard', playerId: targetPlayerId });
-                foundBodyguard = true;
             }
         }
     }
@@ -290,7 +306,9 @@ function checkSpecificLogicValidityForEntity(engine, state, ability, targetEntit
     if (!targetEntity) return false;
 
     if (ability.activation?.logicTree) {
-        if (!engine.evaluateLogicTree(ability.activation.logicTree, targetEntity, sourceEntity, null)) return false;
+        if (!engine.evaluateLogicTree(ability.activation.logicTree, targetEntity, sourceEntity, null, null, ability.paramX, ability)) {
+            return false;
+        }
     }
 
     if (!checkCostTargetValidity(state, targetEntity, ability, 'SAME_AS_ACTIVATION')) return false;
@@ -619,7 +637,7 @@ function hasValidEffectTargets(getEngine, state, playerId, entity, ability) {
                 if (pool.length > 0) return true;
             } else {
                 for (let i = 0; i < pool.length; i++) {
-                    if (engine.evaluateLogicTree(group.logicTree, pool[i], entity, null)) {
+                    if (engine.evaluateLogicTree(group.logicTree, pool[i], entity, null, null, ability.paramX, ability)) {
                         return true;
                     }
                 }
@@ -718,7 +736,7 @@ function buildAbilityAction(state, playerId, entity, ability, inHand, zone, getE
             });
         if (validTargets.length === 0) return null;
     } else if (ability.activation?.logicTree) {
-        if (!getEngine().evaluateLogicTree(ability.activation.logicTree, entity, entity, null)) {
+        if (!getEngine().evaluateLogicTree(ability.activation.logicTree, entity, entity, null, null, ability.paramX, ability)) {
             return null;
         }
     }
@@ -812,7 +830,7 @@ export function getEntityAvailableActions(state, playerId, entityId, preResolved
                             hasStalledMandatoryTargeting = true;
                         }
                     } else if (entity.type === 'spell') {
-                        if (ab.activation?.logicTree && !getEngine().evaluateLogicTree(ab.activation.logicTree, entity, entity, null)) {
+                        if (ab.activation?.logicTree && !getEngine().evaluateLogicTree(ab.activation.logicTree, entity, entity, null, null, ab.paramX, ab)) {
                             hasStalledMandatoryTargeting = true;
                         } else if (!hasValidEffectTargets(getEngine, state, playerId, entity, ab)) {
                             hasStalledMandatoryTargeting = true;

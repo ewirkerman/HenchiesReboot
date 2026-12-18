@@ -201,6 +201,80 @@ function describeEntity(entity) {
     return `${entity.name || 'Unknown'}#${entity.instanceId || entity.id || 'no-id'}`;
 }
 
+function formatEntityDiag(state, entity) {
+    if (!entity) return 'none';
+    const name = entity.name || 'Unnamed';
+    const cardId = entity.id || entity.cardId || 'no-id';
+    const instanceId = entity.instanceId || 'no-instance';
+    const type = entity.type || 'unknown';
+    const loc = state?.players ? findEntityLocation(state, entity) : null;
+    const owner = entity.ownerId || loc?.playerId || (state?.players ? getOwnerId(state, entity) : null) || 'unknown';
+    const zone = loc
+        ? (loc.host ? `attachment(host=${loc.host.name || loc.host.instanceId || 'unknown'})` : loc.zone)
+        : 'unlocated';
+    return `'${name}' [cardId=${cardId}, instanceId=${instanceId}, type=${type}, owner=${owner}, zone=${zone}]`;
+}
+
+function treeContainsNode(tree, targetNode) {
+    if (!tree || !targetNode) return false;
+    if (tree === targetNode) return true;
+    if (Array.isArray(tree.children)) {
+        for (let i = 0; i < tree.children.length; i++) {
+            if (treeContainsNode(tree.children[i], targetNode)) return true;
+        }
+    }
+    return false;
+}
+
+function resolveLogicTreeAbilityDiag(state, source, node, eventPayload, explicitAbility = null) {
+    let resolved = explicitAbility;
+
+    if (!resolved) {
+        const abId =
+            eventPayload?.sourceAbilityId ||
+            eventPayload?.abilityId ||
+            eventPayload?.eventContext?.chosenAbilityId ||
+            eventPayload?.eventContext?.abilityId;
+        if (abId) {
+            resolved = EngineUtils.lookupCatalogAbility(state, abId, source);
+        }
+    }
+
+    if (!resolved && Array.isArray(source?.abilities)) {
+        for (let i = 0; i < source.abilities.length; i++) {
+            const ab = source.abilities[i];
+            if (!ab || typeof ab !== 'object') continue;
+            if (treeContainsNode(ab.activation?.logicTree, node)) {
+                resolved = ab;
+                break;
+            }
+            if (Array.isArray(ab.effects)) {
+                let matchedEffectTree = false;
+                for (let gi = 0; gi < ab.effects.length; gi++) {
+                    if (treeContainsNode(ab.effects[gi]?.logicTree, node)) {
+                        matchedEffectTree = true;
+                        break;
+                    }
+                }
+                if (matchedEffectTree) {
+                    resolved = ab;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (resolved && typeof resolved === 'object') {
+        return `'${resolved.name || 'Unnamed'}' (abilityId=${resolved.abilityId || 'unknown'})`;
+    }
+    const fallbackId =
+        eventPayload?.sourceAbilityId ||
+        eventPayload?.abilityId ||
+        eventPayload?.eventContext?.abilityId ||
+        'unknown';
+    return `'Unknown' (abilityId=${fallbackId})`;
+}
+
 export class GameEngine {
     constructor(state) {
         this.state = state || {};
@@ -606,6 +680,21 @@ export class GameEngine {
             return true;
         }
 
+        if (cleanEvt === 'ON_BE_PLAYED' && (
+            cleanTrig === 'PLAY_OPTIONAL' ||
+            cleanTrig === 'ON_PLAY_OPTIONAL' ||
+            cleanTrig === 'ON_BE_PLAYED_OPTIONAL'
+        )) {
+            return true;
+        }
+
+        if (cleanEvt === 'WOULD_BE_PLAYED' && (
+            cleanTrig === 'WOULD_PLAY_OPTIONAL' ||
+            cleanTrig === 'WOULD_BE_PLAYED_OPTIONAL'
+        )) {
+            return true;
+        }
+
         if (!payload?.playerId) return false;
 
         if (cleanTrig.startsWith('OWN_TURN_')) {
@@ -672,6 +761,19 @@ export class GameEngine {
                 this.debugConfig?.enableNearMisses ||
                 this._isWatched(ability.abilityId, ent.instanceId)
             );
+
+            const upperMatchedTrigger = getUpperTrigger(matchedTrigger);
+            if (
+                (upperMatchedTrigger === 'PLAY_OPTIONAL' ||
+                    upperMatchedTrigger === 'ON_PLAY_OPTIONAL' ||
+                    upperMatchedTrigger === 'ON_BE_PLAYED_OPTIONAL' ||
+                    upperMatchedTrigger === 'WOULD_PLAY_OPTIONAL' ||
+                    upperMatchedTrigger === 'WOULD_BE_PLAYED_OPTIONAL') &&
+                payload?.eventContext?.chosenAbilityId !== ability.abilityId
+            ) {
+                if (shouldLog) this._logNearMiss(ability, ent, 'Optional play ability was not selected');
+                continue;
+            }
 
             if (this.activeChainAbilities.has(ability.instanceId)) {
                 if (shouldLog) this._logNearMiss(ability, ent, 'Active chain loop prevented execution');
@@ -800,7 +902,7 @@ export class GameEngine {
                     if (triggerPayload.target?.instanceId === evalEntity.instanceId) evalLKI = triggerPayload._lkiTargetAbilities;
                 }
 
-                if (!this.evaluateLogicTree(ability.activation.logicTree, evalEntity, ent, triggerPayload, evalLKI, ability.paramX)) {
+                if (!this.evaluateLogicTree(ability.activation.logicTree, evalEntity, ent, triggerPayload, evalLKI, ability.paramX, ability)) {
                     isValid = false;
                     rejectReason = 'LogicTree evaluated to false';
                 }
@@ -983,7 +1085,10 @@ export class GameEngine {
             }
 
         } catch (error) {
-            console.error(`[Engine] CRITICAL ERROR executing ability '${ability?.name}':`, error);
+            console.error(
+                `[Engine] CRITICAL ERROR executing ability '${ability?.name || 'Unknown'}' (abilityId=${ability?.abilityId || 'unknown'}) on Card ${formatEntityDiag(this.state, source)}:`,
+                error
+            );
         }
     }
 
@@ -1044,6 +1149,28 @@ export class GameEngine {
             return false;
         }
 
+        const isReuseReadinessExempt = Boolean(
+            cost.readinessCost &&
+            cost.readinessCost !== 'NONE' &&
+            cost.reuseIgnoresReadiness &&
+            previousUses > 0
+        );
+        if (!cost.freeAction && !isHandAct && !isReuseReadinessExempt) {
+            const readinessDelta = cost.readinessCost === 'EXHAUSTS'
+                ? -2
+                : (cost.readinessCost === 'UNREADIES' ? -1 : 0);
+            if (readinessDelta < 0 && !EngineUtils.hasEngineFlag(this.state, source, 'TIRELESS')) {
+                const rawReadiness = Number(source?.readiness);
+                const currentReadiness = Number.isNaN(rawReadiness) ? 0 : rawReadiness;
+                if (currentReadiness + readinessDelta < getReadinessFloor(this.state, source)) {
+                    if (shouldLog) {
+                        this._logNearMiss(ability, source, `Insufficient readiness (${currentReadiness})`);
+                    }
+                    return false;
+                }
+            }
+        }
+
         const lifetimeUses = source.lifetimeAbilityUses?.[ability.abilityId] || 0;
         const escalateAmount = cost.escalates ? lifetimeUses : 0;
 
@@ -1088,7 +1215,6 @@ export class GameEngine {
             source.lifetimeAbilityUses[ability.abilityId] = (source.lifetimeAbilityUses[ability.abilityId] || 0) + 1;
         }
 
-        const isReuseReadinessExempt = cost.readinessCost && cost.readinessCost !== 'NONE' && cost.reuseIgnoresReadiness && previousUses > 0;
         let readinessPaid = 'NONE';
         if (!cost.freeAction && !isHandAct && !isReuseReadinessExempt) {
             if (cost.readinessCost === 'EXHAUSTS') {
@@ -1148,7 +1274,7 @@ export class GameEngine {
 
             const candidates = this.findEntitiesInScope(group.quickTargeting, callingPlayerId, false);
             return candidates.filter(candidate =>
-                this.evaluateLogicTree(group.logicTree, candidate, source, eventPayload, null, ability.paramX)
+                this.evaluateLogicTree(group.logicTree, candidate, source, eventPayload, null, ability.paramX, ability)
             );
         };
         const getRandomTargetCount = (group, parentPayload = null) => {
@@ -1184,7 +1310,7 @@ export class GameEngine {
             const candidates = this.findEntitiesInScope(group.quickTargeting, callingPlayerId, false);
             try {
                 return candidates.filter(candidate =>
-                    this.evaluateLogicTree(group.logicTree, candidate, source, eventPayload, null, ability.paramX)
+                    this.evaluateLogicTree(group.logicTree, candidate, source, eventPayload, null, ability.paramX, ability)
                 ).length;
             } catch {
                 return null;
@@ -1209,7 +1335,7 @@ export class GameEngine {
                     pool = [];
                     for (let i = 0; i < rawPool.length; i++) {
                         const ent = rawPool[i];
-                        if (this.evaluateLogicTree(group.logicTree, ent, source, eventPayload, null, ability.paramX)) {
+                        if (this.evaluateLogicTree(group.logicTree, ent, source, eventPayload, null, ability.paramX, ability)) {
                             pool.push(ent);
                         }
                     }
@@ -1277,6 +1403,15 @@ export class GameEngine {
                         actionPayload.sourceAbilityOrigin = ability.origin;
                         actionPayload.targetMethod = group.targetMethod;
                         actionPayload.paramX = ability.paramX;
+
+                        if (payload.type === 'CUSTOM_SCRIPT') {
+                            actionPayload.sourceAbilityName = ability.name;
+                            Object.defineProperty(actionPayload, '_abilitySource', {
+                                value: source,
+                                enumerable: false,
+                                configurable: true
+                            });
+                        }
 
                         const action = new ActionClass(actionPayload);
                         action.run(this);
@@ -1368,7 +1503,7 @@ export class GameEngine {
         return filtered;
     }
 
-    evaluateLogicTree(node, entity, source, eventPayload, lkiAbilities = null, paramX = null) {
+    evaluateLogicTree(node, entity, source, eventPayload, lkiAbilities = null, paramX = null, ability = null) {
         if (!node) return true;
 
         // Resolve paramX with fallback chain: passed paramX -> payload paramX -> source entity ability slot
@@ -1377,7 +1512,7 @@ export class GameEngine {
             resolvedParamX = eventPayload?.paramX ?? eventPayload?.eventContext?.paramX ?? null;
         }
         if ((resolvedParamX === null || resolvedParamX === undefined) && source?.abilities) {
-            const currentAbId = eventPayload?.sourceAbilityId || eventPayload?.eventContext?.abilityId;
+            const currentAbId = ability?.abilityId || eventPayload?.sourceAbilityId || eventPayload?.eventContext?.abilityId;
             let matchedAb = null;
             for (let i = 0; i < source.abilities.length; i++) {
                 const a = source.abilities[i];
@@ -1396,14 +1531,14 @@ export class GameEngine {
             if (!children || children.length === 0) return true;
             if (node.logicalOperator === 'OR') {
                 for (let i = 0; i < children.length; i++) {
-                    if (this.evaluateLogicTree(children[i], entity, source, eventPayload, lkiAbilities, resolvedParamX)) {
+                    if (this.evaluateLogicTree(children[i], entity, source, eventPayload, lkiAbilities, resolvedParamX, ability)) {
                         return true;
                     }
                 }
                 return false;
             } else {
                 for (let i = 0; i < children.length; i++) {
-                    if (!this.evaluateLogicTree(children[i], entity, source, eventPayload, lkiAbilities, resolvedParamX)) {
+                    if (!this.evaluateLogicTree(children[i], entity, source, eventPayload, lkiAbilities, resolvedParamX, ability)) {
                         return false;
                     }
                 }
@@ -1413,225 +1548,264 @@ export class GameEngine {
             const context = node.context || 'EVAL_TARGET';
             let targetEnt = entity;
             const checkAttr = node.attribute;
-            const getNumericConditionValue = () => {
-                if (node.valueIsX === true) {
-                    if (resolvedParamX === null || resolvedParamX === undefined) return null;
-                    const value = Number(resolvedParamX);
-                    return Number.isFinite(value) ? value : null;
+
+            try {
+                const getNumericConditionValue = () => {
+                    if (node.valueIsX === true) {
+                        if (resolvedParamX === null || resolvedParamX === undefined) return null;
+                        const value = Number(resolvedParamX);
+                        return Number.isFinite(value) ? value : null;
+                    }
+                    return Number(node.value);
+                };
+
+                if (context === 'EVENT') {
+                    if (checkAttr === 'eventAbility') {
+                        const searchVal = String(node.value).toLowerCase();
+                        const abId = eventPayload?.grantedAbilityId || eventPayload?.sourceAbilityId || eventPayload?.abilityId || eventPayload?.eventContext?.abilityId;
+
+                        let foundMatch = false;
+                        if (abId) {
+                            const lowerAbId = abId.toLowerCase();
+                            if (lowerAbId === searchVal) foundMatch = true;
+                            else if (this.state.abilityCatalog) {
+                                const catIndex = getCatalogAbilityMap(this.state.abilityCatalog);
+                                const catAb = catIndex
+                                    ? (catIndex.byId.get(abId) || catIndex.byLowerName.get(lowerAbId))
+                                    : this.state.abilityCatalog.find(ca => ca.abilityId === abId || ca.name?.toLowerCase() === lowerAbId);
+                                if (catAb && catAb.name?.toLowerCase() === searchVal) foundMatch = true;
+                            }
+                        }
+                        return node.operator === '==' ? foundMatch : !foundMatch;
+                    }
+
+                    if (checkAttr === 'isCombat') {
+                        const eventVal = (eventPayload?.isCombat || eventPayload?.eventContext?.isCombat) ? 'true' : 'false';
+                        const cmp = eventVal === String(node.value).toLowerCase();
+                        return node.operator === '==' ? cmp : !cmp;
+                    }
+
+                    if (checkAttr === 'amount') {
+                        let eventAmount = eventPayload?.amount;
+                        if (eventAmount === undefined) eventAmount = eventPayload?.eventContext?.amount || 0;
+                        const val = getNumericConditionValue();
+                        if (val === null) return false;
+                        if (node.operator === '==') return eventAmount === val;
+                        if (node.operator === '!=') return eventAmount !== val;
+                        if (node.operator === '>=') return eventAmount >= val;
+                        if (node.operator === '<=') return eventAmount <= val;
+                        if (node.operator === '>') return eventAmount > val;
+                        if (node.operator === '<') return eventAmount < val;
+                    }
+
+                    return true;
                 }
-                return Number(node.value);
-            };
 
-            if (context === 'EVENT') {
-                if (checkAttr === 'eventAbility') {
+                if (context === 'HOST') {
+                    const loc = findEntityLocation(this, entity);
+                    if (loc && loc.zone === 'attachment' && loc.host) targetEnt = loc.host;
+                    else return node.operator === '!=';
+                } else if (context === 'EVENT_SOURCE') {
+                    targetEnt = eventPayload?.source;
+                    if (!targetEnt) return node.operator === '!=';
+                } else if (context === 'EVENT_TARGET') {
+                    targetEnt = eventPayload?.target;
+                    if (!targetEnt) return node.operator === '!=';
+                } else if (context === 'ABILITY_SOURCE') {
+                    targetEnt = source;
+                }
+
+                if (!targetEnt) {
+                    return node.operator === '!=';
+                }
+
+                const attrDef = ATTRIBUTE_MANIFEST[checkAttr];
+                if (attrDef && attrDef.domain === 'ENTITY' && !attrDef.allowedTypes.includes('ALL')) {
+                    const tType = targetEnt.type ? targetEnt.type.toUpperCase() : 'UNIT';
+                    if (!attrDef.allowedTypes.includes(tType)) {
+                        return node.operator === '!=';
+                    }
+                }
+
+                if (checkAttr === 'tribe') {
+                    const tribeMap = this.state.tribeCatalog ? getCatalogTribeMap(this.state.tribeCatalog) : null;
+                    const normalizeTribeKey = (raw) =>
+                        String(raw || '')
+                            .trim()
+                            .toLowerCase()
+                            .replace(/^tribe_/, '')
+                            .replace(/[\s_]+/g, '');
+                    const resolveTribeKey = (val) => {
+                        if (!val) return 'generic';
+                        const s = String(val).trim().toLowerCase();
+                        if (!s) return 'generic';
+
+                        let match = null;
+                        if (tribeMap) {
+                            const stripped = s.replace(/^tribe_/, '');
+                            match = tribeMap.get(s) || tribeMap.get(stripped) || tribeMap.get(`tribe_${stripped}`);
+                        } else if (Array.isArray(this.state.tribeCatalog)) {
+                            const slug = normalizeTribeKey(s);
+                            match = this.state.tribeCatalog.find(
+                                tc => normalizeTribeKey(tc?.id) === slug || normalizeTribeKey(tc?.name) === slug
+                            );
+                        }
+
+                        if (match) {
+                            return normalizeTribeKey(match.name || match.id);
+                        }
+                        return normalizeTribeKey(s);
+                    };
+                    const tribeVal = resolveTribeKey(targetEnt.tribe);
+                    const compareVal = resolveTribeKey(node.value);
+                    return node.operator === '==' ? tribeVal === compareVal : tribeVal !== compareVal;
+                }
+
+                let entVal;
+                if (checkAttr === 'entity') {
+                    let isMatch = false;
+                    if (node.value === 'SELF') isMatch = (targetEnt.instanceId === source?.instanceId);
+                    else if (node.value === 'AVATAR') isMatch = (targetEnt.type === 'avatar');
+                    else if (node.value === 'UNIT') isMatch = (targetEnt.type === 'unit');
+                    else if (node.value === 'BOON') isMatch = (targetEnt.type === 'boon');
+                    else if (node.value === 'EQUIPMENT') isMatch = (targetEnt.type === 'equipment');
+                    else if (node.value === 'ARTIFACT') isMatch = (targetEnt.type === 'artifact');
+                    else if (node.value === 'SPELL') isMatch = (targetEnt.type === 'spell');
+
+                    return node.operator === '==' ? isMatch : !isMatch;
+                }
+                else if (checkAttr === 'family') entVal = targetEnt.family || '';
+                else if (checkAttr === 'genus') entVal = targetEnt.genus || '';
+                else if (checkAttr === 'cost') entVal = typeof targetEnt.cost === 'object' ? (targetEnt.cost.tribeAmount || targetEnt.cost.carnie || targetEnt.cost.tent || 0) : (targetEnt.cost || 0);
+                else if (checkAttr === 'power') entVal = targetEnt.power || 0;
+                else if (checkAttr === 'health') entVal = targetEnt.health || 0;
+                else if (checkAttr === 'maxHealth') entVal = targetEnt.maxHealth || 0;
+                else if (checkAttr === 'strength') entVal = targetEnt.strength || 0;
+                else if (checkAttr === 'armor') entVal = targetEnt.armor || 0;
+                else if (checkAttr === 'readiness') entVal = targetEnt.readiness || 0;
+                else if (checkAttr === 'acts') entVal = targetEnt.acts || 0;
+                else if (checkAttr === 'maxActs') entVal = targetEnt.maxActs || 0;
+                else if (checkAttr === 'line') entVal = targetEnt.line || targetEnt.defaultLine || 'mid';
+                else if (checkAttr === 'zone') {
+                    const loc = findEntityLocation(this, targetEnt);
+                    entVal = loc ? loc.zone.toUpperCase() : 'UNKNOWN';
+                    if (FIELD_ZONE_UPPER_SET.has(entVal)) {
+                        entVal = 'FIELD';
+                    }
+                }
+                else if (checkAttr === 'alignment') {
+                    const entOwner = getOwnerId(this.state, targetEnt);
+                    const sourceOwner = getOwnerId(this.state, source) || this.state.activePlayerId;
+                    entVal = entOwner === sourceOwner ? 'FRIENDLY' : 'ENEMY';
+                }
+                else if (checkAttr === 'hasAbility') {
                     const searchVal = String(node.value).toLowerCase();
-                    const abId = eventPayload?.grantedAbilityId || eventPayload?.sourceAbilityId || eventPayload?.abilityId || eventPayload?.eventContext?.abilityId;
-
-                    let foundMatch = false;
-                    if (abId) {
-                        const lowerAbId = abId.toLowerCase();
-                        if (lowerAbId === searchVal) foundMatch = true;
-                        else if (this.state.abilityCatalog) {
-                            const catIndex = getCatalogAbilityMap(this.state.abilityCatalog);
+                    const abs = lkiAbilities || targetEnt.abilities || [];
+                    const catIndex = this.state.abilityCatalog ? getCatalogAbilityMap(this.state.abilityCatalog) : null;
+                    let hasAb = false;
+                    for (let i = 0; i < abs.length; i++) {
+                        const a = abs[i];
+                        if (typeof a === 'string') {
+                            if (a.toLowerCase() === searchVal) { hasAb = true; break; }
                             const catAb = catIndex
-                                ? (catIndex.byId.get(abId) || catIndex.byLowerName.get(lowerAbId))
-                                : this.state.abilityCatalog.find(ca => ca.abilityId === abId || ca.name?.toLowerCase() === lowerAbId);
-                            if (catAb && catAb.name?.toLowerCase() === searchVal) foundMatch = true;
+                                ? catIndex.byId.get(a)
+                                : this.state.abilityCatalog?.find(ca => ca.abilityId === a);
+                            if (catAb && catAb.name && catAb.name.toLowerCase() === searchVal) { hasAb = true; break; }
+                        } else if (a.abilityId === node.value || (a.name && a.name.toLowerCase() === searchVal)) {
+                            hasAb = true;
+                            break;
                         }
                     }
-                    return node.operator === '==' ? foundMatch : !foundMatch;
+
+                    const hasEffect = !hasAb && targetEnt.activeEffects?.some(e =>
+                        e.type === 'GRANT_ABILITY' &&
+                        (e.grantedAbilityId === node.value ||
+                            (e.grantedAbilityId && e.grantedAbilityId.toLowerCase() === searchVal))
+                    );
+
+                    entVal = !!(hasAb || hasEffect);
+                    return node.operator === '==' ? entVal : !entVal;
+                }
+                else if (checkAttr === 'customScript') {
+                    let manualTarget = null;
+                    const rawScript = String(node.value);
+                    try {
+                        let fn = COMPILED_SCRIPT_CACHE.get(rawScript);
+                        if (!fn) {
+                            const cleanScript = rawScript.replace(/\\\[/g, '[').replace(/\\\]/g, ']').replace(/\\_/g, '_');
+                            fn = new Function('target', 'source', 'manualTarget', 'state', 'eventPayload', 'engine', 'paramX', '"use strict";\n' + cleanScript);
+                            COMPILED_SCRIPT_CACHE.set(rawScript, fn);
+                        }
+
+                        const tunneledTargetId = eventPayload?.abilityTargetId || eventPayload?.eventContext?.abilityTargetId;
+                        if (tunneledTargetId) {
+                            manualTarget = resolveTargetById(this.state, tunneledTargetId);
+                        } else if (eventPayload?.target) {
+                            manualTarget = eventPayload.target;
+                        }
+
+                        // Ensure attachment `.host` back-links are current on state and script references
+                        EngineUtils.restoreAttachmentHostReferences(this.state);
+                        EngineUtils.syncAttachmentHost(this.state, targetEnt);
+                        EngineUtils.syncAttachmentHost(this.state, source);
+                        EngineUtils.syncAttachmentHost(this.state, manualTarget);
+
+                        const safeState = createReadOnlyProxy(this.state);
+                        const safeTarget = createReadOnlyProxy(targetEnt);
+                        const safeSource = createReadOnlyProxy(source);
+                        const safeManualTarget = createReadOnlyProxy(manualTarget);
+                        const safeEventPayload = createReadOnlyProxy(eventPayload);
+                        const safeEngine = createReadOnlyProxy(this);
+
+                        const result = fn(safeTarget, safeSource, safeManualTarget, safeState, safeEventPayload, safeEngine, resolvedParamX);
+
+                        return node.operator === '==' ? !!result : !result;
+                    } catch (e) {
+                        const abilityDiag = resolveLogicTreeAbilityDiag(this.state, source, node, eventPayload, ability);
+                        console.error(
+                            `[Engine] Custom script condition error on Card ${formatEntityDiag(this.state, source)} | ` +
+                            `Ability ${abilityDiag} | Context=${context} | ` +
+                            `Target=${formatEntityDiag(this.state, targetEnt)}` +
+                            `${manualTarget ? ` | ManualTarget=${formatEntityDiag(this.state, manualTarget)}` : ''}\n` +
+                            `Script: ${rawScript.trim()}`,
+                            e
+                        );
+                        return node.operator === '!=';
+                    }
+                }
+                else if (checkAttr === 'isAttacking') {
+                    if (eventPayload && eventPayload.eventContext && eventPayload.eventContext.combatAttackerId) {
+                        entVal = eventPayload.eventContext.combatAttackerId === targetEnt.instanceId ? 'true' : 'false';
+                    } else {
+                        entVal = 'false';
+                    }
+                }
+                else if (checkAttr === 'hasAttackedThisTurn') {
+                    entVal = (targetEnt && targetEnt.attackedThisTurn) ? 'true' : 'false';
                 }
 
-                if (checkAttr === 'isCombat') {
-                    const eventVal = (eventPayload?.isCombat || eventPayload?.eventContext?.isCombat) ? 'true' : 'false';
-                    const cmp = eventVal === String(node.value).toLowerCase();
+                if (typeof entVal === 'string') {
+                    const cmp = entVal.toLowerCase() === String(node.value).toLowerCase();
                     return node.operator === '==' ? cmp : !cmp;
-                }
-
-                if (checkAttr === 'amount') {
-                    let eventAmount = eventPayload?.amount;
-                    if (eventAmount === undefined) eventAmount = eventPayload?.eventContext?.amount || 0;
+                } else {
                     const val = getNumericConditionValue();
                     if (val === null) return false;
-                    if (node.operator === '==') return eventAmount === val;
-                    if (node.operator === '!=') return eventAmount !== val;
-                    if (node.operator === '>=') return eventAmount >= val;
-                    if (node.operator === '<=') return eventAmount <= val;
-                    if (node.operator === '>') return eventAmount > val;
-                    if (node.operator === '<') return eventAmount < val;
+                    if (node.operator === '==') return entVal === val;
+                    if (node.operator === '!=') return entVal !== val;
+                    if (node.operator === '>=') return entVal >= val;
+                    if (node.operator === '<=') return entVal <= val;
+                    if (node.operator === '>') return entVal > val;
+                    if (node.operator === '<') return entVal < val;
                 }
-
-                return true;
-            }
-
-            if (context === 'HOST') {
-                const loc = findEntityLocation(this, entity);
-                if (loc && loc.zone === 'attachment' && loc.host) targetEnt = loc.host;
-                else return node.operator === '!=';
-            } else if (context === 'EVENT_SOURCE') {
-                targetEnt = eventPayload?.source;
-                if (!targetEnt) return node.operator === '!=';
-            } else if (context === 'EVENT_TARGET') {
-                targetEnt = eventPayload?.target;
-                if (!targetEnt) return node.operator === '!=';
-            } else if (context === 'ABILITY_SOURCE') {
-                targetEnt = source;
-            }
-
-            const attrDef = ATTRIBUTE_MANIFEST[checkAttr];
-            if (attrDef && attrDef.domain === 'ENTITY' && !attrDef.allowedTypes.includes('ALL')) {
-                const tType = targetEnt.type ? targetEnt.type.toUpperCase() : 'UNIT';
-                if (!attrDef.allowedTypes.includes(tType)) {
-                    return node.operator === '!=';
-                }
-            }
-
-            if (checkAttr === 'tribe') {
-                const tribeMap = this.state.tribeCatalog ? getCatalogTribeMap(this.state.tribeCatalog) : null;
-                const resolveTribeId = (val) => {
-                    if (!val) return 'Generic';
-                    const s = String(val).toLowerCase();
-                    if (tribeMap) {
-                        const match = tribeMap.get(s);
-                        if (match) return match.id;
-                    } else if (this.state.tribeCatalog) {
-                        const match = this.state.tribeCatalog.find(tc => tc.id.toLowerCase() === s || tc.name.toLowerCase() === s);
-                        if (match) return match.id;
-                    }
-                    return s.startsWith('tribe_') ? s : `tribe_${s}`;
-                };
-                const tribeVal = resolveTribeId(targetEnt.tribe);
-                const compareVal = resolveTribeId(node.value);
-                return node.operator === '==' ? tribeVal === compareVal : tribeVal !== compareVal;
-            }
-
-            let entVal;
-            if (checkAttr === 'entity') {
-                let isMatch = false;
-                if (node.value === 'SELF') isMatch = (targetEnt.instanceId === source.instanceId);
-                else if (node.value === 'AVATAR') isMatch = (targetEnt.type === 'avatar');
-                else if (node.value === 'UNIT') isMatch = (targetEnt.type === 'unit');
-                else if (node.value === 'BOON') isMatch = (targetEnt.type === 'boon');
-                else if (node.value === 'EQUIPMENT') isMatch = (targetEnt.type === 'equipment');
-                else if (node.value === 'ARTIFACT') isMatch = (targetEnt.type === 'artifact');
-                else if (node.value === 'SPELL') isMatch = (targetEnt.type === 'spell');
-
-                return node.operator === '==' ? isMatch : !isMatch;
-            }
-            else if (checkAttr === 'family') entVal = targetEnt.family || '';
-            else if (checkAttr === 'genus') entVal = targetEnt.genus || '';
-            else if (checkAttr === 'cost') entVal = typeof targetEnt.cost === 'object' ? (targetEnt.cost.tribeAmount || targetEnt.cost.carnie || targetEnt.cost.tent || 0) : (targetEnt.cost || 0);
-            else if (checkAttr === 'power') entVal = targetEnt.power || 0;
-            else if (checkAttr === 'health') entVal = targetEnt.health || 0;
-            else if (checkAttr === 'maxHealth') entVal = targetEnt.maxHealth || 0;
-            else if (checkAttr === 'strength') entVal = targetEnt.strength || 0;
-            else if (checkAttr === 'armor') entVal = targetEnt.armor || 0;
-            else if (checkAttr === 'readiness') entVal = targetEnt.readiness || 0;
-            else if (checkAttr === 'acts') entVal = targetEnt.acts || 0;
-            else if (checkAttr === 'maxActs') entVal = targetEnt.maxActs || 0;
-            else if (checkAttr === 'line') entVal = targetEnt.line || targetEnt.defaultLine || 'mid';
-            else if (checkAttr === 'zone') {
-                const loc = findEntityLocation(this, targetEnt);
-                entVal = loc ? loc.zone.toUpperCase() : 'UNKNOWN';
-                if (FIELD_ZONE_UPPER_SET.has(entVal)) {
-                    entVal = 'FIELD';
-                }
-            }
-            else if (checkAttr === 'alignment') {
-                const entOwner = getOwnerId(this.state, targetEnt);
-                const sourceOwner = getOwnerId(this.state, source) || this.state.activePlayerId;
-                entVal = entOwner === sourceOwner ? 'FRIENDLY' : 'ENEMY';
-            }
-            else if (checkAttr === 'hasAbility') {
-                const searchVal = String(node.value).toLowerCase();
-                const abs = lkiAbilities || targetEnt.abilities || [];
-                const catIndex = this.state.abilityCatalog ? getCatalogAbilityMap(this.state.abilityCatalog) : null;
-                let hasAb = false;
-                for (let i = 0; i < abs.length; i++) {
-                    const a = abs[i];
-                    if (typeof a === 'string') {
-                        if (a.toLowerCase() === searchVal) { hasAb = true; break; }
-                        const catAb = catIndex
-                            ? catIndex.byId.get(a)
-                            : this.state.abilityCatalog?.find(ca => ca.abilityId === a);
-                        if (catAb && catAb.name && catAb.name.toLowerCase() === searchVal) { hasAb = true; break; }
-                    } else if (a.abilityId === node.value || (a.name && a.name.toLowerCase() === searchVal)) {
-                        hasAb = true;
-                        break;
-                    }
-                }
-
-                const hasEffect = !hasAb && targetEnt.activeEffects?.some(e =>
-                    e.type === 'GRANT_ABILITY' &&
-                    (e.grantedAbilityId === node.value ||
-                        (e.grantedAbilityId && e.grantedAbilityId.toLowerCase() === searchVal))
+            } catch (e) {
+                const abilityDiag = resolveLogicTreeAbilityDiag(this.state, source, node, eventPayload, ability);
+                console.error(
+                    `[Engine] LogicTree condition error on Card ${formatEntityDiag(this.state, source)} | ` +
+                    `Ability ${abilityDiag} | Context=${context}, Attribute=${checkAttr || 'unknown'}, Operator=${node.operator || 'unknown'} | ` +
+                    `Target=${formatEntityDiag(this.state, targetEnt)}:`,
+                    e
                 );
-
-                entVal = !!(hasAb || hasEffect);
-                return node.operator === '==' ? entVal : !entVal;
-            }
-            else if (checkAttr === 'customScript') {
-                try {
-                    const rawScript = String(node.value);
-                    let fn = COMPILED_SCRIPT_CACHE.get(rawScript);
-                    if (!fn) {
-                        const cleanScript = rawScript.replace(/\\\[/g, '[').replace(/\\\]/g, ']').replace(/\\_/g, '_');
-                        fn = new Function('target', 'source', 'manualTarget', 'state', 'eventPayload', 'engine', 'paramX', '"use strict";\n' + cleanScript);
-                        COMPILED_SCRIPT_CACHE.set(rawScript, fn);
-                    }
-
-                    let manualTarget = null;
-                    const tunneledTargetId = eventPayload?.abilityTargetId || eventPayload?.eventContext?.abilityTargetId;
-                    if (tunneledTargetId) {
-                        manualTarget = resolveTargetById(this.state, tunneledTargetId);
-                    } else if (eventPayload?.target) {
-                        manualTarget = eventPayload.target;
-                    }
-
-                    // Ensure attachment `.host` back-links are current on state and script references
-                    EngineUtils.restoreAttachmentHostReferences(this.state);
-                    EngineUtils.syncAttachmentHost(this.state, targetEnt);
-                    EngineUtils.syncAttachmentHost(this.state, source);
-                    EngineUtils.syncAttachmentHost(this.state, manualTarget);
-
-                    const safeState = createReadOnlyProxy(this.state);
-                    const safeTarget = createReadOnlyProxy(targetEnt);
-                    const safeSource = createReadOnlyProxy(source);
-                    const safeManualTarget = createReadOnlyProxy(manualTarget);
-                    const safeEventPayload = createReadOnlyProxy(eventPayload);
-                    const safeEngine = createReadOnlyProxy(this);
-
-                    const result = fn(safeTarget, safeSource, safeManualTarget, safeState, safeEventPayload, safeEngine, resolvedParamX);
-
-                    return node.operator === '==' ? !!result : !result;
-                } catch (e) {
-                    console.error(`[Engine] Custom script condition error:`, e);
-                    return node.operator === '!=';
-                }
-            }
-            else if (checkAttr === 'isAttacking') {
-                if (eventPayload && eventPayload.eventContext && eventPayload.eventContext.combatAttackerId) {
-                    entVal = eventPayload.eventContext.combatAttackerId === targetEnt.instanceId ? 'true' : 'false';
-                } else {
-                    entVal = 'false';
-                }
-            }
-            else if (checkAttr === 'hasAttackedThisTurn') {
-                entVal = (targetEnt && targetEnt.attackedThisTurn) ? 'true' : 'false';
-            }
-
-            if (typeof entVal === 'string') {
-                const cmp = entVal.toLowerCase() === String(node.value).toLowerCase();
-                return node.operator === '==' ? cmp : !cmp;
-            } else {
-                const val = getNumericConditionValue();
-                if (val === null) return false;
-                if (node.operator === '==') return entVal === val;
-                if (node.operator === '!=') return entVal !== val;
-                if (node.operator === '>=') return entVal >= val;
-                if (node.operator === '<=') return entVal <= val;
-                if (node.operator === '>') return entVal > val;
-                if (node.operator === '<') return entVal < val;
+                return node.operator === '!=';
             }
         }
         return true;
